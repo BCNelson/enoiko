@@ -71,7 +71,7 @@ function summarizeResponse(operation: TransferOperation, resp: TransferExecuteRe
 						firstFailed.error ?? undefined
 					)
 				)
-			: t('errors.generic', 'Operation failed');
+			: t('errors.generic_error', 'An error has occurred');
 		ui.notify(
 			t(
 				'files.transfer_conflict.toast_partial',
