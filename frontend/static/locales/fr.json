@@ -697,7 +697,14 @@
       "summary_part_renamed": "{{n}} renommé(s)",
       "summary_part_merged": "{{n}} fusionné(s)",
       "summary_part_skipped": "{{n}} ignoré(s)"
-    }
+    },
+    "wopi_read_only": "Lecture seule",
+    "wopi_convert_and_edit": "Convertir et modifier",
+    "wopi_convert_title": "Convertir le fichier pour le modifier",
+    "wopi_convert_message": "Les fichiers au format .{{sourceExt}} s'ouvrent en lecture seule. La conversion crée une nouvelle copie .{{targetExt}} dans le même dossier pour l'édition tout en conservant le fichier d'origine intact.",
+    "wopi_convert_message_multi": "Les fichiers au format .{{sourceExt}} s'ouvrent en lecture seule. Choisissez un format cible pour créer une copie modifiable dans le même dossier tout en conservant le fichier d'origine intact.",
+    "wopi_convert_format_label": "Format cible",
+    "wopi_convert_confirm": "Convertir en .{{targetExt}} et modifier"
   },
   "dialogs": {
     "rename_folder": "Renommer le dossier",

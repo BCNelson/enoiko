@@ -695,7 +695,14 @@
       "summary_part_renamed": "{{n}} renomeado(s)",
       "summary_part_merged": "{{n}} mesclado(s)",
       "summary_part_skipped": "{{n}} ignorado(s)"
-    }
+    },
+    "wopi_read_only": "Somente leitura",
+    "wopi_convert_and_edit": "Converter e editar",
+    "wopi_convert_title": "Converter arquivo para edição",
+    "wopi_convert_message": "Arquivos no formato .{{sourceExt}} abrem no modo somente leitura. A conversão cria uma nova cópia .{{targetExt}} na mesma pasta para edição, mantendo o arquivo original intacto.",
+    "wopi_convert_message_multi": "Arquivos no formato .{{sourceExt}} abrem no modo somente leitura. Escolha um formato de destino para criar uma cópia editável na mesma pasta, mantendo o arquivo original intacto.",
+    "wopi_convert_format_label": "Formato de destino",
+    "wopi_convert_confirm": "Converter para .{{targetExt}} e editar"
   },
   "dialogs": {
     "rename_folder": "Renomear pasta",

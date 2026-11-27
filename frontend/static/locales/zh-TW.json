@@ -695,7 +695,14 @@
       "summary_part_renamed": "已重新命名 {{n}}",
       "summary_part_merged": "已合併 {{n}}",
       "summary_part_skipped": "已略過 {{n}}"
-    }
+    },
+    "wopi_read_only": "唯讀",
+    "wopi_convert_and_edit": "轉換並編輯",
+    "wopi_convert_title": "轉換檔案以便編輯",
+    "wopi_convert_message": ".{{sourceExt}} 格式的檔案會以唯讀模式開啟。轉換會在同一資料夾中建立新的 .{{targetExt}} 複本供編輯，同時保留原始檔案不變。",
+    "wopi_convert_message_multi": ".{{sourceExt}} 格式的檔案會以唯讀模式開啟。請選擇目標格式以在同一資料夾中建立可編輯的複本，同時保留原始檔案不變。",
+    "wopi_convert_format_label": "目標格式",
+    "wopi_convert_confirm": "轉換為 .{{targetExt}} 並編輯"
   },
   "dialogs": {
     "rename_folder": "重新命名資料夾",

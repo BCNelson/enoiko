@@ -695,7 +695,14 @@
       "summary_part_renamed": "{{n}} नाम बदले गए",
       "summary_part_merged": "{{n}} मर्ज किए गए",
       "summary_part_skipped": "{{n}} छोड़े गए"
-    }
+    },
+    "wopi_read_only": "केवल-पठनीय",
+    "wopi_convert_and_edit": "बदलें और संपादित करें",
+    "wopi_convert_title": "संपादन के लिए फ़ाइल बदलें",
+    "wopi_convert_message": ".{{sourceExt}} प्रारूप की फ़ाइलें केवल-पठनीय मोड में खुलती हैं। बदलने से संपादन के लिए उसी फ़ोल्डर में एक नई .{{targetExt}} प्रति बनती है और मूल फ़ाइल सुरक्षित रहती है।",
+    "wopi_convert_message_multi": ".{{sourceExt}} प्रारूप की फ़ाइलें केवल-पठनीय मोड में खुलती हैं। मूल फ़ाइल को बदले बिना उसी फ़ोल्डर में संपादन योग्य प्रति बनाने के लिए लक्ष्य प्रारूप चुनें।",
+    "wopi_convert_format_label": "लक्ष्य प्रारूप",
+    "wopi_convert_confirm": ".{{targetExt}} में बदलें और संपादित करें"
   },
   "dialogs": {
     "rename_folder": "फ़ोल्डर का नाम बदलें",

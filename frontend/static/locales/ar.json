@@ -695,7 +695,14 @@
       "summary_part_renamed": "تمت إعادة تسمية {{n}}",
       "summary_part_merged": "تم دمج {{n}}",
       "summary_part_skipped": "تم تخطي {{n}}"
-    }
+    },
+    "wopi_read_only": "للقراءة فقط",
+    "wopi_convert_and_edit": "تحويل وتعديل",
+    "wopi_convert_title": "تحويل الملف للتعديل",
+    "wopi_convert_message": "تُفتح الملفات بتنسيق .{{sourceExt}} في وضع القراءة فقط. يؤدي التحويل إلى إنشاء نسخة جديدة بصيغة .{{targetExt}} في المجلد نفسه للتعديل مع الإبقاء على الملف الأصلي دون تغيير.",
+    "wopi_convert_message_multi": "تُفتح الملفات بتنسيق .{{sourceExt}} في وضع القراءة فقط. اختر تنسيقاً مستهدفاً لإنشاء نسخة قابلة للتعديل في المجلد نفسه مع الإبقاء على الملف الأصلي دون تغيير.",
+    "wopi_convert_format_label": "التنسيق المستهدف",
+    "wopi_convert_confirm": "تحويل إلى .{{targetExt}} وتعديل"
   },
   "dialogs": {
     "rename_folder": "إعادة تسمية المجلد",

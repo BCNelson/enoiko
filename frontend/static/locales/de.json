@@ -697,7 +697,14 @@
       "summary_part_renamed": "{{n}} umbenannt",
       "summary_part_merged": "{{n}} zusammengeführt",
       "summary_part_skipped": "{{n}} übersprungen"
-    }
+    },
+    "wopi_read_only": "Schreibgeschützt",
+    "wopi_convert_and_edit": "Konvertieren & bearbeiten",
+    "wopi_convert_title": "Datei zur Bearbeitung konvertieren",
+    "wopi_convert_message": "Dateien im Format .{{sourceExt}} werden schreibgeschützt geöffnet. Beim Konvertieren wird eine neue .{{targetExt}}-Kopie im selben Ordner erstellt, während die Originaldatei unverändert bleibt.",
+    "wopi_convert_message_multi": "Dateien im Format .{{sourceExt}} werden schreibgeschützt geöffnet. Wählen Sie ein Zielformat, um eine bearbeitbare Kopie im selben Ordner zu erstellen, während die Originaldatei unverändert bleibt.",
+    "wopi_convert_format_label": "Zielformat",
+    "wopi_convert_confirm": "In .{{targetExt}} konvertieren & bearbeiten"
   },
   "dialogs": {
     "rename_folder": "Ordner umbenennen",
