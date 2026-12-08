@@ -349,7 +349,7 @@ pub async fn get_oidc_settings(
             body = Object,
             description = "OIDC settings saved and applied — `{ message }`"
         ),
-        (status = 400, description = "OIDC callback and frontend URL are on different hosts", body = crate::interfaces::errors::ApiErrorBody),
+        (status = 400, description = "OIDC callback and frontend URL are on different hosts, or the groups claim path is invalid", body = crate::interfaces::errors::ApiErrorBody),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
         (status = 403, description = "Admin required", body = crate::interfaces::errors::ApiErrorBody),
         (status = 409, description = "A changed field is pinned by an OXICLOUD_OIDC_* env var", body = crate::interfaces::errors::ApiErrorBody),

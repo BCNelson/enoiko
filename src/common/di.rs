@@ -3719,6 +3719,10 @@ impl AppServiceFactory {
                         // would lock the admin out of switching it off.
                         tracing::error!("{}", e.message);
                     }
+                    // #1001: same for the groups claim path.
+                    if let Err(msg) = eff.groups_claim_path() {
+                        return Err(DomainError::new(ErrorKind::InternalError, "OIDC", msg));
+                    }
                     let oidc_svc = Arc::new(
                         crate::infrastructure::services::oidc_service::OidcService::new(
                             eff.clone(),
