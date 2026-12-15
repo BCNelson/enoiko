@@ -75,7 +75,9 @@ operator benefit.
 use std::sync::Arc;
 use async_trait::async_trait;
 
-use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs};
+use crate::infrastructure::scheduler::{
+    JobHandler, JobLock, JobOutcome, JobRegistry, JobRunArgs, NO_LOCK,
+};
 
 pub const MY_JOB_NAME: &str = "my_job";  // stable snake_case
 
@@ -83,6 +85,11 @@ pub const MY_JOB_NAME: &str = "my_job";  // stable snake_case
 impl JobHandler for MyService {
     fn name(&self) -> &str {
         MY_JOB_NAME
+    }
+
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
+        NO_LOCK
     }
 
     async fn run(&self, args: &JobRunArgs) -> JobOutcome {
@@ -103,6 +110,9 @@ impl JobHandler for MyService {
 ```
 
 Rules:
+- **`locks()` has no default — you must answer it.** See
+  [§ Execution and locking](#execution-and-locking). `NO_LOCK` is a fine
+  answer; an answer with no reason on the line above it is not.
 - **`name()` must be stable** — it appears in log lines, admin URLs,
   and `admin.background_runs.job_name` (once Part 2 lands). Renaming
   is a breaking change to operator scripts and log dashboards.
@@ -178,6 +188,149 @@ registered.
 
 No handler registration in the router, no admin trigger endpoint to
 add — the framework already covers those uniformly.
+
+---
+
+## Execution and locking
+
+Two different things stop a job from running, and conflating them is how
+both get reasoned about badly.
+
+| gate | question | scope | outcome when it refuses |
+|---|---|---|---|
+| in-flight permit | is the PREVIOUS run of THIS job still going? | one job | `job.tick_skipped`, `extra.skipped = "already_running"` |
+| backend write lock | may this job touch backend objects right now? | across jobs | `job.deferred`, `extra.deferred_reason = "backend_write_locked"` |
+
+The first is a semaphore of one per job name and needs no declaration. The
+rest of this section is the second.
+
+### Every job declares what it holds
+
+```rust
+fn locks(&self, args: &JobRunArgs) -> &'static [JobLock];
+```
+
+**No default implementation**, unlike `description()` and
+`is_recoverable()` beside it, which are defaulted so adoption could be
+incremental. A default here would let a job added two years from now
+silently take no lock and corrupt a backup manifest — which is the class of
+omission this exists to prevent, and which has already happened once in
+this codebase: `BackendWriteLockReason::Rotation` is a declared variant
+that nothing ever acquires, because taking the gate used to be a call an
+implementer had to remember.
+
+`NO_LOCK` is a real answer, and most jobs give it. What makes it a
+*considered* answer is the reason on the line above it, so a reviewer
+treats a bare `NO_LOCK` the way they treat a fix with no test.
+
+The rule for choosing, which needs no knowledge of backups or migrations:
+
+> **Does the job touch backend objects? Write → `Exclusive`. Read →
+> `Shared`. Neither → `NO_LOCK`.**
+
+`Shared` is not "read-only and therefore harmless": a full-corpus read
+competes for the bandwidth a migration is saturating, and a paged walk can
+straddle its cutover. What `Shared` buys is coexistence with ANOTHER
+reader — a discovery sweep runs alongside a backup, where a boolean would
+have deferred it and lost the run.
+
+### Why the declaration takes `args`
+
+Because the answer can depend on the run's mode. `satellites_consistency`
+reads the corpus in discovery and releases blob references under
+`?repair=true`, which routes objects into `pending_actions` for
+`backend_reclaim`. One arg-independent answer cannot be right for both, and
+the previous boolean's own comment recorded the cost of that: it returned a
+flat `true` and accepted deferring discovery runs as a false positive.
+
+The slices stay `&'static` — there are finitely many modes, so a job picks
+a constant rather than building a `Vec`.
+
+### What the dispatch prologue does
+
+On every dispatch, before the handler is spawned:
+
+1. Take the in-flight permit, or emit `job.tick_skipped`.
+2. Read `locks(args)`, and the gate's current holder.
+3. **Skip itself.** `backend_migration` declares an exclusive hold *and* is
+   the thing holding the gate; without `holder_job()` exclusion it defers
+   against its own lock. That deadlock appears the first time somebody
+   triggers a migration and in no test of the conflict matrix, so there is
+   a test for exactly it.
+4. Compare. A conflict defers the tick: `advance_next_run`, a
+   `JobOutcome::Ok` carrying `deferred_reason`, `deferred_holder`, `wanted`
+   and `held`, and an `audit` line. The handler never runs.
+
+`wanted` and `held` are on the line deliberately: without them an operator
+reading "deferred" cannot tell a job that would always conflict from one
+that picked a bad moment — and with mode-dependent locks the same job is
+either, depending on `?repair=true`.
+
+### The conflict matrix
+
+| wants ↓ / holder → | Shared (`Backup`) | Exclusive (migration, rotation, External) |
+|---|---|---|
+| `NO_LOCK` | runs | runs |
+| `Shared` | **runs** | defers |
+| `Exclusive` | defers | defers |
+
+Different resources never conflict; today there is exactly one
+(`BackendBytes`), deliberately coarse. A per-storage-entry lock would be
+more precise — a rotation on `s3_prod` does not really conflict with a
+backup of `local_main` — but it needs a runtime key, which costs the two
+properties that make the declaration worth having: a `&'static` set the
+registry can validate at boot, and an admin surface that can say "blocked
+by" before any run exists.
+
+### A lock is held through a pause
+
+It records "this work is incomplete", not "this work is executing". A
+half-rotated backend is exactly the state a reader must not copy from, and
+it is no safer for the rotation having stopped — so a lock releases only
+when its run ENDS or is CANCELLED.
+
+That is safe only because the one holder that could wedge the system
+indefinitely is forbidden from pausing: pausing a backup cancels it and
+discards the partial bundle. See
+[`backup-and-restore.md`](/plan/backup-and-restore) § Job locks.
+
+### Known gaps
+
+Honest list, because each is a decision someone will otherwise rediscover:
+
+- **The acquire side is not wired yet.** The prologue reads the
+  declaration to DEFER; nothing yet acquires on a job's behalf, so
+  `backend_migration` still calls `try_acquire` by hand and `Rotation`
+  remains an unacquired variant. Until that lands, an exclusive declarer
+  does not actually exclude anything — it only waits.
+- **Starvation.** Deferral is a skip, not a wait: the loser earns no
+  precedence, so two jobs on the same interval can phase-lock and collide
+  on every tick. The fix is a one-slot reservation per resource — a
+  deferred job promises the resource to itself, new acquirers are refused
+  even when it is free, and the release sets the waiter's
+  `next_run_at = now` so the existing supervisor picks it up first. Depth
+  one is enough; a deeper FIFO only orders waiters among themselves, at
+  the cost of persistence and unpredictability.
+- **A paused holder nobody resumes.** `notify_run_error` fires once when a
+  run pauses; nothing fires on day three. Planned: `job_run_stalled` after
+  4h (`OXICLOUD_JOBS_PAUSED_ALERT_AFTER`), severity escalating with the
+  lock held, naming the only two exits — resume or cancel — since a lock
+  has no timeout by design. The watchdog itself declares `NO_LOCK`, or it
+  can be blocked by the condition it reports.
+- **A stale hold after a crash.** The gate persists its holder, so a
+  process killed mid-run restarts with the gate held and nothing running.
+  `backend_migration` self-heals by re-acquiring its own hold on resume
+  and `External` expires after `EXTERNAL_LOCK_MAX_HOLD`; a
+  framework-acquired lock will need the same answer.
+- **Multi-resource deadlock.** Impossible with one resource. With two, a
+  job holding A and waiting for B against one doing the reverse wedges
+  both, so the framework must acquire a job's whole declared set
+  atomically or in a fixed order.
+- **`backend_consistency` declares `NO_LOCK` against the rule.** It
+  enumerates and, in deep mode, reads every object, so the rule says
+  `Shared`. It is left as-is because changing it alters when that job
+  runs, which deserves its own change answering one question: can a paged
+  enumeration straddle a cutover?
 
 ---
 
@@ -264,3 +417,8 @@ registering with a scheduler (e.g. isolated unit tests), skip the
   [`docs/plan/job-registry.md#part-2--recoverable-run-engine`](../plan/job-registry.md#part-2--recoverable-run-engine)
 - Consistency checks (a future Part 2 consumer):
   [`docs/plan/consistency-check.md`](../plan/consistency-check.md)
+- Where the locking came from, and the decisions behind holding through a
+  pause: [`docs/plan/backup-and-restore.md`](../plan/backup-and-restore.md)
+  § Job locks are declared, not arranged
+- Retry-then-pause, which is what makes a paused holder possible at all:
+  [`docs/plan/jobs-handling-recoverable-error.md`](../plan/jobs-handling-recoverable-error.md)
