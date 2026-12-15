@@ -84,6 +84,26 @@ pub struct JobRegistry {
     message_bus: std::sync::OnceLock<
         std::sync::Arc<dyn crate::application::ports::message_bus_ports::MessageBus>,
     >,
+    /// One-slot queue for the backend write lock: the job a deferral
+    /// promised it to.
+    ///
+    /// **Why a queue exists at all.** Deferral is a skip, not a wait — the
+    /// loser advances `next_run_at` and earns no precedence — so without
+    /// this a frequent holder can turn away the same job indefinitely. Once
+    /// routine jobs hold the gate, an operator pressing "Run now" on a
+    /// migration could be refused by a thumbnail import, repeatedly.
+    ///
+    /// **Why depth one, and only for triggered runs.** A scheduled job that
+    /// loses simply ticks again; it is periodic and nothing is waiting on
+    /// it. A human who pressed a button is the case that must not bounce.
+    /// One slot and one claimant kind keeps the queue free of persistence
+    /// and of "when will this actually run?" — a deeper FIFO would only
+    /// order waiters among themselves.
+    ///
+    /// Not persisted: a reservation lost to a restart costs one more
+    /// deferral, which is the correct price for a hint.
+    backend_bytes_reserved: Mutex<Option<String>>,
+
     /// Out-of-band alerting for recoverable runs, handed to every
     /// `RecoverableAdapter` as a shared handle.
     ///
@@ -112,8 +132,74 @@ impl JobRegistry {
             entries: RwLock::new(HashMap::new()),
             message_bus: std::sync::OnceLock::new(),
             finding_notifier: Arc::new(std::sync::OnceLock::new()),
+            backend_bytes_reserved: Mutex::new(None),
             backend_write_gate: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Promise the backend write lock to `job`, if nobody else holds the
+    /// promise.
+    ///
+    /// Returns `true` when this call took the slot. A second caller gets
+    /// `false` and simply ticks again later — depth one is the design, not a
+    /// limitation: the slot exists to stop ONE claimant being turned away
+    /// forever, not to order a crowd.
+    pub fn reserve_backend_bytes(&self, job: &str) -> bool {
+        let mut slot = self
+            .backend_bytes_reserved
+            .lock()
+            .expect("reservation mutex poisoned");
+        match slot.as_deref() {
+            // Re-reserving is idempotent: a triggered run that is deferred
+            // twice keeps its place rather than losing it to itself.
+            Some(existing) if existing == job => true,
+            Some(_) => false,
+            None => {
+                *slot = Some(job.to_string());
+                true
+            }
+        }
+    }
+
+    /// The job currently holding the promise, if any.
+    pub fn backend_bytes_reservation(&self) -> Option<String> {
+        self.backend_bytes_reserved
+            .lock()
+            .expect("reservation mutex poisoned")
+            .clone()
+    }
+
+    /// Hand the lock over: clear the promise and make the promised job due
+    /// NOW, so the supervisor's next pass picks it first.
+    ///
+    /// This is the whole handover. The releasing job never names the waiter
+    /// — it releases, and the resource decides who goes next, the same way
+    /// an unlocked mutex does not know who was blocked on it. Setting
+    /// `next_run_at` rather than dispatching directly means the existing
+    /// supervisor does the work: it already sleeps zero for anything overdue
+    /// and picks the earliest-due job, so no second dispatch path appears
+    /// and nothing re-enters the releasing run's teardown.
+    ///
+    /// Returns the job that was promised, for the audit line.
+    pub async fn hand_over_backend_bytes(&self) -> Option<String> {
+        let promised = {
+            let mut slot = self
+                .backend_bytes_reserved
+                .lock()
+                .expect("reservation mutex poisoned");
+            slot.take()
+        }?;
+        if let Some(entry) = self.get(&promised).await {
+            let mut state = entry.state.lock().expect("JobState mutex poisoned");
+            // On-demand jobs have no interval and are never picked by the
+            // supervisor, so there is nothing to bring forward — an operator
+            // re-triggering is their handover, and the cleared slot is what
+            // lets that succeed.
+            if state.interval.is_some() {
+                state.next_run_at = Some(Utc::now());
+            }
+        }
+        Some(promised)
     }
 
     /// Install the backend write-lock gate the dispatch prologue
@@ -487,7 +573,7 @@ impl JobRegistry {
         // on `backend_reclaim` while a migration is in progress sees
         // the same `deferred` outcome instead of racing the walk.
         let gate = self.backend_write_gate_snapshot();
-        Some(super::engine::dispatch(name, entry, args, bus, gate).await)
+        Some(super::engine::dispatch(self, name, entry, args, bus, gate).await)
     }
 
     /// Wire the message bus. Called once from DI after both the
@@ -756,6 +842,124 @@ mod tests {
         Arc::new(DummyHandler {
             name: name.to_string(),
         })
+    }
+
+    // ── The one-slot queue ────────────────────────────────────────────
+    //
+    // The behaviour these pin: a job blocked by a lock is promised the
+    // resource, and when the holder finishes the promised job runs next
+    // rather than losing the following race too.
+
+    /// The slot takes one claimant and keeps it. A second caller is turned
+    /// away and ticks again later, which is the design — depth one stops ONE
+    /// job being starved forever; it does not order a crowd.
+    #[tokio::test]
+    async fn the_slot_holds_one_claimant() {
+        let registry = JobRegistry::new();
+        assert_eq!(registry.backend_bytes_reservation(), None);
+
+        assert!(registry.reserve_backend_bytes("backend_rotate"));
+        assert_eq!(
+            registry.backend_bytes_reservation().as_deref(),
+            Some("backend_rotate")
+        );
+
+        assert!(
+            !registry.reserve_backend_bytes("backend_rechunk"),
+            "a second claimant must not displace the first"
+        );
+        assert!(
+            registry.reserve_backend_bytes("backend_rotate"),
+            "re-reserving is idempotent — a run deferred twice keeps its place"
+        );
+    }
+
+    /// The handover itself: holder finishes → the promised job becomes due
+    /// now → the supervisor picks it first.
+    ///
+    /// `pick_next` is the real arbiter, so the assertion goes through it
+    /// rather than reading `next_run_at` directly: that is what the
+    /// supervisor consults, and it sleeps zero for anything overdue.
+    #[tokio::test]
+    async fn releasing_hands_the_lock_to_the_waiting_job() {
+        let registry = Arc::new(JobRegistry::new());
+        // Two scheduled jobs, both due in an hour, so neither is due by
+        // accident — only the handover can make one due.
+        for name in ["thumb_derived_import", "backend_rotate"] {
+            let _ = registry
+                .register(
+                    Arc::new(DummyHandler {
+                        name: name.to_string(),
+                    }),
+                    Some(Duration::from_secs(3600)),
+                    None,
+                )
+                .await;
+        }
+        let (_, due_before) = registry.pick_next().await.expect("something scheduled");
+        assert!(
+            due_before > Utc::now() + chrono::Duration::minutes(30),
+            "fixture must start with nothing due"
+        );
+
+        // `backend_rotate` ticks, finds the lock held, and is promised it.
+        assert!(registry.reserve_backend_bytes("backend_rotate"));
+
+        // The holder finishes and releases.
+        let promised = registry.hand_over_backend_bytes().await;
+        assert_eq!(promised.as_deref(), Some("backend_rotate"));
+
+        // Now the promised job is what the supervisor would run next, and
+        // it is overdue, so the loop sleeps zero and dispatches it.
+        let (next, due) = registry.pick_next().await.expect("something scheduled");
+        assert_eq!(
+            next, "backend_rotate",
+            "the waiting job must be first in line after the handover"
+        );
+        assert!(
+            due <= Utc::now(),
+            "and due now, so the supervisor dispatches without waiting out its \
+             interval — otherwise the handover only moves the starvation"
+        );
+
+        // The slot is empty again: the promise was consumed, not left to
+        // block the next acquirer forever.
+        assert_eq!(registry.backend_bytes_reservation(), None);
+    }
+
+    /// Releasing with nobody waiting is a no-op, not a panic or a phantom
+    /// wake-up.
+    #[tokio::test]
+    async fn releasing_with_no_waiter_does_nothing() {
+        let registry = JobRegistry::new();
+        assert_eq!(registry.hand_over_backend_bytes().await, None);
+    }
+
+    /// An on-demand job (no interval) can hold the promise, but nothing is
+    /// brought forward — the supervisor never picks it. Clearing the slot is
+    /// the whole effect, and it is what lets the operator's retrigger win.
+    #[tokio::test]
+    async fn an_on_demand_waiter_only_gets_the_slot_cleared() {
+        let registry = Arc::new(JobRegistry::new());
+        let _ = registry
+            .register(
+                Arc::new(DummyHandler {
+                    name: "backend_migration".to_string(),
+                }),
+                None,
+                None,
+            )
+            .await;
+        assert!(registry.reserve_backend_bytes("backend_migration"));
+        assert_eq!(
+            registry.hand_over_backend_bytes().await.as_deref(),
+            Some("backend_migration")
+        );
+        assert_eq!(registry.backend_bytes_reservation(), None);
+        assert!(
+            registry.pick_next().await.is_none(),
+            "an on-demand job must stay invisible to the supervisor"
+        );
     }
 
     #[tokio::test]

@@ -111,7 +111,15 @@ async fn run(registry: Arc<JobRegistry>) {
         // continued here on the strength of a consent given once, weeks
         // ago, by someone who has since stopped looking.
         let gate = registry.backend_write_gate_snapshot();
-        let _ = dispatch(&name, entry, &scheduled_args.unattended(), bus, gate).await;
+        let _ = dispatch(
+            &registry,
+            &name,
+            entry,
+            &scheduled_args.unattended(),
+            bus,
+            gate,
+        )
+        .await;
     }
 }
 
@@ -134,6 +142,7 @@ async fn run(registry: Arc<JobRegistry>) {
 /// periodic ticks pass `JobRunArgs::default()`; the admin trigger
 /// endpoint forwards parsed query params such as `?force=true`.
 pub(super) async fn dispatch(
+    registry: &Arc<JobRegistry>,
     name: &str,
     entry: Arc<JobEntry>,
     args: &JobRunArgs,
@@ -232,6 +241,18 @@ pub(super) async fn dispatch(
             "⏸️  {name} deferred — backend write-lock held by {holder_kind}: {holder_display}"
         );
         advance_next_run(&entry);
+        // Take the one-slot promise, so the holder's release brings this
+        // run forward instead of leaving it to lose the next race too.
+        //
+        // Triggered runs only: a scheduled job that loses simply ticks
+        // again — it is periodic and nothing waits on it — whereas a human
+        // who pressed "Run now" is the case that must not bounce. Ticks mark
+        // themselves `unattended`, which is exactly the distinction.
+        let reserved = if args.is_unattended() {
+            false
+        } else {
+            registry.reserve_backend_bytes(name)
+        };
         // Record on the entry so the admin panel's `last_outcome`
         // shows "deferred" with the holder reason.
         let deferred = JobOutcome::ok_with(
@@ -241,6 +262,7 @@ pub(super) async fn dispatch(
                 "deferred_reason": "backend_write_locked",
                 "deferred_holder": holder_kind,
                 "deferred_display": holder_display,
+                "reserved": reserved,
             }),
         );
         {
@@ -617,7 +639,15 @@ mod tests {
             .await;
         let entry = registry.get(name).await.expect("registered");
         let gate = Arc::new(BackendWriteGate::new_seeded(holder));
-        let outcome = dispatch(name, entry, &JobRunArgs::default(), None, Some(gate)).await;
+        let outcome = dispatch(
+            &registry,
+            name,
+            entry,
+            &JobRunArgs::default(),
+            None,
+            Some(gate),
+        )
+        .await;
         (outcome, calls.load(Ordering::SeqCst))
     }
 
@@ -762,15 +792,32 @@ mod tests {
         // Kick off dispatch 1 in the background — it holds the permit
         // for ~200 ms.
         let entry_bg = entry.clone();
+        let registry_bg = registry.clone();
         let bg = tokio::spawn(async move {
-            dispatch("overrun", entry_bg, &JobRunArgs::default(), None, None).await
+            dispatch(
+                &registry_bg,
+                "overrun",
+                entry_bg,
+                &JobRunArgs::default(),
+                None,
+                None,
+            )
+            .await
         });
 
         // Give dispatch 1 time to grab the permit.
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Dispatch 2 should observe the permit taken and skip.
-        dispatch("overrun", entry.clone(), &JobRunArgs::default(), None, None).await;
+        dispatch(
+            &registry,
+            "overrun",
+            entry.clone(),
+            &JobRunArgs::default(),
+            None,
+            None,
+        )
+        .await;
 
         // Only dispatch 1's handler should have actually run so far.
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -798,7 +845,15 @@ mod tests {
             .await;
         let entry = registry.get("slow").await.unwrap();
 
-        dispatch("slow", entry.clone(), &JobRunArgs::default(), None, None).await;
+        dispatch(
+            &registry,
+            "slow",
+            entry.clone(),
+            &JobRunArgs::default(),
+            None,
+            None,
+        )
+        .await;
 
         // The timeout fired; last_outcome must be Err.
         let state = entry.state.lock().unwrap();

@@ -880,6 +880,21 @@ pub async fn release_backend_write_lock(
         .migration_readonly
         .store(false, std::sync::atomic::Ordering::Relaxed);
 
+    // Hand the lock to whoever a deferral promised it to, if anybody. The
+    // releasing side never names the waiter — it clears the slot, and the
+    // promised job is made due now so the supervisor's next pass takes it
+    // first. Without this an operator-triggered run that was turned away
+    // just loses the next race too.
+    if let Some(promised) = state.core.job_registry.hand_over_backend_bytes().await {
+        tracing::info!(
+            target: "audit",
+            event = "backend_write_lock.handed_over",
+            caller_id = %auth_user.id,
+            job = %promised,
+            "🔓 write-lock released and handed to {promised}, which was waiting"
+        );
+    }
+
     if let Some(pool) = state.db_pool.as_ref() {
         if let Err(e) = crate::infrastructure::services::entry_backend::persist_migration_readonly(
             pool.as_ref(),
