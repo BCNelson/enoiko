@@ -95,7 +95,7 @@ use crate::application::ports::dedup_ports::{
 };
 use crate::application::services::blob_lifecycle_service::BlobLifecycleService;
 use crate::domain::errors::{DomainError, ErrorKind};
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 
 // ── CDC Constants ────────────────────────────────────────────────────────────
 
@@ -4757,7 +4757,7 @@ impl crate::infrastructure::scheduler::JobHandler for BlobHandler {
     /// window, and the orphan grace period covers that — pausing deletion
     /// would retain strictly more garbage for the same duration.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         DEDUP_GC_JOB_NAME

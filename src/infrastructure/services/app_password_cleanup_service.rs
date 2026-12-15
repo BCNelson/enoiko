@@ -33,8 +33,8 @@ use tracing::{error, info};
 use crate::application::ports::auth_ports::{AppPasswordStoragePort, DeadSweep, IdlePolicy};
 use crate::common::errors::DomainError;
 use crate::infrastructure::repositories::pg::AppPasswordPgRepository;
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use async_trait::async_trait;
 use std::time::Duration;
 
@@ -127,7 +127,7 @@ impl AppPasswordCleanupService {
 impl JobHandler for AppPasswordCleanupService {
     /// Nothing. Touches database rows only, never a stored object.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         APP_PASSWORD_CLEANUP_JOB_NAME

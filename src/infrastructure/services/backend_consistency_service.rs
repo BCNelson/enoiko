@@ -106,7 +106,7 @@ use async_trait::async_trait;
 use chrono::{Duration, Utc};
 
 use crate::domain::errors::DomainError;
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use sqlx::PgPool;
 
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
@@ -214,7 +214,7 @@ impl RecoverableJobHandler for BackendConsistencyCheck {
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         BACKEND_CONSISTENCY_JOB_NAME

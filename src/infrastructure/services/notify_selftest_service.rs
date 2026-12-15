@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobParam, JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome,
@@ -125,7 +125,7 @@ impl Default for NotifySelftestJob {
 impl RecoverableJobHandler for NotifySelftestJob {
     /// Nothing. Operates on a resource no backup reads.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::JOB_NAME

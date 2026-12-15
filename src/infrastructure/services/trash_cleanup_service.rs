@@ -6,8 +6,8 @@ use tracing::{debug, error, info, instrument};
 use crate::common::errors::Result;
 use crate::domain::repositories::trash_repository::TrashRepository;
 use crate::infrastructure::repositories::pg::trash_db_repository::TrashDbRepository;
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::services::blob_handler::BlobHandler;
 use async_trait::async_trait;
 
@@ -178,7 +178,7 @@ impl JobHandler for TrashCleanupService {
     /// window, and the orphan grace period covers that — pausing deletion
     /// would retain strictly more garbage for the same duration.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::JOB_NAME

@@ -40,7 +40,7 @@ use bytes::Bytes;
 use tokio::fs;
 
 use crate::application::ports::thumbnail_ports::{ThumbnailFormat, ThumbnailSize};
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -402,7 +402,7 @@ impl RecoverableJobHandler for ThumbDerivedImport {
     /// an existing hash, so a bundle taken alongside it simply contains an
     /// unreferenced blob, which is a tolerated orphan.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         THUMB_DERIVED_IMPORT_JOB_NAME

@@ -34,8 +34,8 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use tracing::info;
 
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 
 /// Parameter declaration table. Module scope so `JobHandler::parameters`
 /// returns a `'static` slice without stack-allocating per call.
@@ -90,7 +90,7 @@ impl FileTouchesCleanupService {
 impl JobHandler for FileTouchesCleanupService {
     /// Nothing. Touches database rows only, never a stored object.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::JOB_NAME

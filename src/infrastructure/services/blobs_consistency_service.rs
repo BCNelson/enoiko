@@ -71,7 +71,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 use crate::application::ports::blob_reference_ports::{BlobReferenceRegistry, RefLevel};
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -518,7 +518,7 @@ impl RecoverableJobHandler for BlobsConsistencyCheck {
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         BLOBS_CONSISTENCY_JOB_NAME
@@ -960,7 +960,7 @@ mod tests {
     impl crate::infrastructure::scheduler::JobHandler for NoopHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             self.0

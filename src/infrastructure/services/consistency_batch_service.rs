@@ -59,8 +59,8 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 
 pub const CONSISTENCY_BATCH_JOB_NAME: &str = "consistency_batch";
 
@@ -120,7 +120,7 @@ impl JobHandler for ConsistencyBatch {
     /// Nothing of its own — it dispatches other tenants, and each of those
     /// declares what it holds.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         CONSISTENCY_BATCH_JOB_NAME

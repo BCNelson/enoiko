@@ -61,7 +61,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::domain::entities::drive::{DriveKind, DrivePolicies, DrivePolicyOverrides};
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobParam, JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -224,7 +224,7 @@ impl RecoverableJobHandler for DrivePoliciesConsistencyCheck {
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         DRIVE_POLICIES_CONSISTENCY_JOB_NAME

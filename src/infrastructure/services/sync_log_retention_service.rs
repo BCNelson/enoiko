@@ -10,8 +10,8 @@ use crate::domain::repositories::sync_change_log_repository::SyncChangeLogReposi
 use crate::infrastructure::repositories::pg::calendar_sync_change_pg_repository::CalendarSyncChangePgRepository;
 use crate::infrastructure::repositories::pg::contact_sync_change_pg_repository::ContactSyncChangePgRepository;
 use crate::infrastructure::repositories::pg::folder_sync_change_pg_repository::FolderSyncChangePgRepository;
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 
 pub const SYNC_LOG_RETENTION_JOB_NAME: &str = "sync_log_retention";
 
@@ -191,7 +191,7 @@ impl SyncLogRetentionService {
 impl JobHandler for SyncLogRetentionService {
     /// Nothing. Touches database rows only, never a stored object.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         SYNC_LOG_RETENTION_JOB_NAME

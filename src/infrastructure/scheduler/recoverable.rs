@@ -2341,7 +2341,7 @@ mod tests {
     impl RecoverableJobHandler for TransientlyFailingHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "transient_failer"
@@ -2368,7 +2368,7 @@ mod tests {
     impl RecoverableJobHandler for PermanentlyFailingHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "permanent_failer"
@@ -2392,7 +2392,7 @@ mod tests {
     impl RecoverableJobHandler for CompletingHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "completer"
@@ -2413,7 +2413,7 @@ mod tests {
     impl RecoverableJobHandler for PausingHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "pauser"
@@ -2440,7 +2440,7 @@ mod tests {
     impl RecoverableJobHandler for RepairablePausingHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "repairable_pauser"
@@ -2469,7 +2469,7 @@ mod tests {
     impl RecoverableJobHandler for FailingHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "failer"
@@ -2493,7 +2493,7 @@ mod tests {
     impl RecoverableJobHandler for ResumeInspectHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             "resumer"
@@ -2523,7 +2523,7 @@ mod tests {
         impl RecoverableJobHandler for Annotated {
             /// Test double: exercises dispatch, not contention.
             fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-                &[]
+                crate::infrastructure::scheduler::NO_LOCK
             }
             fn name(&self) -> &str {
                 "annotated"

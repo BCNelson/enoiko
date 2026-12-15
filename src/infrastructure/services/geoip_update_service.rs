@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Utc};
 
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::services::ip_geolocation_service::IpGeoLocationService;
 
 /// DB-IP publishes one file per calendar month, named for that month.
@@ -331,7 +331,7 @@ impl GeoipUpdateJob {
 impl JobHandler for GeoipUpdateJob {
     /// Nothing. Operates on a resource no backup reads.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::NAME

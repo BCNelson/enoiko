@@ -29,10 +29,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tracing::info;
 
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobHandler, JobOutcome, JobParam, JobRegistry, JobRunArgs, JobStoreProvider, Mutates,
 };
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 
 /// Kept at module scope so `parameters()` can return a `'static` slice.
 static PARAMETERS: [JobParam; 1] = [JobParam::number(
@@ -77,7 +77,7 @@ impl JobRunsCleanupService {
 impl JobHandler for JobRunsCleanupService {
     /// Nothing. Touches database rows only, never a stored object.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::JOB_NAME

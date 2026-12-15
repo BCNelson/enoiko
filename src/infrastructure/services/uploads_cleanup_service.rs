@@ -38,8 +38,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use dashmap::DashMap;
 
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::services::chunked_upload_service::{
     ChunkedUploadService, UploadSession,
 };
@@ -82,7 +82,7 @@ impl JobHandler for UploadsCleanup {
     /// window, and the orphan grace period covers that — pausing deletion
     /// would retain strictly more garbage for the same duration.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::JOB_NAME

@@ -45,7 +45,7 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 
 use crate::application::ports::blob_reference_ports::{BlobReferenceRegistry, RefLevel};
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -184,7 +184,7 @@ impl RecoverableJobHandler for ManifestsConsistencyCheck {
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         MANIFESTS_CONSISTENCY_JOB_NAME

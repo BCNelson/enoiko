@@ -1,7 +1,7 @@
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::common::errors::DomainError;
 use crate::infrastructure::repositories::pg::UserPgRepository;
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{debug, error, info};
@@ -682,7 +682,7 @@ impl JobHandler for StorageUsageService {
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         USAGE_RECONCILE_JOB_NAME

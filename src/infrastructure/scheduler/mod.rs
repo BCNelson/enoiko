@@ -35,7 +35,8 @@ pub use engine::SchedulerEngine;
 pub use finding_notifier::FindingNotifier;
 pub use handler::JobHandler;
 pub use locks::{
-    Access, JobLock, LockConflict, LockDeclarationError, first_conflict, validate_declaration,
+    Access, JobLock, LockConflict, LockDeclarationError, NO_LOCK, first_conflict,
+    validate_declaration,
 };
 pub use pg_job_store::{PgJobStore, PgJobStoreProvider};
 pub use recoverable::{

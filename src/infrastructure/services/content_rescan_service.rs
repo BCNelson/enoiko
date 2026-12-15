@@ -58,7 +58,7 @@ use uuid::Uuid;
 use crate::application::dtos::display_helpers::category_order_for;
 use crate::domain::errors::DomainError;
 use crate::infrastructure::repositories::pg::file_metadata_repository::FileMetadataRepository;
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobParam, JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, ProgressKind,
     RecoverableJobHandler, RunOutcome, RunStatus, record_or_log,
@@ -470,7 +470,7 @@ impl RecoverableJobHandler for ContentRescan {
     /// an existing hash, so a bundle taken alongside it simply contains an
     /// unreferenced blob, which is a tolerated orphan.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         CONTENT_RESCAN_JOB_NAME

@@ -36,10 +36,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::application::ports::list_cleanup::ListCleanup;
-use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobHandler, JobOutcome, JobParam, JobRegistry, JobRunArgs, Mutates,
 };
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 
 pub struct ListConsistencyService {
     pool: Arc<PgPool>,
@@ -205,7 +205,7 @@ impl JobHandler for ListConsistencyService {
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         Self::JOB_NAME

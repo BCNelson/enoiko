@@ -35,7 +35,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use crate::infrastructure::scheduler::JobLock;
+use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus,
@@ -103,7 +103,7 @@ impl RecoverableJobHandler for BackendCacheCleanup {
     /// window, and the orphan grace period covers that — pausing deletion
     /// would retain strictly more garbage for the same duration.
     fn locks(&self) -> &'static [JobLock] {
-        &[]
+        NO_LOCK
     }
     fn name(&self) -> &str {
         BACKEND_CACHE_CLEANUP_JOB_NAME

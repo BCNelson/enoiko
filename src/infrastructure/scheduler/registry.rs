@@ -752,7 +752,7 @@ mod tests {
     impl JobHandler for DummyHandler {
         /// Test double: exercises dispatch, not contention.
         fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-            &[]
+            crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
             &self.name
@@ -808,7 +808,7 @@ mod tests {
         impl JobHandler for Contradictory {
             /// Test double: exercises dispatch, not contention.
             fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-                &[]
+                crate::infrastructure::scheduler::NO_LOCK
             }
             fn name(&self) -> &str {
                 "contradictory"
@@ -839,7 +839,7 @@ mod tests {
         impl JobHandler for Described {
             /// Test double: exercises dispatch, not contention.
             fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-                &[]
+                crate::infrastructure::scheduler::NO_LOCK
             }
             fn name(&self) -> &str {
                 "described"

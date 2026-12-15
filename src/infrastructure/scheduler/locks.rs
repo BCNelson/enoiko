@@ -30,6 +30,17 @@
 
 use super::types::Mutates;
 
+/// A job that holds nothing.
+///
+/// Named rather than a bare `&[]` for two reasons. It reads as a decision —
+/// an empty literal in a diff is indistinguishable from an author who did not
+/// think about it — and `grep NO_LOCK` enumerates every lock-free job, which
+/// is the question anyone auditing this will actually ask.
+///
+/// The reason still belongs on the line above it. The compiler guarantees an
+/// answer exists; only the comment makes it a considered one.
+pub const NO_LOCK: &[JobLock] = &[];
+
 /// How a run holds a resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
