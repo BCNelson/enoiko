@@ -32,7 +32,7 @@ Progress, kept current as work lands:
 | phase | state |
 |---|---|
 | §0 delete `backup.sh` | **NOT STARTED** — one implementation (job + CLI); its defects become the job's acceptance criteria |
-| §0b `storage.blobs.stored_bytes` | **NOT STARTED** — pulled forward from compression; see below |
+| §0b `storage.blobs.stored_bytes` | **SHIPPED** — `20261215120000_blobs_stored_bytes.sql`; new writes populate it from `put_blob*`'s return, pre-existing rows stay NULL |
 | §1 bundle format + manifest | **NOT STARTED** — the foundation everything composes on |
 | §2 backup as a registry job | **NOT STARTED** — DB dump + blob copy, ordering, reclaim interlock |
 | §3 restore + verification gate | **NOT STARTED** — asymmetric version rule, consistency pass, two modes (full / selective) |
@@ -149,7 +149,7 @@ restore today; it goes at the same time, by the same argument.
 
 ---
 
-## §0b — `storage.blobs.stored_bytes`, pulled forward **NOT STARTED**
+## §0b — `storage.blobs.stored_bytes`, pulled forward **SHIPPED**
 
 Decided 2026-11-15: land the column with the backup work rather than with
 compression, because the manifest needs it immediately and because having two
@@ -166,8 +166,18 @@ Two notes on filling it, since the compression plan's "`NULL` means not yet
 measured, filled by the next read or by `backend_consistency` under
 `?repair=true`" was written for a retrofit:
 
-- **New writes can populate it exactly**, at no cost: the writer knows how many
-  bytes it just handed the backend. No heuristic, no sweep.
+- **New writes populate it exactly**, at no cost: `put_blob*` already *returns*
+  the count it handed the backend — the encrypted wrapper frames the plaintext
+  and passes the inner backend's number straight back — and every caller was
+  discarding it. Threaded through all three registration paths (streaming
+  ingest's `settle_batch`, `store_loose_chunks`, and the rollback that surfaces
+  unregistered chunks to GC). No heuristic, no sweep, no extra I/O.
+- **Set on INSERT only, never on conflict.** The write path is idempotent-skip:
+  when the object exists the backend writes nothing and returns what it WOULD
+  have written, which is right under the same format pair and wrong for a row
+  written under an older one. `ON CONFLICT … SET stored_bytes =
+  EXCLUDED.stored_bytes` would therefore trade a measured value for a plausible
+  guess; `reupload_never_overwrites_a_measured_value` pins against it.
 - **Existing rows stay `NULL`** until a read or a repair sweep touches them, so
   the manifest must treat `blob_bytes` as a lower bound while any `NULL`
   remains — and say so, rather than reporting a confidently wrong total. A
