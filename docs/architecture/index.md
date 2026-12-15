@@ -74,6 +74,7 @@ src/
 - [Authorization Axes →](/architecture/authorization-axes) — gate vs scope vs grant: which question each answers, where each is enforced, and what a classic API request actually checks
 - [ReBAC Authorization →](/architecture/rebac-authorization)
 - [Where Authentication State Lives →](/architecture/auth-state-storage) — in-process handshakes vs persisted credentials; why multi-instance needs sticky sessions
+- [Cryptographic Posture →](/architecture/cryptographic-posture) — which primitive guards what, which a quantum computer breaks, and why that is a question about end-to-end encryption rather than about login
 - [Caching Architecture →](/architecture/caching)
 - [Resource Listing API →](/architecture/resource-listing)
 - [Storage Quotas →](/architecture/storage-quotas)

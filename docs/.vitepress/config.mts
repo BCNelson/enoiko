@@ -220,6 +220,7 @@ export default defineConfig({
             { text: "Derived and attached blobs", link: "/architecture/derived-and-attached-blobs" },
             { text: "User lifecycle", link: "/architecture/user-lifecycle" },
             { text: "Authentication model", link: "/architecture/auth-model" },
+            { text: "Cryptographic posture", link: "/architecture/cryptographic-posture" },
             { text: "Magic-link auth", link: "/architecture/magic-link-auth" },
             { text: "Background jobs", link: "/architecture/jobs" },
             {
