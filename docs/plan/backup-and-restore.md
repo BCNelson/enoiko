@@ -1208,11 +1208,20 @@ out of the instance just restored.
 
 **So the bundle is sensitive, and it already was.** It contains every file name,
 path, share, group and email address regardless of credentials; the hashes
-worsen a leak by a modest margin (Argon2, not plaintext) rather than changing
-the artifact's classification. The proportionate control is therefore the
-destination, not a new crypto layer in this codebase: encryption at rest
-(SSE-KMS, LUKS, ZFS) plus the restricted, delete-less credential from
-§ Operational surface.
+worsen a leak by a modest margin rather than changing the artifact's
+classification. The proportionate control is therefore the destination, not a
+new crypto layer in this codebase: encryption at rest (SSE-KMS, LUKS, ZFS) plus
+the restricted, delete-less credential from § Operational surface.
+
+**Provided the server setup stays out of it, which is the inverse of the same
+rule.** A stolen bundle is then in exactly the position of a stolen database:
+`opaque_envelope` without the OPRF key cannot be evaluated, so not one password
+guess can be tested — see § Not in the bundle and
+[Cryptographic Posture](/architecture/cryptographic-posture) § "If the database
+is stolen". That is what keeps "a modest margin" true. Put
+`OXICLOUD_AUTH_OPAQUE_SERVER_SETUP` in the bundle and the margin is no longer
+modest: the same artifact becomes an offline dictionary attack against every
+user, bounded only by Argon2id.
 
 ### Encryption is the operator's to add
 
