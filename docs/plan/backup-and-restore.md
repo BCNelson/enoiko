@@ -664,6 +664,10 @@ rather than new logic:
 
 Compare with today's final line: `echo "[restore] Done."`
 
+Each of those refusals needs a bundle that triggers it, or the gate is
+unproven — § Negative fixtures carries the matrix, including the orphan case
+that must *not* refuse.
+
 ### Restoring an older bundle: migrate in green, before verifying
 
 The ordering is **restore → migrate → verify → promote**, and the placement of
@@ -859,6 +863,63 @@ changes its formula, so pinning the exact string would fail *by design* and
 teach everyone to ignore the suite. Assert instead that the ETag is stable
 across two reads and that `If-None-Match` yields 304 — the mechanism, not the
 value.
+
+### Negative fixtures: every refusal has a bundle that triggers it
+
+Everything above tests that a *good* bundle restores. None of it tests that a
+*bad* one is refused, and a verifier that has never refused anything is
+indistinguishable from no verifier at all. Worse, the failure is silent in the
+direction that matters: an operator believes they hold a recoverable backup
+because the checks said so.
+
+So the suite carries deliberately damaged bundles, one per refusal path, and
+each asserts **which** refusal fires — not merely that something failed. A
+corruption that trips the wrong check is a bug: it means the diagnosis an
+operator reads at 3am points at the wrong half of the bundle.
+
+**Derived, not committed.** One good fixture plus a corruption function per
+case — truncate the dump, flip a byte in a blob, unlink a blob, rewrite a
+manifest field — so the corpus stays small and each case is self-describing.
+Same rule as every other binary fixture here: ship the generator, not thirteen
+damaged copies.
+
+| what is damaged | must be caught by | verdict |
+|---|---|---|
+| dump truncated / a byte flipped | `dump_sha256` at pre-flight | refuse before touching anything |
+| manifest absent, or not parseable | pre-flight | refuse, with a message, never a panic |
+| `blob_copied_count` disagrees with the directory | pre-flight | refuse |
+| a blob's bytes no longer hash to its name | §6 scrub, or the post-flight gate in deep mode | `blob_corrupted` → **blocks promote** |
+| a blob the dump references is absent | post-flight gate | `blob_missing_from_backend`, `data_loss` → **blocks promote** |
+| a blob nobody references is present | post-flight gate | `blob_orphaned` → reported, **must NOT block** |
+| `migration_head` newer than the binary | version gate | refuse, naming the head |
+| `product` is another fork's | product gate | refuse, naming the product |
+| `blob_format_max` above what the binary reads | format gate | refuse, naming the format |
+| encrypted bundle, key absent or wrong | verify | "key unavailable", never "corrupt" |
+| `expected.json` disagrees with the manifest | pre-flight | refuse — a hand-edited fixture |
+| backup interrupted mid-write | the manifest's own absence | refuse; see below |
+
+Three of those rows are load-bearing beyond their own case:
+
+- **The orphan row is the control.** A gate that refuses every damaged bundle
+  passes a test suite of damaged bundles while being useless, exactly as a
+  permission test where everyone is denied passes its refusal pin. An extra,
+  unreferenced blob must restore *successfully* with a finding, or the
+  `data_loss`-only carve-out from § Restoring an older bundle is not actually
+  implemented.
+- **"Key unavailable" is not "corrupt".** Those two diagnoses send an operator
+  to opposite ends of the runbook — one is a config fix, the other means reach
+  for an older generation. Conflating them is how a recoverable instance gets
+  declared lost.
+- **An interrupted backup must be refused, and that comes free if the manifest
+  is written LAST.** A bundle whose manifest exists is by construction a
+  bundle whose dump and blobs finished, so the manifest doubles as the
+  completion marker and no separate sentinel file is needed. §1 therefore has
+  to specify the write order, not just the fields.
+
+**And the refusal must leave the live instance untouched.** Each case asserts
+that too: the green side is discarded, nothing was promoted, production still
+answers. That is the property that makes a failed restore a non-event rather
+than a second incident, and it is only ever proven by trying.
 
 ### Tier the strictness
 
@@ -1430,3 +1491,5 @@ have to stay readable by definition.
 | `docs/guide/backup-and-restore.md`, per phase (2026-12-15) | Operator-facing, not implementor-facing, so it belongs in `guide/` rather than `architecture/`. Nobody recovers from a design document, and every operator-visible refusal must be lookup-able. |
 | One playbook seeds, exports, dry-runs, imports and verifies (2026-12-15) | Generate and verify in one run, so each generation is comparable to the last. The dry run needs no flag — `restore` already stops before `promote`, and steps 3 and 4 differing by one command is the property §7 rests on. |
 | The dataset is retained FOREVER (2026-12-15) | Every generation is replayed by every later version, so the suite answers "can Enoiko still read what it wrote N releases ago". Question 3 is about hosting, not retention. A change that cannot restore a retained generation is a breaking change. |
+| Negative fixtures, one per refusal path (2026-12-15) | A verifier that has never refused anything is indistinguishable from no verifier, and the failure is silent in the worst direction. Derived from one good bundle by a corruption function, each asserting WHICH refusal fires — plus the orphan case that must not refuse, which is the control. |
+| The manifest is written LAST (2026-12-15) | It then doubles as the completion marker: a bundle with a manifest is one whose dump and blobs finished, so an interrupted backup is refused with no separate sentinel. §1 specifies write order, not only fields. |
