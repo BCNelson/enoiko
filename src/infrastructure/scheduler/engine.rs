@@ -758,6 +758,41 @@ mod tests {
         assert_eq!(calls, 1);
     }
 
+    /// A CHANGED behaviour, pinned so it reads as a decision rather than an
+    /// accident.
+    ///
+    /// `backend_migration` under an operator's `External` quiesce used to
+    /// run and then fail inside its own `try_acquire` — "release it before
+    /// starting a migration" — because its old `is_backend_writer` was
+    /// `false` and the prologue skipped the check entirely. It now declares
+    /// an exclusive hold, `External` has no `holder_job()` so self-exclusion
+    /// does not apply, and the two conflict: the run is DEFERRED instead.
+    ///
+    /// That is the point of the one-slot queue. A triggered migration also
+    /// takes the promise, so releasing the external lock starts it
+    /// automatically rather than making the operator press the button again.
+    #[tokio::test]
+    async fn a_migration_under_an_external_lock_defers_instead_of_failing() {
+        const EXCL: &[crate::infrastructure::scheduler::JobLock] =
+            &[crate::infrastructure::scheduler::JobLock::BackendBytes(
+                crate::infrastructure::scheduler::Access::Exclusive,
+            )];
+        let external =
+            crate::application::services::backend_write_gate::BackendWriteLockReason::External {
+                admin_id: uuid::Uuid::nil(),
+                label: "nightly restic".to_string(),
+                acquired_at: Utc::now(),
+                expires_at: Utc::now(),
+            };
+        let (outcome, calls) = dispatch_under("backend_migration", EXCL, Some(external)).await;
+        assert_eq!(
+            deferred_reason(&outcome).as_deref(),
+            Some("backend_write_locked"),
+            "must defer, not run-then-fail: {outcome:?}"
+        );
+        assert_eq!(calls, 0, "the handler must not start under a quiesce");
+    }
+
     #[tokio::test]
     async fn panic_containment_via_translate_join() {
         // Directly exercise translate_join with a spawned panic — the

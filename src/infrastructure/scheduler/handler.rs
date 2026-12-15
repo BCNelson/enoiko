@@ -85,6 +85,51 @@ pub trait JobHandler: Send + Sync {
     /// incomplete", not "this work is executing".
     fn locks(&self, args: &JobRunArgs) -> &'static [crate::infrastructure::scheduler::JobLock];
 
+    /// The reason the dispatch prologue records when it takes the backend
+    /// write lock on this job's behalf.
+    ///
+    /// Defaulted to `Job { name, access }` — derived from [`Self::locks`], so
+    /// a job participates without inventing a reason. The default is
+    /// deliberately *not* persisted by the gate: if the process dies
+    /// mid-run the hold should simply be gone, because the run is gone too.
+    ///
+    /// **`None` means "I take my own."** `backend_migration` returns it,
+    /// because its reason carries `source` and `target` — values that live
+    /// in the run's PARAMS, not in `args`, so the prologue could not build
+    /// them — and because its hold must persist across a restart so a
+    /// resumed migration finds the instance still quiesced. A job answering
+    /// `None` is responsible for acquiring, releasing and rolling back its
+    /// own hold, and the prologue stays out of the way.
+    ///
+    /// Overriding with a typed reason is how a job gets a banner an operator
+    /// can read: "Migrating storage: local_main → s3_prod" rather than
+    /// "Background job running: backend_migration".
+    fn write_lock_reason(
+        &self,
+        args: &JobRunArgs,
+    ) -> Option<crate::application::services::backend_write_gate::BackendWriteLockReason> {
+        use crate::infrastructure::scheduler::Access;
+        let locks = self.locks(args);
+        if locks.is_empty() {
+            return None;
+        }
+        let access = if locks
+            .iter()
+            .any(|l| matches!(l, crate::infrastructure::scheduler::JobLock::BackendBytes(a) if *a == Access::Exclusive))
+        {
+            Access::Exclusive
+        } else {
+            Access::Shared
+        };
+        Some(
+            crate::application::services::backend_write_gate::BackendWriteLockReason::Job {
+                name: self.name().to_string(),
+                started_at: chrono::Utc::now(),
+                access,
+            },
+        )
+    }
+
     /// One execution. Called at the registered interval and (optionally)
     /// on admin trigger.
     ///
