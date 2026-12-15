@@ -675,6 +675,19 @@ true-by-construction when the fixture is made, and CI's only job is to assert
 they are *still* true under a new binary. Creating a fixture generation becomes
 `enoiko backup --with-expectations`, not maintaining JSON by hand.
 
+### A committed fixture carries no live secrets
+
+The DR profile keeps credential material on purpose (§ What IS in the bundle).
+A fixture is the opposite case — it is committed to the repository and kept
+forever — so it excludes `auth.sessions`, whose `refresh_token` values are live
+bearer secrets, and its users exist with a documented test password rather than
+a copied production hash. Everything `expected.json` asserts survives that: the
+`authz` entries name subjects and resources, not credentials, and the harness
+authenticates as a fixture user with the known password.
+
+No encryption is involved or needed. The fixture profile's answer to secrets is
+not to have any.
+
 ### Assert behaviour, not values, for anything we may intend to change
 
 The live example is the ETag. `docs/plan/normalize-file-dates.md` deliberately
@@ -936,6 +949,73 @@ So the manifest carries a `source` field (`live` or `snapshot`) from §1 onward.
 It costs nothing now and avoids a format bump later — which matters more than
 usual here, because old fixtures must stay readable by definition.
 
+## What IS in the bundle — and who encrypts it
+
+A DR bundle carries **credential material**, deliberately: `auth.users`
+(password hashes), `auth.app_passwords` (hashes + scope sets),
+`auth.device_codes`, and `auth.sessions` (refresh tokens). Decided 2026-11-15
+after weighing the alternative, because the alternative is worse than it reads:
+
+**Omitting credentials is not "users recover their passwords".** App passwords
+are device credentials, so dropping them means every synced desktop and mobile
+client in the fleet is reconfigured by hand after a restore — on a file-sync
+product, a larger outage than the one being recovered from. Password recovery
+also needs working mail, which is exactly what a real incident does not
+guarantee. Federated users would be fine; local-password users would be locked
+out of the instance just restored.
+
+**So the bundle is sensitive, and it already was.** It contains every file name,
+path, share, group and email address regardless of credentials; the hashes
+worsen a leak by a modest margin (Argon2, not plaintext) rather than changing
+the artifact's classification. The proportionate control is therefore the
+destination, not a new crypto layer in this codebase: encryption at rest
+(SSE-KMS, LUKS, ZFS) plus the restricted, delete-less credential from
+§ Operational surface.
+
+### Encryption is the operator's to add
+
+OxiCloud does not encrypt bundles. A bundle is a directory with a manifest, so
+`age`, `gpg`, `restic`, `borg` and provider-side SSE all wrap one without this
+project knowing. Building envelope encryption in would add a **second** artifact
+whose loss makes the backup worthless — on top of the blob KEK that § Not in the
+bundle already says must be backed up separately — for a feature whose whole
+purpose is recoverability.
+
+What "not preventing it" requires of the design, and the one seam it breaks:
+
+| | server-managed | operator-managed |
+|---|---|---|
+| who writes the bundle | scheduled `backup` job | `enoiko backup` from their cron / pipeline |
+| who protects it | destination encryption at rest | their archiver (`age`, `restic`, …) |
+| who scrubs it (§6) | **we do** — plaintext bundle at a destination we can read | **their tool does** — `restic check`, `borg check` |
+
+Those are the two supported arrangements, and the failure mode is the hybrid:
+a scheduled job writing bundles that an operator then encrypts **in place**
+leaves §6 unable to read them, so the scrub silently verifies nothing. Operator
+encryption and the built-in scrub are alternatives, not layers — and the
+manifest's digests are what let their archiver's verify mean something.
+
+**The asymmetric design stays recorded, with a trigger rather than a date.**
+Where the destination is not yours to trust — someone else's S3, a partner's
+NAS — application-level encryption is the right answer, and public-key is the
+right shape: the server encrypts unattended with the public half and never
+holds a decryption key, while restore supplies the private half at the CLI.
+That is the case to build it for; destination-side encryption covers everything
+before it.
+
+### Restoring sessions resurrects them
+
+A consequence worth an explicit flag rather than a surprise. Refresh tokens are
+DPoP-bound through `cnf.jkt` to keys the clients still hold, so restoring
+`auth.sessions` keeps every client working across a restore — which is the
+point. It also brings back a session that was **revoked** between the backup
+and the incident, and an app password whose scopes were **narrowed** afterwards
+returns with the wider set.
+
+So `restore --revoke-sessions`: off by default, for seamless DR; on when the
+incident being recovered from is a compromise rather than a disk. The operator's
+call, not ours, because only they know which of the two it is.
+
 ## Not in the bundle
 
 State this loudly, in the operator docs as well as here. A bundle that silently
@@ -1027,3 +1107,6 @@ have to stay readable by definition.
 | `blob_format_max` in the manifest | A second, independent gate next to `migration_head`. Blob readability is not a schema question. |
 | `stored_bytes` lands now (§0b) | Pulled forward from the compression plan; additive, no format implications. |
 | Vault drives are behavioural-only in `expected.json` | The server cannot verify what it cannot read; only the user can. |
+| DR bundles keep credentials; fixtures keep none | Omitting them turns a restore into a fleet-wide device reconfiguration. A fixture is committed forever, so it excludes `auth.sessions` and uses a documented test password. |
+| OxiCloud does not encrypt bundles — operators may | A bundle is a directory; `age` / `restic` / SSE wrap one without us. Building it in would add a second artifact whose loss makes the backup worthless. Operator encryption and §6's scrub are alternatives, not layers. |
+| `restore --revoke-sessions`, default off | Restoring sessions keeps clients working (DPoP-bound to keys they still hold) but resurrects revoked ones. Only the operator knows whether the incident was a disk or a compromise. |
