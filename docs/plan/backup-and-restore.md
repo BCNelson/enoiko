@@ -1081,6 +1081,44 @@ stored form starts changing underneath it.
 
 ---
 
+## The operator guide is a deliverable, not a follow-up
+
+**`docs/guide/backup-and-restore.md`**, linked from `docs/guide/index.md`. The
+audience is the operator, not the implementor: the design reasoning stays in
+this plan and the mechanism in `docs/architecture/`, while the guide tells
+somebody what to type when the instance is down and they have not read either.
+
+A backup feature whose operator documentation is missing is not a shipped
+backup feature — nobody recovers from a design document. So each phase lands
+its own slice of the guide, in the same PR, the way a regression lands with its
+pin.
+
+What it covers, in the order an operator meets it:
+
+1. **Configure a destination** — the backend-locator form, the free-space
+   check, and the restricted credential that cannot delete.
+2. **Take one** — the three doors (schedule, admin trigger, `enoiko backup`),
+   and which to use when.
+3. **What is in a bundle and what is NOT.** The loudest section on the page:
+   the KEK and the config are *not* in it, and a bundle without them is
+   landfill. § Not in the bundle is correct but reads as reference; here it
+   needs to read as a warning.
+4. **Verify one** — `verify`, what it proves, and that it needs the key.
+5. **Restore** — the four steps, where it stops, what `promote` does, and when
+   to pass `--revoke-sessions`.
+6. **Set up the exercise (§7)** — cadence, what a failed run looks like, and
+   that a run which did not happen alerts too.
+7. **Recover one deleted thing** — Mode B in runbook form, since that is the
+   request an operator actually gets.
+
+One testable property to keep it honest: **every operator-visible refusal in
+the code appears here with what to do about it.** The version refusal, the
+foreign-`product` refusal, a `data_loss` finding blocking a promote versus a
+regenerable one that does not, a destination with insufficient space. An error
+message an operator cannot look up is a support ticket by construction.
+
+---
+
 ## Incremental — which half, and for which profile
 
 "Can backups be incremental?" has a different answer for each half, and the
@@ -1319,3 +1357,4 @@ have to stay readable by definition.
 | Migrations run in green, before verification (2026-12-15) | Verifying first would promote a database whose migrations were never shown to apply. A failure in green costs nothing: no promote, bundle unmutated, retry available. |
 | The gate blocks on `data_loss` findings only (2026-12-15) | Regenerable state — `stored_bytes` NULL, a thumbnail not yet imported — would otherwise fail every older-bundle restore for reasons that are not failures. |
 | §7 is `restore` minus the promote (2026-12-15) | A drill on its own code path proves nothing about the real one. Same four steps, teardown instead of promotion, blobs read-only so it costs no second copy. |
+| `docs/guide/backup-and-restore.md`, per phase (2026-12-15) | Operator-facing, not implementor-facing, so it belongs in `guide/` rather than `architecture/`. Nobody recovers from a design document, and every operator-visible refusal must be lookup-able. |
