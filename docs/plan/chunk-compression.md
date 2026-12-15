@@ -208,17 +208,22 @@ smart-skip semantics).
 
 ## 7. Schema
 
-One new column:
+One new column, **already shipped** — `migrations/20261215120000_blobs_stored_bytes.sql`,
+pulled forward by §0b of [`backup-and-restore.md`](backup-and-restore.md)
+because the backup manifest needed the number first. Do not write a second
+migration for it:
 
 ```sql
-ALTER TABLE storage.blobs ADD COLUMN stored_bytes BIGINT;
+ALTER TABLE storage.blobs ADD COLUMN IF NOT EXISTS stored_bytes BIGINT;
 ```
 
 `storage.blobs.size` keeps meaning **logical** size (plaintext
 bytes, what the file layer sees — unchanged). `stored_bytes` is the
 on-backend size including header, nonce, tag, and compressed body.
-`NULL` means "not yet measured", filled in by the next read or by
-`backend_consistency` under `?repair=true`. Needed for:
+New writes populate it exactly (the backend's `put_blob*` returns the
+framed byte count); pre-existing rows stay `NULL`, meaning "not yet
+measured", and **the backfill is still this plan's to build** — the
+next read, or `backend_consistency` under `?repair=true`. Needed for:
 
 - Backend quota accuracy on S3/Azure (we bill ourselves against the
   wire bytes, not the plaintext bytes).
@@ -275,7 +280,8 @@ New fields and metrics:
 1. `BlobFormat::V3` variant + classify + `head_format` plumb-through.
    No writer changes yet; reads of V3 should Just Work before any
    V3 blob exists.
-2. `storage.blobs.stored_bytes` migration + backfill-on-read.
+2. ~~`storage.blobs.stored_bytes` migration~~ **shipped** (§7) — write-path
+   population included. Backfill-on-read is what remains of this step.
 3. Writer gate — compressibility heuristic + per-drive policy env
    vars + `V3` emission path.
 4. `backend_rotate` decision-table rows + per-blob counters.

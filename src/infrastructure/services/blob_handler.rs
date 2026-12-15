@@ -245,8 +245,11 @@ fn ingest_overlap_enabled() -> bool {
 struct IngestState {
     /// Pre-existing chunks whose ref_count this session bumped (distinct).
     pinned: Vec<String>,
-    /// Chunks written to the backend but not yet registered: (hash, size).
-    written: Vec<(String, i64)>,
+    /// Chunks written to the backend but not yet registered:
+    /// (hash, logical size, stored size). The third element is what the
+    /// backend reported writing — header + nonce + ciphertext + tag — and
+    /// lands in `storage.blobs.stored_bytes`.
+    written: Vec<(String, i64, i64)>,
 }
 
 struct IngestGuard {
@@ -297,7 +300,7 @@ impl IngestGuard {
         pool: Arc<PgPool>,
         backend: Arc<dyn BlobStorageBackend>,
         pinned: Vec<String>,
-        written: Vec<(String, i64)>,
+        written: Vec<(String, i64, i64)>,
     ) {
         if !pinned.is_empty()
             && let Err(e) = sqlx::query(
@@ -323,11 +326,18 @@ impl IngestGuard {
         // sweep can reclaim the bytes — a backend file with no PG row would be
         // invisible to it. ON CONFLICT DO NOTHING keeps a concurrent
         // uploader's row (and its references) intact.
-        // `written` is owned and dead after this rollback — unzip it (moving each
-        // 64-byte hash String out) instead of cloning every hash purely to
-        // reshape for `sync_blobs(&[String])` + the UNNEST bind.
+        // `written` is owned and dead after this rollback — split it by moving
+        // each 64-byte hash String out, instead of cloning every hash purely
+        // to reshape for `sync_blobs(&[String])` + the UNNEST bind.
         // (benches/ROUND23.md §U1)
-        let (hashes, sizes): (Vec<String>, Vec<i64>) = written.into_iter().unzip();
+        let mut hashes: Vec<String> = Vec::with_capacity(written.len());
+        let mut sizes: Vec<i64> = Vec::with_capacity(written.len());
+        let mut stored: Vec<i64> = Vec::with_capacity(written.len());
+        for (hash, size, stored_size) in written {
+            hashes.push(hash);
+            sizes.push(size);
+            stored.push(stored_size);
+        }
         // The registration below is gated on this succeeding, and that gate
         // is the whole point: it is the one compensation in this path whose
         // failure errs toward LOSS rather than leak.
@@ -368,12 +378,14 @@ impl IngestGuard {
             return;
         }
         if let Err(e) = sqlx::query(
-            "INSERT INTO storage.blobs (hash, size, ref_count, orphaned_at)
-             SELECT h, s, 0, now() FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
+            "INSERT INTO storage.blobs (hash, size, ref_count, orphaned_at, stored_bytes)
+             SELECT h, s, 0, now(), b
+               FROM UNNEST($1::text[], $2::bigint[], $3::bigint[]) AS t(h, s, b)
              ON CONFLICT (hash) DO NOTHING",
         )
         .bind(&hashes)
         .bind(&sizes)
+        .bind(&stored)
         .execute(pool.as_ref())
         .await
         {
@@ -2137,7 +2149,7 @@ impl BlobHandler {
         futures::pin_mut!(frames);
 
         let mut received: Vec<(String, u64)> = Vec::new();
-        let mut new_rows: Vec<(String, i64)> = Vec::new();
+        let mut new_rows: Vec<(String, i64, i64)> = Vec::new();
         // Intra-request dedup set keyed on the raw 32-byte BLAKE3 digest
         // (`[u8; 32]`, `Copy` — no per-distinct-chunk 64-byte `String` heap
         // key), mirroring the streaming ingest loop (benches/ROUND17.md §D2).
@@ -2157,12 +2169,14 @@ impl BlobHandler {
             let hash = digest.to_hex().to_string();
             let len = data.len();
             if seen.insert(*digest.as_bytes()) {
-                self.backend
+                // Returns the framed byte count — see `settle_batch`.
+                let stored = self
+                    .backend
                     .put_blob_from_bytes_unsynced(&hash, data)
                     .await?;
                 // First occurrence: `received` needs a copy, `new_rows` moves it.
                 received.push((hash.clone(), len as u64));
-                new_rows.push((hash, len as i64));
+                new_rows.push((hash, len as i64, stored as i64));
             } else {
                 // Duplicate within this request — move the hex into `received`
                 // (no clone; the blob is already registered by its first
@@ -2174,18 +2188,27 @@ impl BlobHandler {
         if !new_rows.is_empty() {
             // Durability before visibility — same invariant as the ingest
             // engine: no PG row may ever point at unsynced bytes.
-            // `new_rows` is owned and dead after this block — unzip (move the
-            // hash Strings out) instead of cloning each one for the reshape +
-            // UNNEST bind. (benches/ROUND23.md §U1)
-            let (hashes, sizes): (Vec<String>, Vec<i64>) = new_rows.into_iter().unzip();
+            // `new_rows` is owned and dead after this block — split it by
+            // moving the hash Strings out, instead of cloning each one for the
+            // reshape + UNNEST bind. (benches/ROUND23.md §U1)
+            let mut hashes: Vec<String> = Vec::with_capacity(new_rows.len());
+            let mut sizes: Vec<i64> = Vec::with_capacity(new_rows.len());
+            let mut stored: Vec<i64> = Vec::with_capacity(new_rows.len());
+            for (hash, size, stored_size) in new_rows {
+                hashes.push(hash);
+                sizes.push(size);
+                stored.push(stored_size);
+            }
             self.backend.sync_blobs(&hashes).await?;
             sqlx::query(
-                "INSERT INTO storage.blobs (hash, size, ref_count, orphaned_at)
-                 SELECT h, s, 0, now() FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
+                "INSERT INTO storage.blobs (hash, size, ref_count, orphaned_at, stored_bytes)
+                 SELECT h, s, 0, now(), b
+                   FROM UNNEST($1::text[], $2::bigint[], $3::bigint[]) AS t(h, s, b)
                  ON CONFLICT (hash) DO NOTHING",
             )
             .bind(&hashes)
             .bind(&sizes)
+            .bind(&stored)
             .execute(self.pool.as_ref())
             .await
             .map_err(|e| {
@@ -2454,11 +2477,12 @@ impl BlobHandler {
         // PUT), then one batched INSERT. A crash before the INSERT leaves
         // only unreferenced files; never a row pointing at unsynced bytes.
         // No settle is in flight past this point — the lock is uncontended.
-        let (new_hashes, new_sizes): (Vec<String>, Vec<i64>) = {
+        let (new_hashes, new_sizes, new_stored): (Vec<String>, Vec<i64>, Vec<i64>) = {
             let st = guard.state.lock().await;
             (
-                st.written.iter().map(|(h, _)| h.clone()).collect(),
-                st.written.iter().map(|(_, s)| *s).collect(),
+                st.written.iter().map(|(h, _, _)| h.clone()).collect(),
+                st.written.iter().map(|(_, s, _)| *s).collect(),
+                st.written.iter().map(|(_, _, b)| *b).collect(),
             )
         };
         if !new_hashes.is_empty() {
@@ -2467,14 +2491,23 @@ impl BlobHandler {
                 return Err(e);
             }
 
+            // `stored_bytes` is set on INSERT only. On conflict the object
+            // was already on the backend, so the count above is what this
+            // write WOULD have produced rather than what is actually
+            // stored — equal under the same format pair, wrong for a row
+            // written under an older one. A NULL that `backend_consistency`
+            // later measures beats a plausible wrong number: §0b of
+            // `docs/plan/backup-and-restore.md` has the reasoning.
             let registered = sqlx::query(
-                "INSERT INTO storage.blobs (hash, size, ref_count)
-                 SELECT h, s, 1 FROM UNNEST($1::text[], $2::bigint[]) AS t(h, s)
+                "INSERT INTO storage.blobs (hash, size, ref_count, stored_bytes)
+                 SELECT h, s, 1, b
+                   FROM UNNEST($1::text[], $2::bigint[], $3::bigint[]) AS t(h, s, b)
                  ON CONFLICT (hash) DO UPDATE
                    SET ref_count = storage.blobs.ref_count + 1, orphaned_at = NULL",
             )
             .bind(&new_hashes)
             .bind(&new_sizes)
+            .bind(&new_stored)
             .execute(self.pool.as_ref())
             .await;
 
@@ -2605,25 +2638,33 @@ impl BlobHandler {
 
         // Unsynced writes — durability comes from the single end-of-stream
         // sweep, before any PG row references these chunks.
-        let results: Vec<Result<(String, i64), DomainError>> = stream::iter(to_write)
+        let results: Vec<Result<(String, i64, i64), DomainError>> = stream::iter(to_write)
             .map(|(hash, data)| {
                 let backend = backend.clone();
                 let rewrite = contested.contains(&hash);
                 async move {
                     let len = data.len() as i64;
-                    if rewrite {
-                        // Queued for deletion means nothing referenced these
-                        // bytes, so their provenance is unverified — a truncated
-                        // or half-written object from an earlier failure would be
-                        // silently adopted by the idempotent-skip path, which
-                        // writes nothing when the object merely EXISTS. Rewrite
-                        // instead. Paid only on this rare path, and it makes a
-                        // re-upload self-heal an orphan rather than inherit it.
-                        backend.put_blob_from_bytes_replace(&hash, data).await?;
+                    // `rewrite`: queued for deletion means nothing referenced
+                    // these bytes, so their provenance is unverified — a
+                    // truncated or half-written object from an earlier failure
+                    // would be silently adopted by the idempotent-skip path,
+                    // which writes nothing when the object merely EXISTS.
+                    // Rewrite instead. Paid only on this rare path, and it
+                    // makes a re-upload self-heal an orphan rather than
+                    // inherit it.
+                    //
+                    // The returned count is the STORED size — the backend
+                    // chain frames the plaintext (OXCPT header + nonce +
+                    // tag) before writing, so this is the only place that
+                    // number is known without a round trip. Every caller
+                    // used to discard it; `storage.blobs.stored_bytes` is
+                    // where it now lands.
+                    let stored = if rewrite {
+                        backend.put_blob_from_bytes_replace(&hash, data).await?
                     } else {
-                        backend.put_blob_from_bytes_unsynced(&hash, data).await?;
-                    }
-                    Ok((hash, len))
+                        backend.put_blob_from_bytes_unsynced(&hash, data).await?
+                    };
+                    Ok((hash, len, stored as i64))
                 }
             })
             .buffer_unordered(Self::CHUNK_UPLOAD_CONCURRENCY)
@@ -6896,5 +6937,226 @@ mod gc_reference_authority_integration_tests {
             "manifest survived but its content is unreadable — chunk-level \
              reclamation followed the same zero counter"
         );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Integration tests for `storage.blobs.stored_bytes` — §0b of
+// `docs/plan/backup-and-restore.md`. The backup manifest reports a stored
+// total, so a write path that silently leaves the column NULL, or one that
+// clobbers a measured value with a guess, surfaces as a confidently wrong
+// number in an operator's bundle rather than as a failing test.
+//
+// Fixtures mirror the two suites above (own pool, own temp backend, salted
+// content so a row leaked by a panicked run cannot collide).
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(feature = "integration_tests")]
+#[allow(dead_code)]
+mod stored_bytes_integration_tests {
+    use super::*;
+    use crate::infrastructure::services::encrypted_blob_backend::EncryptedBlobBackend;
+    use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+    use crate::integration_test_support::{ensure_clean_test_db, test_db_url};
+    use sqlx::postgres::PgPoolOptions;
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    async fn test_pool() -> Arc<PgPool> {
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&test_db_url())
+            .await
+            .expect("connect to test DB — run tests/common/spawn-db.sh first");
+        ensure_clean_test_db(&pool).await;
+        Arc::new(pool)
+    }
+
+    async fn plain_svc(pool: &Arc<PgPool>, dir: &TempDir) -> BlobHandler {
+        let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
+        backend.initialize().await.expect("init backend");
+        BlobHandler::new(backend, pool.clone(), pool.clone())
+    }
+
+    async fn encrypted_svc(pool: &Arc<PgPool>, dir: &TempDir) -> BlobHandler {
+        let inner = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
+        inner.initialize().await.expect("init backend");
+        let key = EncryptedBlobBackend::generate_key();
+        let backend = Arc::new(EncryptedBlobBackend::new_single_aes(inner, &key));
+        BlobHandler::new(backend, pool.clone(), pool.clone())
+    }
+
+    /// Unique content of `len` bytes — the random tail keeps every run's
+    /// hashes distinct in the shared test database.
+    fn content(len: usize) -> Vec<u8> {
+        let mut data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        data.extend_from_slice(Uuid::new_v4().as_bytes());
+        data
+    }
+
+    fn stream_of(data: Vec<u8>) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
+        futures::stream::once(async move { Ok(Bytes::from(data)) })
+    }
+
+    /// The named blob rows as (hash, size, stored_bytes).
+    async fn chunk_rows(pool: &PgPool, hashes: &[String]) -> Vec<(String, i64, Option<i64>)> {
+        sqlx::query_as::<_, (String, i64, Option<i64>)>(
+            "SELECT hash, size, stored_bytes FROM storage.blobs
+              WHERE hash = ANY($1) ORDER BY hash",
+        )
+        .bind(hashes)
+        .fetch_all(pool)
+        .await
+        .expect("read blob rows")
+    }
+
+    async fn chunk_hashes_of(svc: &BlobHandler, file_hash: &str) -> Vec<String> {
+        svc.manifest_chunk_list(file_hash)
+            .await
+            .expect("manifest lookup")
+            .expect("manifest exists")
+            .0
+            .into_iter()
+            .map(|(h, _)| h)
+            .collect()
+    }
+
+    async fn cleanup(pool: &PgPool, file_hash: &str, chunks: &[String]) {
+        let _ = sqlx::query("DELETE FROM storage.chunk_manifests WHERE file_hash = $1")
+            .bind(file_hash)
+            .execute(pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM storage.blobs WHERE hash = ANY($1)")
+            .bind(chunks)
+            .execute(pool)
+            .await;
+    }
+
+    /// A new write measures the stored size exactly, and the number it
+    /// records is the FRAMED one — `put_blob*` returns what the backend
+    /// chain wrote, not what the caller handed in. On a plaintext backend
+    /// the two coincide; under encryption the row must be larger by the
+    /// OXCPT header + nonce + tag.
+    ///
+    /// Asserted as an inequality rather than `size + 43`: the framing width
+    /// is not a contract and compression will change it. What must hold is
+    /// that the column reflects the backend's bytes and never the
+    /// plaintext's.
+    #[tokio::test]
+    async fn new_writes_record_the_framed_size() {
+        let pool = test_pool().await;
+
+        let plain_dir = TempDir::new().unwrap();
+        let plain = plain_svc(&pool, &plain_dir).await;
+        let plain_hash = plain
+            .store_from_stream(stream_of(content(32 * 1024)), None)
+            .await
+            .expect("plain store")
+            .hash()
+            .to_string();
+        let plain_chunks = chunk_hashes_of(&plain, &plain_hash).await;
+
+        for (hash, size, stored) in chunk_rows(&pool, &plain_chunks).await {
+            let stored = stored.unwrap_or_else(|| {
+                panic!(
+                    "plaintext backend left stored_bytes NULL for {hash} — a new \
+                     write knows its own byte count, so the manifest would report \
+                     a lower bound for no reason"
+                )
+            });
+            assert_eq!(
+                stored, size,
+                "no framing on a plaintext backend, so stored must equal logical \
+                 for {hash}"
+            );
+        }
+
+        let enc_dir = TempDir::new().unwrap();
+        let enc = encrypted_svc(&pool, &enc_dir).await;
+        let enc_hash = enc
+            .store_from_stream(stream_of(content(32 * 1024)), None)
+            .await
+            .expect("encrypted store")
+            .hash()
+            .to_string();
+        let enc_chunks = chunk_hashes_of(&enc, &enc_hash).await;
+
+        for (hash, size, stored) in chunk_rows(&pool, &enc_chunks).await {
+            let stored = stored
+                .unwrap_or_else(|| panic!("encrypted backend left stored_bytes NULL for {hash}"));
+            assert!(
+                stored > size,
+                "an encrypted blob is framed (OXCPT header + nonce + tag), so \
+                 stored_bytes must exceed the logical size — got {stored} vs {size} \
+                 for {hash}, meaning the PLAINTEXT length was recorded and the \
+                 manifest would under-report the backend"
+            );
+        }
+
+        cleanup(&pool, &plain_hash, &plain_chunks).await;
+        cleanup(&pool, &enc_hash, &enc_chunks).await;
+    }
+
+    /// A later upload of content already on the backend must NOT rewrite a
+    /// measured `stored_bytes`.
+    ///
+    /// The write path is idempotent-skip: when the object exists the backend
+    /// writes nothing and returns what it WOULD have written. That equals the
+    /// stored length under the same format pair and is wrong for a row
+    /// written under an older one, so the registration sets the column on
+    /// INSERT only. The obvious "improvement" — `ON CONFLICT … SET
+    /// stored_bytes = EXCLUDED.stored_bytes`, or a COALESCE to fill NULLs —
+    /// replaces a measured value with a plausible guess, which is the one
+    /// outcome §0b rules out: a NULL that `backend_consistency` later
+    /// measures beats a confident wrong number.
+    #[tokio::test]
+    async fn reupload_never_overwrites_a_measured_value() {
+        let pool = test_pool().await;
+        let dir = TempDir::new().unwrap();
+        let svc = encrypted_svc(&pool, &dir).await;
+
+        let data = content(24 * 1024);
+        let file_hash = svc
+            .store_from_stream(stream_of(data.clone()), None)
+            .await
+            .expect("first store")
+            .hash()
+            .to_string();
+        let chunks = chunk_hashes_of(&svc, &file_hash).await;
+
+        // Stands in for a value measured by a repair sweep: a sentinel no
+        // framing could produce, so a later write of it is detectable.
+        const SENTINEL: i64 = 7;
+        sqlx::query("UPDATE storage.blobs SET stored_bytes = $1 WHERE hash = ANY($2)")
+            .bind(SENTINEL)
+            .bind(&chunks)
+            .execute(pool.as_ref())
+            .await
+            .expect("plant sentinel");
+
+        // Drop the manifest so the second upload re-runs ingest instead of
+        // short-circuiting on an existing file hash. The chunk rows and the
+        // backend objects both survive, which is the state the conflict
+        // branch exists for.
+        sqlx::query("DELETE FROM storage.chunk_manifests WHERE file_hash = $1")
+            .bind(&file_hash)
+            .execute(pool.as_ref())
+            .await
+            .expect("drop manifest");
+
+        svc.store_from_stream(stream_of(data), None)
+            .await
+            .expect("second store");
+
+        for (hash, _size, stored) in chunk_rows(&pool, &chunks).await {
+            assert_eq!(
+                stored,
+                Some(SENTINEL),
+                "re-uploading content already on the backend overwrote the \
+                 measured stored_bytes for {hash} — the registration must set the \
+                 column on INSERT only, never on conflict"
+            );
+        }
+
+        cleanup(&pool, &file_hash, &chunks).await;
     }
 }
