@@ -772,6 +772,55 @@ The fixture is created once per released version, committed, and restored by
 every later version. CI iterates over **every** retained generation, so
 upgrade-from-two-versions-back is covered and not just N−1.
 
+### The playbook: seed, export, dry-run, import, verify
+
+A fixture is not hand-assembled. One script drives the whole round trip, and
+its output is the dataset — generate and verify in the same run, so a
+generation created next release is comparable to the last.
+
+1. **Seed through the public API**, never by SQL. Users (internal and
+   external), groups, a personal drive and a shared one, a folder tree, files
+   of every shape that matters — small, multi-chunk, two with identical content
+   so dedup is exercised, one with a thumbnail, one on an encrypted drive — a
+   link share and a role grant with an expiry, calendars with a VEVENT and a
+   VTODO, an address book with contacts and a group, favourites, recent items,
+   a trashed file, an app password.
+2. **Export** — `enoiko backup --with-expectations`.
+3. **Dry-run import** — and this needs no new flag, because `restore` already
+   stops before promotion: restore into green, migrate, verify against
+   `expected.json`, and assert it passes *without* promoting. Teardown.
+4. **Real import** — the same restore, then `promote`, then re-assert through
+   the live API against the same `expected.json`. Steps 3 and 4 differing by
+   one command is the property §7 depends on; the playbook is what proves it
+   holds.
+5. **Retain** — the bundle becomes fixture generation N.
+
+**The seed must leave no schema carrying user data empty.** A fixture that
+never created a contact cannot catch a `carddav` migration breaking, and the
+pass is indistinguishable from real coverage. So the playbook asserts, at seed
+time, that every user-data table it is responsible for is non-empty — `auth`,
+`storage`, `caldav`, `carddav`, `audio`, `faces`, `collab`, `notif` — and fails
+loudly when a new schema arrives without being added here. That assertion is
+the difference between a dataset and a reassuring one.
+
+### The dataset is permanent, and that is the point
+
+Each generation is committed once and **replayed by every later version of
+Enoiko, forever**. The corpus only grows: `0.10`'s bundle is still restored by
+`0.14`'s binary, so the suite answers "is Enoiko still able to read what it
+wrote N releases ago" rather than only "does it round-trip today".
+
+That makes it the standing guarantee against upgrade breakage, and it is why
+every later decision in this plan has to keep old bundles readable — the
+asymmetric version rule, the brand-free manifest keys, `blob_format_max` as a
+gate, migrations running in green. Each exists so that this corpus never has to
+be retired. A change that cannot restore a retained generation is a breaking
+change, and the suite is where it is discovered rather than in an operator's
+incident.
+
+[Open question 3](#open-questions) — in-repo, LFS, or release assets — is
+therefore about hosting, not about retention. Retention is decided: forever.
+
 ### `expected.json` is generated, never hand-written
 
 The backup tool emits it at creation time by reading the instance **through the
@@ -1324,7 +1373,9 @@ kind.
 3. **Where do fixture bundles live?** In-repo (simple, but grows the clone
    forever), Git LFS, or release assets fetched by CI. Affects nothing in the
    format; decide before the first fixture is committed, because moving them
-   later rewrites history.
+   later rewrites history. Hosting only — retention is settled at *forever*
+   (§ The dataset is permanent), so the question is where a growing corpus
+   lives, not whether it grows.
 4. **Should `expected.json` be generated for the DR profile too?** It costs
    little and would make every operator backup self-verifying on restore, not
    just the CI ones.
@@ -1367,3 +1418,5 @@ have to stay readable by definition.
 | The gate blocks on `data_loss` findings only (2026-12-15) | Regenerable state — `stored_bytes` NULL, a thumbnail not yet imported — would otherwise fail every older-bundle restore for reasons that are not failures. |
 | §7 is `restore` minus the promote (2026-12-15) | A drill on its own code path proves nothing about the real one. Same four steps, teardown instead of promotion, blobs read-only so it costs no second copy. |
 | `docs/guide/backup-and-restore.md`, per phase (2026-12-15) | Operator-facing, not implementor-facing, so it belongs in `guide/` rather than `architecture/`. Nobody recovers from a design document, and every operator-visible refusal must be lookup-able. |
+| One playbook seeds, exports, dry-runs, imports and verifies (2026-12-15) | Generate and verify in one run, so each generation is comparable to the last. The dry run needs no flag — `restore` already stops before `promote`, and steps 3 and 4 differing by one command is the property §7 rests on. |
+| The dataset is retained FOREVER (2026-12-15) | Every generation is replayed by every later version, so the suite answers "can Enoiko still read what it wrote N releases ago". Question 3 is about hosting, not retention. A change that cannot restore a retained generation is a breaking change. |
