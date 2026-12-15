@@ -42,7 +42,14 @@ use super::types::Mutates;
 pub const NO_LOCK: &[JobLock] = &[];
 
 /// How a run holds a resource.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Serializable because it travels inside a persisted
+/// `BackendWriteLockReason::Job` — a restart has to recover not just THAT a
+/// job held the gate but whether it held it exclusively.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum Access {
     /// Many runs may hold it at once; no holder may mutate the resource.
     Shared,

@@ -76,6 +76,28 @@ pub enum BackendWriteLockReason {
     /// hold/release call as backup.
     Rotation { entry: String },
 
+    /// A background job's run holds it, taken by the dispatch prologue on
+    /// the strength of the job's own `locks()` declaration rather than by
+    /// any call in the handler.
+    ///
+    /// The generic variant exists so a job needs no bespoke reason to
+    /// participate: `backend_reclaim`, the satellite imports and anything
+    /// added later all hold the gate as themselves. The jobs that DO carry
+    /// a typed payload (`Migration`, `Rotation`) override
+    /// `JobHandler::write_lock_reason` and keep theirs, because an operator
+    /// reading the admin banner wants "migrating local_main → s3_prod", not
+    /// "a job is running".
+    ///
+    /// Never refuses user writes — see [`Self::refuses_user_writes`]. A
+    /// routine job holding the gate must be invisible to users.
+    Job {
+        name: String,
+        started_at: DateTime<Utc>,
+        /// What the job's own `locks()` declared — a reader and a rewriter
+        /// both hold the gate as `Job`, and only this tells them apart.
+        access: crate::infrastructure::scheduler::Access,
+    },
+
     /// Operator-driven lock for an external quiesce — `/admin/storage`
     /// UI, admin API. The `admin_id` identifies the user who holds
     /// the lock; `label` is a free-form display string ("nightly
@@ -100,6 +122,7 @@ impl BackendWriteLockReason {
             Self::Backup { .. } => "backup",
             Self::Rotation { .. } => "rotation",
             Self::External { .. } => "external",
+            Self::Job { .. } => "job",
         }
     }
 
@@ -116,6 +139,8 @@ impl BackendWriteLockReason {
         use crate::infrastructure::scheduler::Access;
         match self {
             Self::Backup { .. } => Access::Shared,
+            // A job holds it as whatever it declared.
+            Self::Job { access, .. } => *access,
             Self::Migration { .. } | Self::Rotation { .. } | Self::External { .. } => {
                 Access::Exclusive
             }
@@ -146,7 +171,7 @@ impl BackendWriteLockReason {
     /// because nothing acquires `Rotation` yet.
     pub fn refuses_user_writes(&self) -> bool {
         match self {
-            Self::Backup { .. } | Self::Rotation { .. } => false,
+            Self::Backup { .. } | Self::Rotation { .. } | Self::Job { .. } => false,
             Self::Migration { .. } | Self::External { .. } => true,
         }
     }
@@ -161,11 +186,12 @@ impl BackendWriteLockReason {
     ///
     /// `External` returns `None`: an operator holds it, not a job, so nothing
     /// is ever excluded on its account.
-    pub fn holder_job(&self) -> Option<&'static str> {
+    pub fn holder_job(&self) -> Option<&str> {
         match self {
             Self::Migration { .. } => Some("backend_migration"),
             Self::Rotation { .. } => Some("backend_rotate"),
             Self::Backup { .. } => Some("backup"),
+            Self::Job { name, .. } => Some(name),
             Self::External { .. } => None,
         }
     }
@@ -187,6 +213,10 @@ impl BackendWriteLockReason {
             }
             Self::Backup { destination, .. } => format!("Backing up to {destination}"),
             Self::Rotation { entry } => format!("Rotating storage key on {entry}"),
+            // The job name is already public — it is the admin URL fragment
+            // and appears in every `GET /api/admin/jobs` row — so there is
+            // nothing here for `public_display` to redact.
+            Self::Job { name, .. } => format!("Background job running: {name}"),
             Self::External { label, .. } => {
                 if label.is_empty() {
                     "External maintenance in progress".to_string()

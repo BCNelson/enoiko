@@ -274,6 +274,28 @@ impl JobOutcome {
     pub fn is_ok(&self) -> bool {
         matches!(self, JobOutcome::Ok { .. })
     }
+
+    /// `true` when the run stopped at a cursor rather than finishing — the
+    /// `extra.paused` flag `RecoverableAdapter` sets on the retry-then-pause
+    /// paths.
+    ///
+    /// It is an accessor rather than an inline `extra["paused"]` lookup
+    /// because the dispatch epilogue makes a CORRECTNESS decision on it: a
+    /// lock is held through a pause and released only when a run ends or is
+    /// cancelled, so releasing on a paused run would hand the backend to the
+    /// next job while this one's work is half-done. A JSON key spelled in
+    /// two places is a key that eventually disagrees with itself.
+    ///
+    /// A paused run is reported as `Ok`, deliberately — it did not fail, it
+    /// stopped and can be resumed — so `is_ok()` cannot answer this.
+    pub fn is_paused(&self) -> bool {
+        match self {
+            JobOutcome::Ok { extra, .. } => {
+                extra.get("paused").and_then(serde_json::Value::as_bool) == Some(true)
+            }
+            JobOutcome::Err { .. } => false,
+        }
+    }
 }
 
 /// Diagnostic reason the supervisor attaches to the `cause` tracing
@@ -823,5 +845,27 @@ mod tests {
                 .expect("declared")
                 .is_unattended()
         );
+    }
+
+    /// The epilogue releases a lock on a finished run and keeps it on a
+    /// paused one, so this flag decides whether the backend is handed to the
+    /// next job while work is half-done. A paused run reports `Ok`, which is
+    /// why `is_ok()` cannot stand in for it.
+    #[test]
+    fn is_paused_reads_the_flag_the_recoverable_adapter_sets() {
+        let paused = JobOutcome::ok_with(0, serde_json::json!({ "paused": true }));
+        assert!(paused.is_paused());
+        assert!(paused.is_ok(), "a paused run is not a failure");
+
+        assert!(!JobOutcome::ok(3).is_paused(), "a plain Ok has no flag");
+        assert!(
+            !JobOutcome::ok_with(0, serde_json::json!({ "paused": false })).is_paused(),
+            "an explicit false is not a pause"
+        );
+        assert!(
+            !JobOutcome::ok_with(0, serde_json::json!({ "deferred": true })).is_paused(),
+            "deferred is a different outcome — nothing ran, nothing is held"
+        );
+        assert!(!JobOutcome::err("boom".to_string()).is_paused());
     }
 }
