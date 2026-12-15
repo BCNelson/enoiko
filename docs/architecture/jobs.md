@@ -193,6 +193,43 @@ add — the framework already covers those uniformly.
 
 ## Execution and locking
 
+### How a run actually reaches a handler
+
+Read this before reasoning about concurrency — two comments in the code
+invite the wrong conclusion.
+
+**Scheduled jobs are serial.** `SchedulerEngine::start` spawns ONE supervisor
+task, and its loop is `pick_next()` → `sleep(next_at − now)` →
+`dispatch(…).await` → repeat. `dispatch` spawns the handler and then awaits
+its `JoinHandle`, so the loop is blocked for the entire run: two scheduled
+jobs never overlap. The loop's own comment says "fire and forget from the
+supervisor's perspective", which means it discards the *outcome* — not that
+it continues without waiting.
+
+**Triggered runs are not.** `JobRegistry::trigger` calls the same `dispatch`
+from the CALLER's task — the admin HTTP handler — so an operator-triggered
+run executes alongside supervisor ticks. That overlap is the concurrency the
+backend write lock exists for; a long migration is the canonical case.
+
+Consequences worth holding onto:
+
+- A long run monopolises the scheduled slot. A multi-hour backup stalls every
+  other scheduled job for its duration, locks or no locks — which is also a
+  form of exclusion, and is accepted rather than engineered around.
+- Scheduled-vs-scheduled starvation through locks is therefore impossible:
+  while A runs B cannot start anyway, and when A ends B is next.
+- **A timeout releases the permit while the handler may still run.** The code
+  says so: dropping the `JoinHandle` aborts cooperatively, and "a handler
+  that ignores yield points may run to completion in the background". Today
+  no job that declares an exclusive lock has a timeout —
+  `register_recoverable_job` passes `None` unconditionally and every
+  exclusive declarer is recoverable — so the hazard is unreachable. It
+  reopens if a recoverable job gains a timeout or a plain handler with one
+  declares `Exclusive`, which is why registration should refuse that pairing
+  once the framework acquires.
+
+### Two gates, two questions
+
 Two different things stop a job from running, and conflating them is how
 both get reasoned about badly.
 
@@ -326,6 +363,14 @@ Honest list, because each is a decision someone will otherwise rediscover:
   job holding A and waiting for B against one doing the reverse wedges
   both, so the framework must acquire a job's whole declared set
   atomically or in a fixed order.
+- **The write-lock's non-refusing case has no wire test.**
+  `tests/api/backend_write_lock.hurl` exercises only `External`, which DOES
+  refuse user writes, so nothing at the HTTP layer pins that a holder can
+  exist with `readonly: false`. A wire pin is not reachable today — the admin
+  endpoint hardcodes `External` — so the contract is held by
+  `the_shared_flag_follows_the_per_variant_rule` in the gate's unit tests,
+  which asserts it through the `Arc<AtomicBool>` that AuthZ and the
+  `X-Server-Status` middleware both read.
 - **`backend_consistency` declares `NO_LOCK` against the rule.** It
   enumerates and, in deep mode, reads every object, so the rule says
   `Shared`. It is left as-is because changing it alters when that job

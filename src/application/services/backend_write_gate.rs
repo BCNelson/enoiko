@@ -480,6 +480,52 @@ mod tests {
         assert!(migrating.refuses_user_writes());
     }
 
+    /// Pins the contract through the HANDLE, which is what the consumers
+    /// actually hold — not through the method, which they never call.
+    ///
+    /// `di.rs` passes `fast_path_handle()` to AuthZ as `migration_readonly`,
+    /// and the `X-Server-Status` middleware reads that same `Arc<AtomicBool>`
+    /// for its `readonly` field. So this one flag decides both whether user
+    /// writes are refused and whether every client shows "server maintenance
+    /// in progress". A holder that must not do either has to leave it false.
+    ///
+    /// This exists because the behaviour was twice reconstructed by reading
+    /// the code: `tests/api/backend_write_lock.hurl` covers only `External`,
+    /// which DOES refuse, so the non-refusing case had no test anywhere and a
+    /// wrong `Rotation` value shipped unnoticed.
+    #[test]
+    fn the_shared_flag_follows_the_per_variant_rule() {
+        let gate = BackendWriteGate::new();
+        let as_authz_sees_it = gate.fast_path_handle();
+        assert!(!as_authz_sees_it.load(Ordering::Relaxed));
+
+        gate.try_acquire(BackendWriteLockReason::Backup {
+            destination: "s3_backup".into(),
+            started_at: Utc::now(),
+        })
+        .expect("free gate");
+        assert!(gate.is_held(), "the gate is held");
+        assert!(
+            !as_authz_sees_it.load(Ordering::Relaxed),
+            "a backup must leave the flag false: it is read BOTH by AuthZ to \
+             refuse user writes and by X-Server-Status as `readonly`, so a \
+             true here quiesces the instance and shows every client a \
+             maintenance banner for the whole backup"
+        );
+
+        gate.release();
+        gate.try_acquire(migration()).expect("free gate");
+        assert!(
+            as_authz_sees_it.load(Ordering::Relaxed),
+            "a migration must flip it — it relocates the objects writes land on"
+        );
+        gate.release();
+        assert!(
+            !as_authz_sees_it.load(Ordering::Relaxed),
+            "release clears it"
+        );
+    }
+
     #[test]
     fn free_gate_accepts_acquire() {
         let gate = BackendWriteGate::new();
