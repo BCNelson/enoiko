@@ -39,6 +39,7 @@ Progress, kept current as work lands:
 | §4 CI fixture profile | **NOT STARTED** — `expected.json` and the harness |
 | §5 retention by reachability | **NOT STARTED** — N dumps over one blob set |
 | §6 scrub at rest | **NOT STARTED** — `backend_consistency ?deep=true` with the manifest as its registry side; interval coupled to §5's window |
+| §7 restore exercise | **NOT STARTED** — scheduled unpromoted restore of a real bundle; `restore` minus the promote, plus teardown |
 
 ---
 
@@ -642,14 +643,65 @@ It is done when the restored pair is proven coherent. `blobs_consistency` and
 database referencing a blob the backend does not have — so the gate is wiring
 rather than new logic:
 
-1. restore the dump (reusing `restore.sh`'s drop-and-recreate, which already
-   handles post-dump migrations blocking `--clean`)
-2. run migrations
-3. point the instance at the bundle's blob set
-4. run `blobs_consistency` + `backend_consistency` and **fail the restore on any
-   finding**
+1. restore the dump into the green side (reusing `restore.sh`'s
+   drop-and-recreate, which already handles post-dump migrations blocking
+   `--clean`; never `--create`, see § Naming)
+2. **run migrations — in green, before verifying**
+3. point the instance at the bundle's blob set, read-only
+4. run `blobs_consistency` + `backend_consistency` and **fail on any finding
+   that is not backfillable** (below)
+5. stop. Promotion is a separate command.
 
 Compare with today's final line: `echo "[restore] Done."`
+
+### Restoring an older bundle: migrate in green, before verifying
+
+The ordering is **restore → migrate → verify → promote**, and the placement of
+step 2 is the load-bearing part. Verifying before migrating proves the wrong
+thing: it would promote a database whose migrations have not been shown to
+apply. Migrating inside green means a migration that fails on an old bundle
+costs nothing — no promotion, live instance untouched, bundle intact for
+another attempt.
+
+**The bundle is never mutated**, which is what makes the retry safe: a run that
+migrates cleanly and then fails verification is discarded and re-attempted. You
+cannot be left holding a half-upgraded bundle.
+
+Three things "reapply the migrations" does not cover:
+
+- **Catch-up work that is not DDL.** Some of it lives in
+  `OXICLOUD_JOBS_STARTUP` rather than `migrations/` — both thumbnail imports,
+  repair mode, and §0b's `stored_bytes` backfill-on-read. Schema migrations are
+  mandatory and run in green before verification; backfill jobs may run after
+  promotion.
+- **So the gate must not fail on backfillable state.** `stored_bytes` still
+  `NULL`, a thumbnail not yet imported, a derived blob absent — these are
+  regenerable, and treating them as findings would make every older-bundle
+  restore fail for reasons that are not failures. The natural implementation is
+  "fail on any finding", so the carve-out has to be explicit at wiring time:
+  **`data_loss` findings block a promote; regenerable ones are reported and do
+  not.**
+- **Blobs are not migrated by `sqlx`.** An old bundle's blobs may be legacy
+  whole-file or v1 where the current binary writes v3. They are readable —
+  `blob_format_max` is the gate that guarantees it — and normalization is
+  `backend_rotate` / `backend_rechunk` work, long after promotion. An old
+  on-disk format must never block a promote.
+
+### Promotion is a separate command
+
+`restore` restores, migrates and verifies, then stops and prints how to
+promote. `promote` performs the pivot — the config flip in § The pivot belongs
+to the database half — and nothing before it mutates the live instance.
+
+That split is what makes §7's exercise possible at all, and the reason it is a
+split rather than a flag: a drill that took a different code path would prove
+nothing about the path taken during an incident. The rehearsed sequence and the
+incident sequence are the same sequence; an incident is the exercise plus one
+more command, run by somebody who has watched it succeed every night.
+
+It also puts the decision after the evidence. The green side can simply be
+*kept* — verified, idle, costing disk — while an operator decides whether to
+promote something they have already seen pass the gate.
 
 ---
 
@@ -931,6 +983,104 @@ with a second reason to answer yes.
 
 ---
 
+## §7 — The restore exercise **NOT STARTED**
+
+*Exercice de restauration*: a scheduled, unpromoted restore of a real bundle,
+so the first time anyone runs the recovery path is not during the incident it
+exists for.
+
+### The gap it closes
+
+Nothing else ever restores the current bundle. The three checks around it each
+prove something narrower:
+
+| check | proves | subject | when |
+|---|---|---|---|
+| §4 fixtures | an older bundle survives a newer binary | synthetic, tiny, committed | every PR |
+| §6 scrub | the stored bytes are intact | the real bundle | scheduled |
+| §3 gate | this restore produced a coherent pair | whatever was restored | on demand only |
+
+The scrub reads hashes; it never runs `pg_restore`. So the failure modes it
+cannot see are exactly the ones that matter on the worst day:
+
+- **`pg_restore` failing partway on something environmental** — a missing
+  extension (`pg_trgm`, `ltree`), an absent role, a collation-version mismatch
+  between the dumping and the restoring PostgreSQL.
+- **Migrations not applying** on top of the restored schema, which is §3's
+  older-bundle path and is otherwise exercised only against the synthetic
+  fixtures.
+- **A hole the scrub is structurally blind to.** It verifies the blobs that are
+  *in* the bundle and says nothing about a blob the dump *references* and the
+  copy missed. Every present blob hashes correctly, the scrub is green, the
+  restore fails. This is what makes `blob_referenced_count` vs
+  `blob_copied_count` (§1) load-bearing, and the exercise is what proves they
+  agree.
+
+### It is the restore path, minus the promote
+
+Not a mode, not a flag, and deliberately not a second implementation: the
+exercise runs `restore`, which already stops before promotion (§ Promotion is a
+separate command), and then tears the green side down instead of promoting it.
+
+```
+restore  →  migrate  →  verify  →  ┬─ promote    (recovery)
+                                   └─ teardown   (exercise)
+```
+
+An incident is therefore the exercise plus one command, run by someone who has
+watched the first four steps succeed every night. A drill on its own code path
+proves nothing about the path taken for real — the same reason `backup.sh` is
+being deleted in §0 rather than kept alongside.
+
+It carries no risk to the live instance because nothing is mutated before a
+promote that never comes, and its only extra code is teardown: drop the
+throwaway database, release the read-only blob mount. Nothing to roll back.
+
+### Cost: read the blobs, do not copy them
+
+The restored instance points at the bundle's existing blob set **read-only**,
+so an exercise costs a `pg_restore` plus a consistency sweep — not a second
+copy of the content.
+
+That keeps two cadences affordable:
+
+| | what it runs | cadence |
+|---|---|---|
+| shallow | `pg_restore`, migrations, key-set comparison | nightly |
+| deep | the above plus `backend_consistency ?deep=true` re-reading every blob | weekly or monthly |
+
+### Five decisions
+
+1. **It runs where the bundle and the key already are.** Not in CI: giving CI
+   read access to a DR bundle gives it every user's metadata and credential
+   hashes, which is the classification established in § What IS in the bundle.
+   Same host as §6's scrub, same credentials, same alert sinks.
+2. **Shallow nightly, deep on a longer cycle**, per the table above.
+3. **Sample reads are what make it an exercise rather than a coherence check.**
+   The gate proves every row points at a blob that exists and hashes correctly;
+   it is silent on whether a migration mangled the metadata. Reading N files
+   back through the real API and comparing against the manifest's digests is
+   what proves *correct* rather than merely *coherent*. Bias the sample
+   deliberately: one chunked file, one on an encrypted drive, one with a
+   thumbnail, the rest random.
+4. **Exercise the oldest retained bundle too, not only the newest.** Newest
+   nightly catches "today's backup is broken". But the generation an operator
+   reaches for after unnoticed corruption is the *oldest*, and it is the one
+   whose format has had the longest to drift from the current binary. Oldest
+   weekly costs little and proves the most.
+5. **An exercise that did not run pages as loudly as one that failed.** Silence
+   is how every scheduled verification dies. The run-stopped alerting from
+   `gap_unreachable_backend_sends_no_alert` already has the shape.
+
+### Why it is worth building before compression or E2E
+
+§4 proves non-breaking upgrades for synthetic fixtures of a few KB. The
+exercise proves them for the operator's own data against the current binary,
+nightly — which is the assurance the whole plan exists to provide before the
+stored form starts changing underneath it.
+
+---
+
 ## Incremental — which half, and for which profile
 
 "Can backups be incremental?" has a different answer for each half, and the
@@ -1165,3 +1315,7 @@ have to stay readable by definition.
 | DR bundles keep credentials; fixtures keep none | Omitting them turns a restore into a fleet-wide device reconfiguration. A fixture is committed forever, so it excludes `auth.sessions` and uses a documented test password. |
 | Enoiko does not encrypt bundles — operators may | A bundle is a directory; `age` / `restic` / SSE wrap one without us. Building it in would add a second artifact whose loss makes the backup worthless. Operator encryption and §6's scrub are alternatives, not layers. |
 | `restore --revoke-sessions`, default off | Restoring sessions keeps clients working (DPoP-bound to keys they still hold) but resurrects revoked ones. Only the operator knows whether the incident was a disk or a compromise. |
+| Promotion is its own command (2026-12-15) | `restore` restores, migrates, verifies and stops. The irreversible step is never implicit in "I ran restore", and the decision lands after the evidence rather than before it. |
+| Migrations run in green, before verification (2026-12-15) | Verifying first would promote a database whose migrations were never shown to apply. A failure in green costs nothing: no promote, bundle unmutated, retry available. |
+| The gate blocks on `data_loss` findings only (2026-12-15) | Regenerable state — `stored_bytes` NULL, a thumbnail not yet imported — would otherwise fail every older-bundle restore for reasons that are not failures. |
+| §7 is `restore` minus the promote (2026-12-15) | A drill on its own code path proves nothing about the real one. Same four steps, teardown instead of promotion, blobs read-only so it costs no second copy. |
