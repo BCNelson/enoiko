@@ -122,6 +122,35 @@ impl BackendWriteLockReason {
         }
     }
 
+    /// Whether holding this must also refuse USER writes app-wide.
+    ///
+    /// The two questions the gate answers are independent, and the split
+    /// matters most for duration: a backup reads the corpus for hours, and
+    /// quiescing an instance for hours is not an acceptable price for a
+    /// backup — the whole point of the orphan grace window is that it need
+    /// not. A migration is different: it is relocating the objects user
+    /// writes would land on, so writes wait.
+    ///
+    /// `External` refuses, because an operator asking for a quiesce is
+    /// asking for exactly that — restic or borg reading the blob directory
+    /// wants nothing changing underneath it.
+    ///
+    /// **`Rotation` does not refuse, and that is the shipped UX, not a
+    /// judgement call.** `AppShell.svelte` renders a distinct info banner
+    /// for it with the comment "rotation is running but `readonly` is false
+    /// — writes continue as normal". A rotation rewrites objects in place
+    /// under a new key; a user write lands as a NEW content hash, which the
+    /// pass either reaches or leaves for the next one. Making this `true`
+    /// would quiesce the instance for every key rotation and contradict a
+    /// banner that is already in the product — it went unnoticed only
+    /// because nothing acquires `Rotation` yet.
+    pub fn refuses_user_writes(&self) -> bool {
+        match self {
+            Self::Backup { .. } | Self::Rotation { .. } => false,
+            Self::Migration { .. } | Self::External { .. } => true,
+        }
+    }
+
     /// The job whose run holds this, when a job holds it at all.
     ///
     /// Needed for **self-exclusion**: `backend_migration` declares an
@@ -237,10 +266,15 @@ impl BackendWriteGate {
     /// caller is responsible for whatever boot-clear rule applies
     /// afterwards (see the migration-readonly clear path in `di.rs`).
     pub fn new_seeded(initial: Option<BackendWriteLockReason>) -> Self {
-        let held = initial.is_some();
+        // Same rule as `try_acquire`: the atomic tracks "writes are
+        // refused", not "something is held". A backup recovered from the
+        // persisted row at boot must not leave the instance read-only.
+        let refuses_writes = initial
+            .as_ref()
+            .is_some_and(BackendWriteLockReason::refuses_user_writes);
         Self {
             reason: RwLock::new(initial),
-            fast_path: Arc::new(AtomicBool::new(held)),
+            fast_path: Arc::new(AtomicBool::new(refuses_writes)),
         }
     }
 
@@ -252,10 +286,25 @@ impl BackendWriteGate {
         self.fast_path.clone()
     }
 
-    /// `true` while any reason is held. Equivalent to
-    /// `held_by().is_some()` but one atomic load instead of an
-    /// `RwLock` read — use this on the hot path.
+    /// `true` while any reason is held, whether or not that reason refuses
+    /// user writes.
+    ///
+    /// Reads the `RwLock`, not the atomic: since `fast_path` became
+    /// "writes are refused" rather than "something is held", the atomic can
+    /// no longer answer this. Every caller is a boot-time or
+    /// operator-triggered check, never a per-request hot path — AuthZ holds
+    /// [`Self::fast_path_handle`] directly and is unaffected.
     pub fn is_held(&self) -> bool {
+        self.reason
+            .read()
+            .expect("BackendWriteGate reason poisoned")
+            .is_some()
+    }
+
+    /// `true` while the current holder refuses user writes — the exact flag
+    /// AuthZ reads. Separate from [`Self::is_held`] on purpose: a backup
+    /// holds the gate without quiescing the instance.
+    pub fn refuses_user_writes(&self) -> bool {
         self.fast_path.load(Ordering::Relaxed)
     }
 
@@ -268,12 +317,18 @@ impl BackendWriteGate {
             .clone()
     }
 
-    /// Try to acquire the gate. On success, `fast_path` flips to
-    /// true and `reason` is stored. On failure (already held), the
-    /// current holder is returned so the caller can surface it in
-    /// an error message or a 409 response. One holder at a time —
-    /// a migration cannot start while an external lock is held, and
-    /// vice versa.
+    /// Try to acquire the gate. On failure (already held), the current
+    /// holder is returned so the caller can surface it in an error message
+    /// or a 409 response. One holder at a time — a migration cannot start
+    /// while an external lock is held, and vice versa.
+    ///
+    /// **`fast_path` flips only when the reason refuses user writes.** Being
+    /// held and refusing writes are two different facts: a backup reads the
+    /// corpus for hours and must not quiesce the instance for that long,
+    /// while a migration relocating objects must. Conflating them was
+    /// tolerable while only migrations ever acquired; it stops being
+    /// tolerable the moment routine jobs hold the gate, which would
+    /// otherwise make the instance read-only every few minutes.
     pub fn try_acquire(&self, new_reason: BackendWriteLockReason) -> Result<(), AlreadyHeldBy> {
         let mut guard = self
             .reason
@@ -282,8 +337,9 @@ impl BackendWriteGate {
         if let Some(current) = guard.as_ref() {
             return Err(AlreadyHeldBy(current.clone()));
         }
+        let refuses_writes = new_reason.refuses_user_writes();
         *guard = Some(new_reason);
-        self.fast_path.store(true, Ordering::Relaxed);
+        self.fast_path.store(refuses_writes, Ordering::Relaxed);
         Ok(())
     }
 
@@ -349,6 +405,79 @@ mod tests {
             source: "s3-a".into(),
             target: "s3-b".into(),
         }
+    }
+
+    /// Being held and refusing user writes are two different facts.
+    ///
+    /// A backup reads the corpus for hours; quiescing the instance for that
+    /// long is not an acceptable price, and the orphan grace window exists
+    /// so it need not be. A rotation likewise continues to allow writes —
+    /// `AppShell.svelte` already ships a banner saying exactly that. A
+    /// migration relocates the objects writes would land on, so writes wait.
+    #[test]
+    fn only_some_holders_refuse_user_writes() {
+        let cases: &[(&str, BackendWriteLockReason, bool)] = &[
+            ("migration", migration(), true),
+            (
+                "backup",
+                BackendWriteLockReason::Backup {
+                    destination: "s3_backup".into(),
+                    started_at: Utc::now(),
+                },
+                false,
+            ),
+            (
+                "rotation",
+                BackendWriteLockReason::Rotation {
+                    entry: "local_main".into(),
+                },
+                false,
+            ),
+            (
+                "external",
+                BackendWriteLockReason::External {
+                    admin_id: Uuid::nil(),
+                    label: "nightly restic".into(),
+                    acquired_at: Utc::now(),
+                    expires_at: Utc::now(),
+                },
+                true,
+            ),
+        ];
+        for (label, reason, refuses) in cases {
+            let gate = BackendWriteGate::new();
+            gate.try_acquire(reason.clone()).expect("free gate");
+            assert!(gate.is_held(), "{label} must register as held");
+            assert_eq!(
+                gate.refuses_user_writes(),
+                *refuses,
+                "{label}: wrong write-refusal — this is what AuthZ and the \
+                 X-Server-Status `readonly` flag both read"
+            );
+            assert_eq!(gate.release().map(|r| r.kind()), Some(*label));
+            assert!(!gate.is_held());
+            assert!(
+                !gate.refuses_user_writes(),
+                "{label}: release must clear it"
+            );
+        }
+    }
+
+    /// A holder recovered from the persisted row at boot must get the same
+    /// treatment — a backup that was running when the process died does not
+    /// come back as a read-only instance.
+    #[test]
+    fn seeding_applies_the_same_write_refusal_rule() {
+        let backup = BackendWriteGate::new_seeded(Some(BackendWriteLockReason::Backup {
+            destination: "s3_backup".into(),
+            started_at: Utc::now(),
+        }));
+        assert!(backup.is_held());
+        assert!(!backup.refuses_user_writes());
+
+        let migrating = BackendWriteGate::new_seeded(Some(migration()));
+        assert!(migrating.is_held());
+        assert!(migrating.refuses_user_writes());
     }
 
     #[test]
