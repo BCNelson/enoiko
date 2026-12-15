@@ -795,9 +795,10 @@ impl FolderDbRepository {
                             let row = sqlx::query_as::<_, FolderRow>(
                                 r#"
                                 WITH dest AS (
-                                    SELECT id, drive_id
+                                    SELECT id, drive_id, lpath
                                       FROM storage.folders
                                      WHERE id = $1 AND NOT is_trashed
+                                       FOR SHARE
                                 )
                                 UPDATE storage.folders f
                                    SET parent_id = dest.id,
@@ -807,6 +808,7 @@ impl FolderDbRepository {
                                        updated_by = $3
                                   FROM dest
                                  WHERE f.id = $2 AND NOT f.is_trashed
+                                   AND NOT dest.lpath <@ f.lpath
                                 RETURNING f.id, f.name, f.path, f.parent_id, f.drive_id,
                                           EXTRACT(EPOCH FROM f.created_at)::bigint,
                                           EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
@@ -1476,11 +1478,15 @@ impl FolderRepository for FolderDbRepository {
         // (`cascade_folder_path`) then propagates the new drive_id to
         // every descendant folder + file in the subtree — see
         // `migrations/20260807000000_cascade_drive_id_on_folder_move.sql`.
+        //
+        // #910: `dest <@ f` refuses a move under the folder itself; FOR SHARE
+        // on dest makes a concurrent reverse move wait (or deadlock → retry).
         let row = retry_on_deadlock("folders.move", || {
             sqlx::query_as::<_, FolderRow>(
                 r#"
                 WITH dest AS (
-                    SELECT drive_id FROM storage.folders WHERE id = $1::uuid
+                    SELECT drive_id, lpath FROM storage.folders WHERE id = $1::uuid
+                       FOR SHARE
                 )
                 UPDATE storage.folders f
                    SET parent_id  = $1::uuid,
@@ -1488,6 +1494,7 @@ impl FolderRepository for FolderDbRepository {
                        updated_at = NOW(),
                        updated_by = $3
                  WHERE f.id = $2::uuid AND NOT f.is_trashed
+                   AND NOT COALESCE((SELECT lpath FROM dest) <@ f.lpath, false)
                 RETURNING f.id, f.name, f.path, f.parent_id, f.drive_id,
                           EXTRACT(EPOCH FROM f.created_at)::bigint,
                           EXTRACT(EPOCH FROM f.content_modified_at)::bigint,
@@ -1522,8 +1529,26 @@ impl FolderRepository for FolderDbRepository {
                 );
             }
             DomainError::internal_error("FolderDb", format!("move: {e}"))
-        })?
-        .ok_or_else(|| DomainError::not_found("Folder", id))?;
+        })?;
+        let Some(row) = row else {
+            // No row: the source is gone/trashed, or the cycle guard refused it (#910).
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM storage.folders WHERE id = $1::uuid AND NOT is_trashed)",
+            )
+            .bind(id)
+            .fetch_one(self.pool())
+            .await
+            .map_err(|e| DomainError::internal_error("FolderDb", format!("move: {e}")))?;
+            return Err(if exists {
+                DomainError::new(
+                    ErrorKind::InvalidInput,
+                    "Folder",
+                    "Cannot move a folder into itself or one of its subfolders",
+                )
+            } else {
+                DomainError::not_found("Folder", id)
+            });
+        };
 
         Self::row_to_folder(
             row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
@@ -3062,6 +3087,48 @@ mod tree_etag_immediate_bump_tests {
             .execute(&pool)
             .await
             .expect("cleanup");
+    }
+
+    /// #910: the descendant check runs before the UPDATE, so two opposite
+    /// moves could both pass it and leave an orphaned cycle. The UPDATE itself
+    /// must refuse; `move_folder` is called directly to skip the early check.
+    #[tokio::test]
+    async fn move_folder_update_itself_refuses_a_cycle() {
+        let pool = test_pool().await;
+        let repo = FolderDbRepository::new(std::sync::Arc::new(pool.clone()));
+        let (user, drive, root) = seed_user(&pool).await;
+        let scope = format!("rust-test-f-cyc-{}", &Uuid::new_v4().to_string()[..8]);
+        let top = create(&pool, &scope, root, drive, user).await;
+        let child = create(&pool, "c", top, drive, user).await;
+        let grandchild = create(&pool, "g", child, drive, user).await;
+
+        let res = repo
+            .move_folder(&top.to_string(), Some(&grandchild.to_string()), user)
+            .await;
+        let parent: Option<Uuid> =
+            sqlx::query_scalar("SELECT parent_id FROM storage.folders WHERE id = $1")
+                .bind(top)
+                .fetch_one(&pool)
+                .await
+                .expect("parent after move");
+        // Repair before asserting: a cycle would survive the cleanup cascade.
+        sqlx::query("UPDATE storage.folders SET parent_id = $2 WHERE id = $1")
+            .bind(top)
+            .bind(root)
+            .execute(&pool)
+            .await
+            .expect("repair");
+        sqlx::query("DELETE FROM storage.folders WHERE id = $1")
+            .bind(top)
+            .execute(&pool)
+            .await
+            .expect("cleanup");
+
+        assert_eq!(
+            res.err().map(|e| e.kind),
+            Some(crate::common::errors::ErrorKind::InvalidInput)
+        );
+        assert_eq!(parent, Some(root), "folder must stay where it was");
     }
 
     #[tokio::test]

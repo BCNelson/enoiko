@@ -1027,6 +1027,14 @@ impl FolderUseCase for FolderService {
                 DomainError::internal_error("Drive", format!("destination drive lookup: {e:?}"))
             })?;
             if src_drive_id != dst_drive_id {
+                // #910: leaving the drive removes the subtree from it — Delete, not just Update.
+                self.authz
+                    .require(
+                        Subject::User(caller_id),
+                        Permission::Delete,
+                        Resource::Folder(src_folder_uuid),
+                    )
+                    .await?;
                 src_policies.refuse_cross_drive_move(
                     crate::domain::entities::drive::CrossDriveMoveGateContext {
                         caller_id,
