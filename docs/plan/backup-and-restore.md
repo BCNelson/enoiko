@@ -218,7 +218,7 @@ Without it you have two artifacts and a hope. It records:
 | `blob_format_max` | the highest OXCPT body format in the bundle (`1`, or `3` once compression ships). Needed because the §3 version rule otherwise infers blob readability from `migration_head`, which only works by accident: compression happens to add a migration (`stored_bytes`), so the heads differ — but a future format change with no schema change would slip through and fail at first read instead of at the gate |
 | `dump_sha256` | the dump is *not* content-addressed, so it needs its own checksum |
 | `window_start`, `window_end` | the consistency window from §2 |
-| `source` | `live` or `snapshot` — see § Future. Costs nothing now, avoids a format bump later |
+| `source` | `live` or `snapshot` — see § Future. Costs nothing now, avoids a format bump later. **Only `live` is produced**: the snapshot path needs chunk-manifest versioning finished first and is its own piece of work, so nothing in this plan may lean on it as the answer for a long window |
 | `encryption` | which KEK the blobs are under, or `none` — see [§ Not in the bundle](#not-in-the-bundle) |
 
 ### Naming: the brand goes in values, never in keys
@@ -502,17 +502,108 @@ has held `backend_reclaim` for six hours, and `storage.pending_actions` grows
 the whole time — a paused backup becomes a slow-motion disk-space outage, on
 the live instance, caused by the safety mechanism.
 
-Two ways out, and it reframes [open question 1](#open-questions) rather than
-answering it:
+**Decided 2026-12-15: a backup cannot pause. Pausing one cancels it**, and its
+partial bundle is discarded. That removes the hazard at its root rather than
+bounding it, and it costs almost nothing: the dump is not resumable anyway, and
+the blob copy is content-addressed, so restarting re-takes the dump and
+re-walks an already-copied set at "skip if present" speed. A paused backup's
+window is blown in any case — it could no longer satisfy the grace condition
+below — so resuming one would produce a bundle the gates should refuse.
 
-1. **Bound the interlock.** It releases after a maximum duration, and a resuming
-   job re-validates that every blob its dump references is still present —
-   redoing the dump if reclamation removed one. Correct, and more moving parts.
-2. **Prefer the grace period.** `pending_actions` retains entries longer than
-   the longest expected backup, and nothing is ever held. The "global setting
-   serving a local need" objection stands, but it has no unbounded-hold failure
-   mode — which is the stronger consideration now that pausing is a first-class
-   outcome rather than an error path.
+### Deleters get the grace period; rewriters get a lock
+
+[Open question 1](#open-questions) is **closed on the grace period** — for the
+deleters. The two options are not symmetric, and pausing loses on the very axis
+it would be chosen for:
+
+| | protects from deletion |
+|---|---|
+| grace window | only blobs orphaned *inside* the window |
+| pausing `backend_reclaim` | **everything**, a month-old orphan included |
+
+Both retain garbage for the backup's duration; the pause retains strictly more
+of it, and adds a hold. So reclaim, `dedup_gc` and `trash_cleanup` are left
+running and the window does the work.
+
+**The condition is exact.** The dump freezes the reference graph at T0 and the
+copy runs T0→T1. A blob referenced at T0 can only vanish if it was orphaned at
+some Tx > T0 and swept at ≥ Tx + grace, before the copy reached it. Safety
+therefore holds iff `Tx + grace > T1` for every Tx > T0 — worst case Tx just
+after T0:
+
+> **grace > (T1 − T0): the grace period must exceed the backup's duration.**
+
+The mechanism already ships: `BlobHandler::GC_ORPHAN_GRACE_SECS` (1 hour) and
+the `orphaned_at < now() - grace` predicate in the GC's DELETE. Any backup
+finishing inside an hour is already safe with no new machinery. Two things come
+with widening it, and both are the implementer's problem rather than the
+operator's:
+
+- Promote the constant to `OXICLOUD_BLOB_GC_GRACE_SECS`, since it stops being a
+  local upload-race detail and becomes load-bearing for backup.
+- **Decouple the stall multiplier.** `blobs_consistency`'s
+  `blob_orphan_stalled` flags rows sitting past `GC_ORPHAN_GRACE_SECS × 24`, so
+  a 12-hour grace pushes a real diagnostic out to 12 days. Tuning for backup
+  must not blunt a consistency check.
+
+And a window longer than the grace makes a bundle **unverified, not invalid**:
+pre-flight compares `blob_referenced_count` against `blob_count`, so an actual
+short copy fails the run loudly instead of passing as a success over skipped
+work.
+
+### Job locks are declared, not arranged
+
+The jobs that genuinely conflict with a backup are not the deleters — they are
+the **rewriters**, and the damage they do is worse in kind:
+
+| job | what it does to a backup in flight | lock |
+|---|---|---|
+| `backend_rotate` | rewrites the bytes at a hash under a new format or key, so a bundle can hold v3 objects while its manifest says `blob_format_max: 1` | `BackendBytes` exclusive |
+| `backend_migration` | changes the active backend, so `backend_kind` and `backend_locator` are false and the copy's source moves mid-walk | `BackendBytes` exclusive |
+| `backend_rechunk` | rewrites a legacy whole-file blob into chunks, so the dump's references and the copied set diverge | `BackendBytes` exclusive |
+| `backup` | reads every object and records what it read | `BackendBytes` **shared** |
+| `backend_reclaim`, `dedup_gc`, `trash_cleanup` | delete — covered by the grace window above | none |
+| consistency detectors, cache cleanup, thumbnails | read-only or additive; a blob created after T0 is an orphan in the bundle, which is tolerated by design | none |
+
+Retained garbage is a nuisance; **a wrong manifest defeats the gates**, which
+is the whole point of having them. So this one is worth excluding for.
+
+Shared/exclusive rather than a plain mutex, because that is exactly the matrix
+required and it needs no special cases: two backups may overlap, two rewriters
+may not, and a backup and a rewriter may not. Give waiting writers preference,
+or back-to-back backups starve a rotate indefinitely.
+
+**The declaration belongs on the job, not in the backup.** `JobHandler` gains
+
+```rust
+/// Every run of this job holds these. NOT defaulted, deliberately.
+fn locks(&self) -> &'static [JobLock];
+```
+
+with no default implementation — unlike `is_recoverable()` and `description()`
+beside it, which are defaulted so adoption could be incremental. The contrast
+is the point: a default here means a job added in two years silently takes no
+lock and quietly corrupts a manifest, which is precisely the failure being
+prevented. Declaring `&[]` is a fine answer; *not answering* is not, so the
+compiler asks. Taking no lock is spelled out at every registration site.
+
+**A lock is held for the lifetime of a run, pause included, and released only
+when the run ends or is cancelled.** It records "this work is incomplete", not
+"this work is executing" — a half-rotated backend is exactly the state a backup
+must not copy from, and it is no safer for the rotate having stopped. The
+unbounded hold that argument would otherwise reintroduce is closed from the
+other side: the only long-lived holder that could wedge the system is a paused
+backup, and a backup cannot pause.
+
+**A run blocked on a lock is a reported outcome, never a silent skip.** The
+scheduled backup that quietly did not run is the failure nobody notices until
+an incident, so "blocked by `backend_rotate` (paused since 03:00)" is a state
+the admin surface shows and the alert sinks carry — the same rule as §7's
+exercise, where a run that did not happen pages as loudly as one that failed.
+
+This is a job-registry feature rather than a backup one; implementing it edits
+every registration site and belongs beside
+[`job-registry.md`](../architecture/job-registry.md).
 
 ## §3 — Restore + verification gate **NOT STARTED**
 
@@ -1280,6 +1371,12 @@ repository, where a missing ancestor silently breaks a test years later.
 Noted as a likely addition rather than an alternative, because the two compose
 better than they compete.
 
+**Not available as a way out of anything in this plan.** It needs chunk-manifest
+versioning completed first and is a substantial piece of work in its own right,
+so the grace condition in §2 has to hold on its own merits — a long window is
+answered by a longer grace, or by a run that fails its referenced-versus-copied
+check, never by "take a snapshot instead".
+
 **What snapshots do better.** An atomic snapshot of the database volume and the
 blob directory together (same ZFS/LVM pool, or a consistent multi-volume EBS
 snapshot) is genuinely point-in-time: the §2 ordering dance and the
@@ -1435,9 +1532,12 @@ kind.
 
 ## Open questions
 
-1. **Reclaim interlock or grace period?** (§2) The interlock is precise but
-   needs the backup job to coordinate with another job's pause state; the grace
-   period is simpler but sets a global to serve a local need.
+1. ~~**Reclaim interlock or grace period?**~~ **CLOSED 2026-12-15 — grace
+   period**, and the question turned out to be two. Deleters get the grace
+   window (pausing them retains strictly more garbage for the same duration);
+   rewriters get a declared `BackendBytes` lock, because a wrong manifest
+   defeats the gates while retained garbage is only a nuisance. See § Deleters
+   get the grace period and § Job locks are declared.
 2. **Does the CI fixture carry its own Postgres version expectation?** A dump
    taken under PG 16 restoring into PG 13 is its own failure mode, separate from
    the migration head.
@@ -1493,3 +1593,8 @@ have to stay readable by definition.
 | The dataset is retained FOREVER (2026-12-15) | Every generation is replayed by every later version, so the suite answers "can Enoiko still read what it wrote N releases ago". Question 3 is about hosting, not retention. A change that cannot restore a retained generation is a breaking change. |
 | Negative fixtures, one per refusal path (2026-12-15) | A verifier that has never refused anything is indistinguishable from no verifier, and the failure is silent in the worst direction. Derived from one good bundle by a corruption function, each asserting WHICH refusal fires — plus the orphan case that must not refuse, which is the control. |
 | The manifest is written LAST (2026-12-15) | It then doubles as the completion marker: a bundle with a manifest is one whose dump and blobs finished, so an interrupted backup is refused with no separate sentinel. §1 specifies write order, not only fields. |
+| Grace period for deleters, declared lock for rewriters (2026-12-15) | Closes question 1. Pausing reclaim retains strictly MORE garbage than the window for the same duration, so it loses on its own axis. Rewriters are excluded instead, because a wrong manifest defeats the gates while retained garbage is a nuisance. |
+| `JobHandler::locks()` has NO default (2026-12-15) | Unlike `is_recoverable()` and `description()` beside it. A default means a job added in two years silently takes no lock and corrupts a manifest — exactly the failure being prevented. `&[]` is a fine answer; not answering is not. |
+| A lock is held through pause, released on end or cancel (2026-12-15) | It records "this work is incomplete", not "this work is executing": a half-rotated backend is no safer for the rotate having stopped. Safe because the one holder that could wedge the system cannot pause — see below. |
+| A backup cannot pause; pausing cancels it (2026-12-15) | Removes the unbounded-hold hazard at the root. Costs little: the dump is not resumable anyway and the copy is content-addressed, so a restart re-walks at skip-if-present speed. A paused backup's window is blown regardless. |
+| Blocked-on-lock is a reported outcome (2026-12-15) | A scheduled backup that quietly did not run is the failure nobody notices until an incident. Same rule as §7: a run that did not happen alerts as loudly as one that failed. |
