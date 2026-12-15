@@ -89,7 +89,7 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobParam, JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -387,12 +387,17 @@ fn decode_cursor(bytes: Vec<u8>) -> Result<Cursor, String> {
 
 #[async_trait]
 impl RecoverableJobHandler for SatellitesConsistencyCheck {
-    /// Nothing. Read-only, and a concurrent rewrite is never observed
-    /// half-written: the backends replace objects atomically, so a reader
-    /// sees either the old bytes or the new ones and both hash to the same
-    /// content address.
-    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
-        NO_LOCK
+    /// Mode-dependent, and the reason `locks` takes `args` at all: discovery
+    /// reads the corpus, while the repair arm (pass 3 onward) writes
+    /// satellites — which is why this job counts as a backend writer despite
+    /// its first two passes being read-only.
+    ///
+    /// A discovery run may therefore proceed alongside another reader; only a
+    /// repair run demands exclusivity.
+    fn locks(&self, args: &JobRunArgs) -> &'static [JobLock] {
+        const RO: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
+        const RW: &[JobLock] = &[JobLock::BackendBytes(Access::Exclusive)];
+        if args.get_bool("repair") { RW } else { RO }
     }
     fn name(&self) -> &str {
         SATELLITES_CONSISTENCY_JOB_NAME

@@ -58,7 +58,7 @@ use uuid::Uuid;
 use crate::application::dtos::display_helpers::category_order_for;
 use crate::domain::errors::DomainError;
 use crate::infrastructure::repositories::pg::file_metadata_repository::FileMetadataRepository;
-use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobParam, JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, ProgressKind,
     RecoverableJobHandler, RunOutcome, RunStatus, record_or_log,
@@ -466,11 +466,16 @@ impl ContentRescan {
 
 #[async_trait]
 impl RecoverableJobHandler for ContentRescan {
-    /// Nothing. Additive — it creates new objects and never rewrites one at
-    /// an existing hash, so a bundle taken alongside it simply contains an
-    /// unreferenced blob, which is a tolerated orphan.
+    /// Shared: it reads the whole corpus and writes nothing to the backend.
+    ///
+    /// That still conflicts with exclusive maintenance — a full-corpus read
+    /// competes for the bandwidth a migration is saturating, and a paged walk
+    /// can straddle a cutover — which is why this job has always counted as a
+    /// backend writer despite writing no backend bytes. Shared rather than
+    /// exclusive is the part a single boolean could not express: it may run
+    /// alongside another reader.
     fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
-        NO_LOCK
+        &[JobLock::BackendBytes(Access::Shared)]
     }
     fn name(&self) -> &str {
         CONTENT_RESCAN_JOB_NAME

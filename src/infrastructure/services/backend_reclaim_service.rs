@@ -55,7 +55,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
-use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -323,11 +323,14 @@ impl BackendReclaim {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendReclaim {
-    /// Nothing. A deleter races a backup only over blobs orphaned inside its
-    /// window, and the orphan grace period covers that — pausing deletion
-    /// would retain strictly more garbage for the same duration.
+    /// Exclusive: it DELETEs objects from the backend, so nothing may be
+    /// reading or copying the corpus while it drains.
+    ///
+    /// The backup race over blobs orphaned mid-window is a SEPARATE concern,
+    /// covered by the orphan grace period — this hold is about exclusive
+    /// maintenance, which is the question the write-lock gate asks.
     fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
-        NO_LOCK
+        &[JobLock::BackendBytes(Access::Exclusive)]
     }
     fn name(&self) -> &str {
         BACKEND_RECLAIM_JOB_NAME

@@ -39,7 +39,7 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use tokio::fs;
 
-use crate::infrastructure::scheduler::{JobLock, NO_LOCK};
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -185,11 +185,11 @@ fn parse_entry(name: &str) -> Option<(&str, bool)> {
 
 #[async_trait]
 impl RecoverableJobHandler for TranscodeImport {
-    /// Nothing. Additive — it creates new objects and never rewrites one at
-    /// an existing hash, so a bundle taken alongside it simply contains an
-    /// unreferenced blob, which is a tolerated orphan.
+    /// Exclusive: it PUTs transcoded derivatives, so it mutates the backend
+    /// and competes for the bandwidth an exclusive maintenance op is
+    /// saturating.
     fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
-        NO_LOCK
+        &[JobLock::BackendBytes(Access::Exclusive)]
     }
     fn name(&self) -> &str {
         TRANSCODE_IMPORT_JOB_NAME
