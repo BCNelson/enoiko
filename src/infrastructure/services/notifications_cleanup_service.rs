@@ -19,6 +19,7 @@ use chrono::Utc;
 use tracing::info;
 
 use crate::application::services::notification_application_service::NotificationApplicationService;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 
 /// Parameter declaration table. Kept at module scope so
@@ -69,6 +70,10 @@ impl NotificationsCleanupService {
 
 #[async_trait]
 impl JobHandler for NotificationsCleanupService {
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

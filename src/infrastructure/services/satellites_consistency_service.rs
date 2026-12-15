@@ -89,6 +89,7 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobParam, JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -386,6 +387,13 @@ fn decode_cursor(bytes: Vec<u8>) -> Result<Cursor, String> {
 
 #[async_trait]
 impl RecoverableJobHandler for SatellitesConsistencyCheck {
+    /// Nothing. Read-only, and a concurrent rewrite is never observed
+    /// half-written: the backends replace objects atomically, so a reader
+    /// sees either the old bytes or the new ones and both hash to the same
+    /// content address.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         SATELLITES_CONSISTENCY_JOB_NAME
     }

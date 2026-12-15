@@ -58,6 +58,7 @@ use sqlx::PgPool;
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
 use crate::common::config::NamedStorageEntry;
 use crate::common::errors::DomainError;
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -196,6 +197,11 @@ impl BackendMigrationService {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendMigrationService {
+    /// Moves objects between backends, so a concurrent reader would record a
+    /// `backend_kind` and locator the copy no longer came from.
+    fn locks(&self) -> &'static [JobLock] {
+        &[JobLock::BackendBytes(Access::Exclusive)]
+    }
     fn name(&self) -> &str {
         BACKEND_MIGRATION_JOB_NAME
     }

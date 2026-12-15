@@ -45,6 +45,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::application::services::ops_banner_service::OpsBannerService;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 
 pub struct OpsBannerExpiryService {
@@ -74,6 +75,10 @@ impl OpsBannerExpiryService {
 
 #[async_trait]
 impl JobHandler for OpsBannerExpiryService {
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

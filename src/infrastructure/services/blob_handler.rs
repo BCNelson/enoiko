@@ -95,6 +95,7 @@ use crate::application::ports::dedup_ports::{
 };
 use crate::application::services::blob_lifecycle_service::BlobLifecycleService;
 use crate::domain::errors::{DomainError, ErrorKind};
+use crate::infrastructure::scheduler::JobLock;
 
 // ── CDC Constants ────────────────────────────────────────────────────────────
 
@@ -4752,6 +4753,12 @@ impl BlobHandler {
 
 #[async_trait::async_trait]
 impl crate::infrastructure::scheduler::JobHandler for BlobHandler {
+    /// Nothing. A deleter races a backup only over blobs orphaned inside its
+    /// window, and the orphan grace period covers that — pausing deletion
+    /// would retain strictly more garbage for the same duration.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         DEDUP_GC_JOB_NAME
     }

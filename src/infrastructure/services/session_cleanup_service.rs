@@ -35,6 +35,7 @@ use tracing::{error, info};
 
 use crate::domain::repositories::session_repository::SessionRepository;
 use crate::infrastructure::repositories::SessionPgRepository;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 
 /// How long a session row survives past its `expires_at` before this
@@ -80,6 +81,10 @@ impl SessionCleanupService {
 
 #[async_trait]
 impl JobHandler for SessionCleanupService {
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

@@ -6,6 +6,7 @@ use tracing::{debug, error, info, instrument};
 use crate::common::errors::Result;
 use crate::domain::repositories::trash_repository::TrashRepository;
 use crate::infrastructure::repositories::pg::trash_db_repository::TrashDbRepository;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 use crate::infrastructure::services::blob_handler::BlobHandler;
 use async_trait::async_trait;
@@ -173,6 +174,12 @@ struct TrashCleanupStats {
 
 #[async_trait]
 impl JobHandler for TrashCleanupService {
+    /// Nothing. A deleter races a backup only over blobs orphaned inside its
+    /// window, and the orphan grace period covers that — pausing deletion
+    /// would retain strictly more garbage for the same duration.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

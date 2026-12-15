@@ -25,6 +25,7 @@
 mod engine;
 mod finding_notifier;
 mod handler;
+mod locks;
 mod pg_job_store;
 mod recoverable;
 mod registry;
@@ -33,6 +34,9 @@ mod types;
 pub use engine::SchedulerEngine;
 pub use finding_notifier::FindingNotifier;
 pub use handler::JobHandler;
+pub use locks::{
+    Access, JobLock, LockConflict, LockDeclarationError, first_conflict, validate_declaration,
+};
 pub use pg_job_store::{PgJobStore, PgJobStoreProvider};
 pub use recoverable::{
     CANCEL_INTENT_PARAM, CANCEL_INTENT_TERMINATE, Finding, JobStore, JobStoreProvider, OpenedRun,

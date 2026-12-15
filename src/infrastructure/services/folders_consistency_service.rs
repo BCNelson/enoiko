@@ -61,6 +61,7 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, RecoverableJobHandler, RunOutcome,
     RunStatus, record_or_log,
@@ -116,6 +117,13 @@ struct FolderRow {
 
 #[async_trait]
 impl RecoverableJobHandler for FoldersConsistencyCheck {
+    /// Nothing. Read-only, and a concurrent rewrite is never observed
+    /// half-written: the backends replace objects atomically, so a reader
+    /// sees either the old bytes or the new ones and both hash to the same
+    /// content address.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         FOLDERS_CONSISTENCY_JOB_NAME
     }

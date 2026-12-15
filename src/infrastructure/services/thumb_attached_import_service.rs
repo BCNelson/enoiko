@@ -45,6 +45,7 @@ use tokio::fs;
 use uuid::Uuid;
 
 use crate::application::ports::thumbnail_ports::ThumbnailSize;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -159,6 +160,12 @@ impl ThumbAttachedImport {
 
 #[async_trait]
 impl RecoverableJobHandler for ThumbAttachedImport {
+    /// Nothing. Additive — it creates new objects and never rewrites one at
+    /// an existing hash, so a bundle taken alongside it simply contains an
+    /// unreferenced blob, which is a tolerated orphan.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         THUMB_ATTACHED_IMPORT_JOB_NAME
     }

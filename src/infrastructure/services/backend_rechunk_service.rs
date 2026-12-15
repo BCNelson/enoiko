@@ -18,6 +18,7 @@
 
 use async_trait::async_trait;
 
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -88,6 +89,12 @@ impl BackendRechunk {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendRechunk {
+    /// Rewrites the bytes behind an existing content hash, so anything
+    /// reading the whole set meanwhile records facts that are false by the
+    /// time it finishes.
+    fn locks(&self) -> &'static [JobLock] {
+        &[JobLock::BackendBytes(Access::Exclusive)]
+    }
     fn name(&self) -> &str {
         BACKEND_RECHUNK_JOB_NAME
     }

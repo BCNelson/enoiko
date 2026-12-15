@@ -64,6 +64,27 @@ pub trait JobHandler: Send + Sync {
     /// the process; the registry rejects duplicate registration.
     fn name(&self) -> &str;
 
+    /// Resources every run of this job holds, for the lifetime of the run.
+    ///
+    /// **No default, deliberately** — unlike [`Self::is_recoverable`] and
+    /// [`Self::description`] below, which are defaulted so adoption could be
+    /// incremental. A default here would let a job added in two years
+    /// silently take no lock and quietly corrupt a backup manifest, which is
+    /// the failure the mechanism exists to prevent. `&[]` is a perfectly good
+    /// answer with the reason on the line above it; *not answering* is not,
+    /// so the compiler asks.
+    ///
+    /// Most jobs return `&[]`: a janitor that only deletes database rows
+    /// holds nothing, and the deleters that touch blob bytes
+    /// (`backend_reclaim`, `dedup_gc`, `trash_cleanup`) are covered by the
+    /// orphan grace window instead — see
+    /// [`JobLock::BackendBytes`](crate::infrastructure::scheduler::JobLock).
+    ///
+    /// A run holds its locks while **paused** too, and releases them only
+    /// when it ends or is cancelled: the declaration records "this work is
+    /// incomplete", not "this work is executing".
+    fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock];
+
     /// One execution. Called at the registered interval and (optionally)
     /// on admin trigger.
     ///

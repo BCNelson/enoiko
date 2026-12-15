@@ -35,6 +35,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus,
@@ -98,6 +99,12 @@ fn past_grace(mtime: Option<SystemTime>, now: SystemTime, grace: Duration) -> bo
 
 #[async_trait]
 impl RecoverableJobHandler for BackendCacheCleanup {
+    /// Nothing. A deleter races a backup only over blobs orphaned inside its
+    /// window, and the orphan grace period covers that — pausing deletion
+    /// would retain strictly more garbage for the same duration.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         BACKEND_CACHE_CLEANUP_JOB_NAME
     }

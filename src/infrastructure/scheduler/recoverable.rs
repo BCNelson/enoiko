@@ -46,6 +46,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::common::errors::DomainError;
+use crate::infrastructure::scheduler::JobLock;
 
 use super::handler::JobHandler;
 use super::types::{JobOutcome, JobParam, JobRunArgs, Mutates};
@@ -455,6 +456,24 @@ pub trait RecoverableJobHandler: Send + Sync {
     /// Stable snake_case identifier. Must match the eventual admin
     /// URL fragment: `POST /api/admin/jobs/{name}/trigger`.
     fn name(&self) -> &str;
+
+    /// Resources every run holds — see [`JobHandler::locks`], whose contract
+    /// this mirrors and to which [`RecoverableAdapter`] forwards.
+    ///
+    /// **No default, deliberately.** Most tenants here are consistency
+    /// detectors that hold nothing and answer `&[]`; the ones that rewrite
+    /// stored bytes (`backend_rotate`, `backend_rechunk`,
+    /// `backend_migration`) hold `BackendBytes` exclusively, and a backup
+    /// reading the whole set holds it shared.
+    ///
+    /// This trait is where it matters most: a recoverable run can **pause**,
+    /// and a paused run keeps its locks until it ends or is cancelled,
+    /// because a half-rewritten backend is no safer for the job having
+    /// stopped. A paused exclusive holder blocks every backup, which is why
+    /// `job_run_stalled` escalates on the lock held.
+    ///
+    /// [`JobHandler::locks`]: crate::infrastructure::scheduler::JobHandler::locks
+    fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock];
 
     /// What this job does, for the admin UI.
     ///
@@ -1688,6 +1707,11 @@ impl RecoverableAdapter {
 
 #[async_trait]
 impl JobHandler for RecoverableAdapter {
+    /// Forwarded from the wrapped tenant: the adapter holds whatever the job
+    /// inside it declared.
+    fn locks(&self) -> &'static [JobLock] {
+        self.inner.locks()
+    }
     fn name(&self) -> &str {
         &self.name
     }
@@ -2315,6 +2339,10 @@ mod tests {
     struct TransientlyFailingHandler;
     #[async_trait]
     impl RecoverableJobHandler for TransientlyFailingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "transient_failer"
         }
@@ -2338,6 +2366,10 @@ mod tests {
     struct PermanentlyFailingHandler;
     #[async_trait]
     impl RecoverableJobHandler for PermanentlyFailingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "permanent_failer"
         }
@@ -2358,6 +2390,10 @@ mod tests {
     struct CompletingHandler;
     #[async_trait]
     impl RecoverableJobHandler for CompletingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "completer"
         }
@@ -2375,6 +2411,10 @@ mod tests {
     struct PausingHandler;
     #[async_trait]
     impl RecoverableJobHandler for PausingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "pauser"
         }
@@ -2398,6 +2438,10 @@ mod tests {
     struct RepairablePausingHandler;
     #[async_trait]
     impl RecoverableJobHandler for RepairablePausingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "repairable_pauser"
         }
@@ -2423,6 +2467,10 @@ mod tests {
     struct FailingHandler;
     #[async_trait]
     impl RecoverableJobHandler for FailingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "failer"
         }
@@ -2443,6 +2491,10 @@ mod tests {
     }
     #[async_trait]
     impl RecoverableJobHandler for ResumeInspectHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "resumer"
         }
@@ -2469,6 +2521,10 @@ mod tests {
         struct Annotated;
         #[async_trait]
         impl RecoverableJobHandler for Annotated {
+            /// Test double: exercises dispatch, not contention.
+            fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+                &[]
+            }
             fn name(&self) -> &str {
                 "annotated"
             }

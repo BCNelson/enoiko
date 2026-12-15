@@ -55,6 +55,7 @@ use sqlx::PgPool;
 use std::sync::Arc;
 
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -322,6 +323,12 @@ impl BackendReclaim {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendReclaim {
+    /// Nothing. A deleter races a backup only over blobs orphaned inside its
+    /// window, and the orphan grace period covers that — pausing deletion
+    /// would retain strictly more garbage for the same duration.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         BACKEND_RECLAIM_JOB_NAME
     }

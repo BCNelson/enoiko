@@ -24,6 +24,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::infrastructure::repositories::pg::DeviceCodePgRepository;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 
 pub struct DeviceCodesCleanup {
@@ -57,6 +58,10 @@ impl DeviceCodesCleanup {
 
 #[async_trait]
 impl JobHandler for DeviceCodesCleanup {
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

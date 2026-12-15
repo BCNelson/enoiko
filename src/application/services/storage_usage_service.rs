@@ -1,6 +1,7 @@
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::common::errors::DomainError;
 use crate::infrastructure::repositories::pg::UserPgRepository;
+use crate::infrastructure::scheduler::JobLock;
 use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::{debug, error, info};
@@ -676,6 +677,13 @@ impl StorageUsageService {
 
 #[async_trait]
 impl JobHandler for StorageUsageService {
+    /// Nothing. Read-only, and a concurrent rewrite is never observed
+    /// half-written: the backends replace objects atomically, so a reader
+    /// sees either the old bytes or the new ones and both hash to the same
+    /// content address.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         USAGE_RECONCILE_JOB_NAME
     }

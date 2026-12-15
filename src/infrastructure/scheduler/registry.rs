@@ -750,6 +750,10 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for DummyHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             &self.name
         }
@@ -802,6 +806,10 @@ mod tests {
         struct Contradictory;
         #[async_trait]
         impl JobHandler for Contradictory {
+            /// Test double: exercises dispatch, not contention.
+            fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+                &[]
+            }
             fn name(&self) -> &str {
                 "contradictory"
             }
@@ -829,6 +837,10 @@ mod tests {
         struct Described;
         #[async_trait]
         impl JobHandler for Described {
+            /// Test double: exercises dispatch, not contention.
+            fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+                &[]
+            }
             fn name(&self) -> &str {
                 "described"
             }

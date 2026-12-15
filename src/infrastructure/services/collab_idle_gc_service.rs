@@ -28,6 +28,7 @@ use chrono::Utc;
 use tracing::info;
 
 use crate::application::services::collab_session_service::CollabSessionService;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 
 /// Parameter declaration. Kept module-level so `parameters()` can
@@ -100,6 +101,10 @@ impl CollabIdleGcService {
 
 #[async_trait]
 impl JobHandler for CollabIdleGcService {
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

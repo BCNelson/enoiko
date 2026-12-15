@@ -36,6 +36,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::application::ports::list_cleanup::ListCleanup;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobHandler, JobOutcome, JobParam, JobRegistry, JobRunArgs, Mutates,
 };
@@ -199,6 +200,13 @@ pub struct ScanOutcome {
 
 #[async_trait]
 impl JobHandler for ListConsistencyService {
+    /// Nothing. Read-only, and a concurrent rewrite is never observed
+    /// half-written: the backends replace objects atomically, so a reader
+    /// sees either the old bytes or the new ones and both hash to the same
+    /// content address.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

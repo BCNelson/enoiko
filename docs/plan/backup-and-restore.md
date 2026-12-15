@@ -601,6 +601,48 @@ an incident, so "blocked by `backend_rotate` (paused since 03:00)" is a state
 the admin surface shows and the alert sinks carry — the same rule as §7's
 exercise, where a run that did not happen pages as loudly as one that failed.
 
+#### A paused holder nobody resumes
+
+Holding through pause buys correctness and hands over a new way to lose: a
+rotate that paused at 03:00 and was never looked at holds `BackendBytes`
+exclusively for as long as it sits there, and every backup in between does not
+happen.
+
+What already ships is the *event*: `notify_run_error` fires once, when the run
+pauses, with the reason and error chain. What is missing is anything that fires
+on day three — a single alert that scrolled past is not a standing signal.
+Three pieces close it, named to match the vocabulary already in the codebase:
+
+- **`job_run_stalled` after 4 hours paused** (Ed, 2026-12-15), as
+  `OXICLOUD_JOBS_PAUSED_ALERT_AFTER` with that default. An age-based finding
+  in the shape of `blob_orphan_stalled` (which already means "this sat past a
+  threshold"), so it needs no new operator vocabulary. Re-alerted with decay,
+  never every tick — an alert that repeats hourly forever trains people to
+  ignore it.
+
+  Four hours is the right order of magnitude for a reason worth recording: it
+  is longer than any transient a retry-then-pause run should be waiting out (a
+  backend outage resolves or it does not), and shorter than a night. A rotate
+  that pauses at 03:00 is therefore reported before the backup window it is
+  blocking has been missed twice.
+- **Severity from the declaration.** A paused run holding `&[]` is only behind
+  on its own work and the existing one-shot alert covers it. One holding
+  `Shared` blocks the rewriters. One holding `Exclusive` blocks every backup
+  and every other rewriter, and escalates with age — that is the case that
+  silently costs an operator their disaster recovery.
+- **The blocked run names its blocker.** `LockConflict` already carries
+  `held_by`, so the skip itself reports "backup did not run: blocked by
+  `backend_rotate`, paused 14h". This is the more valuable of the two signals,
+  because it fires on the job the operator cares about rather than on the one
+  they have forgotten.
+
+The alert states the only two exits — **resume or cancel** — because a lock
+releases on end or cancel and nothing else. An alert that omits that sends
+somebody hunting for a timeout which, by design, does not exist.
+
+**And the stall check declares `&[]`**, or the watchdog can be blocked by
+exactly the condition it exists to report.
+
 This is a job-registry feature rather than a backup one; implementing it edits
 every registration site and belongs beside
 [`job-registry.md`](../architecture/job-registry.md).
@@ -1598,3 +1640,4 @@ have to stay readable by definition.
 | A lock is held through pause, released on end or cancel (2026-12-15) | It records "this work is incomplete", not "this work is executing": a half-rotated backend is no safer for the rotate having stopped. Safe because the one holder that could wedge the system cannot pause — see below. |
 | A backup cannot pause; pausing cancels it (2026-12-15) | Removes the unbounded-hold hazard at the root. Costs little: the dump is not resumable anyway and the copy is content-addressed, so a restart re-walks at skip-if-present speed. A paused backup's window is blown regardless. |
 | Blocked-on-lock is a reported outcome (2026-12-15) | A scheduled backup that quietly did not run is the failure nobody notices until an incident. Same rule as §7: a run that did not happen alerts as loudly as one that failed. |
+| `job_run_stalled` after 4h paused (2026-12-15) | `notify_run_error` already fires once when a run pauses; nothing fires on day three. Longer than any transient worth waiting out, shorter than a night — so a rotate paused at 03:00 is reported before it has blocked two backup windows. Severity escalates with the lock held; the watchdog itself declares `&[]`. |

@@ -38,6 +38,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::application::ports::list_cleanup::ListCleanup;
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs, Mutates};
 
 /// How many queue rows to drain per tick.
@@ -178,6 +179,10 @@ pub struct DrainOutcome {
 
 #[async_trait]
 impl JobHandler for ListCleanupService {
+    /// Nothing. Touches database rows only, never a stored object.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::JOB_NAME
     }

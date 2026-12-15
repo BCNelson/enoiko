@@ -488,6 +488,10 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for CountingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             &self.name
         }
@@ -504,6 +508,10 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for PanickingHandler {
+        /// Test double: exercises dispatch, not contention.
+        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            &[]
+        }
         fn name(&self) -> &str {
             "panicker"
         }

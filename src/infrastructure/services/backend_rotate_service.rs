@@ -61,6 +61,7 @@ use sqlx::PgPool;
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
 use crate::common::config::NamedStorageEntry;
 use crate::common::migration_progress::MigrationProgress;
+use crate::infrastructure::scheduler::{Access, JobLock};
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -131,6 +132,12 @@ impl BackendRotateService {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendRotateService {
+    /// Rewrites the bytes behind an existing content hash, so anything
+    /// reading the whole set meanwhile records facts that are false by the
+    /// time it finishes.
+    fn locks(&self) -> &'static [JobLock] {
+        &[JobLock::BackendBytes(Access::Exclusive)]
+    }
     fn name(&self) -> &str {
         BACKEND_ROTATE_JOB_NAME
     }

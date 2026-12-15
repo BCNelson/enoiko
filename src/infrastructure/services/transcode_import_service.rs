@@ -39,6 +39,7 @@ use bytes::Bytes;
 use sqlx::PgPool;
 use tokio::fs;
 
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{
     JobRegistry, JobRunArgs, JobStore, JobStoreProvider, Mutates, RecoverableJobHandler,
     RunOutcome, RunStatus, record_or_log,
@@ -184,6 +185,12 @@ fn parse_entry(name: &str) -> Option<(&str, bool)> {
 
 #[async_trait]
 impl RecoverableJobHandler for TranscodeImport {
+    /// Nothing. Additive — it creates new objects and never rewrites one at
+    /// an existing hash, so a bundle taken alongside it simply contains an
+    /// unreferenced blob, which is a tolerated orphan.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         TRANSCODE_IMPORT_JOB_NAME
     }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Utc};
 
+use crate::infrastructure::scheduler::JobLock;
 use crate::infrastructure::scheduler::{JobHandler, JobOutcome, JobRegistry, JobRunArgs};
 use crate::infrastructure::services::ip_geolocation_service::IpGeoLocationService;
 
@@ -328,6 +329,10 @@ impl GeoipUpdateJob {
 
 #[async_trait::async_trait]
 impl JobHandler for GeoipUpdateJob {
+    /// Nothing. Operates on a resource no backup reads.
+    fn locks(&self) -> &'static [JobLock] {
+        &[]
+    }
     fn name(&self) -> &str {
         Self::NAME
     }
