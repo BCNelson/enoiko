@@ -437,7 +437,16 @@ kind.
   implies key rotation exists — the copied blobs are ciphertext and worthless
   without the KEK. The manifest records *which* key; the key itself must be
   backed up separately, by a different mechanism, with different access control.
-- **Configuration and environment**, which hold the key reference.
+- **Configuration and environment**, which hold the key reference — and, for a
+  second and independent reason, `OXICLOUD_AUTH_OPAQUE_SERVER_SETUP`. That
+  value is OPAQUE's OPRF key, and its absence from the database is what makes a
+  stolen dump *unusable* for password cracking: without it an attacker cannot
+  evaluate the OPRF, so they cannot test a single password guess. A bundle
+  carrying both the dump and the server setup re-enables an offline dictionary
+  attack against every user, bounded only by Argon2id. Keeping them apart is
+  the guarantee; see
+  [Cryptographic Posture](/architecture/cryptographic-posture) § "If the
+  database is stolen".
 - **Point-in-time recovery.** This produces a crash-consistent snapshot pair, not
   PITR. PITR needs WAL archiving and is a different feature — named here so
   nobody assumes otherwise.

@@ -67,6 +67,59 @@ stand in the way:
    Every guess in that offline attack pays memory-hard work, which is exactly
    what the KSF is for.
 
+## If the database is stolen
+
+The likelier breach is not a recorded transcript but a stolen dump — SQL
+injection, a leaked backup, a copied volume. It is worth separating from the
+quantum question, because the answer turns on a different primitive and the
+reasoning gets re-derived otherwise.
+
+### The database alone is not enough to start
+
+**The OPRF key is not in the database.** It arrives from
+`OXICLOUD_AUTH_OPAQUE_SERVER_SETUP` (config/env, no default); the database
+holds only `opaque_envelope`, the ciphersuite version and the per-envelope KSF
+parameters.
+
+Without that key an attacker cannot compute `OPRF(password_guess)`, so they
+cannot *test* a guess. There is no offline dictionary attack to mount — with or
+without a quantum computer. This is OPAQUE's central advantage over a classic
+`argon2(password, salt)` table, where a stolen dump contains everything needed
+to begin cracking immediately, and it does not depend on the curve at all.
+
+### Database *and* configuration: bounded by the KSF, not the curve
+
+With both, the dictionary attack becomes possible: guess → OPRF → KSF → attempt
+to decrypt the envelope. The barrier is **Argon2id at 46 MiB, one iteration,
+one lane** (`ksf_memory_kib: 47_104` — OWASP's recommended profile).
+
+**A quantum computer barely helps.** Grover square-roots a search space, but
+only if the function being searched is evaluated *coherently inside the quantum
+circuit* — here that means 46 MiB of superposed, error-corrected memory per
+guess. Memory-hard KDFs are chosen partly because they are the worst case for
+Grover. Cracking stays bounded by classical Argon2id cost, which is what the
+KSF is for.
+
+### What quantum would buy: impersonation, not passwords
+
+Breaking ECDLP against the stored client public key recovers the client's
+private key, which completes the AKE as that user *without* the password. Real,
+but bounded in significance: an attacker holding the whole database already
+holds sessions, app passwords and grants, so they can impersonate regardless.
+It does **not** yield the password — the credential users reuse elsewhere, and
+the one whose exposure outlives this instance.
+
+### The separation is therefore load-bearing
+
+Keep `OXICLOUD_AUTH_OPAQUE_SERVER_SETUP` out of the database and out of any
+archive that contains the dump. Recombining them in one place converts the
+first case into the second. `docs/plan/backup-and-restore.md` § "Not in the
+bundle" excludes configuration for the blob-KEK reason; this is a second,
+independent reason to keep that exclusion.
+
+**In one line: OPAQUE's resistance to database theft rests on Argon2id, not on
+the curve — and Argon2id is quantum-safe.**
+
 ## What migrating OPAQUE would actually require
 
 OPAQUE is **modular**, which matters here: it composes an *OPRF* (turning the
