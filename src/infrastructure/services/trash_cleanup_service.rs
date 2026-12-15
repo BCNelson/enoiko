@@ -177,7 +177,7 @@ impl JobHandler for TrashCleanupService {
     /// Nothing. A deleter races a backup only over blobs orphaned inside its
     /// window, and the orphan grace period covers that — pausing deletion
     /// would retain strictly more garbage for the same duration.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {

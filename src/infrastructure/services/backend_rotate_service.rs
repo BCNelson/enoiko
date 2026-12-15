@@ -135,7 +135,7 @@ impl RecoverableJobHandler for BackendRotateService {
     /// Rewrites the bytes behind an existing content hash, so anything
     /// reading the whole set meanwhile records facts that are false by the
     /// time it finishes.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         &[JobLock::BackendBytes(Access::Exclusive)]
     }
     fn name(&self) -> &str {

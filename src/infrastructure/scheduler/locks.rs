@@ -224,6 +224,7 @@ pub fn validate_declaration(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::scheduler::{JobParamValue, JobRunArgs};
 
     const ROTATE: &[JobLock] = &[JobLock::BackendBytes(Access::Exclusive)];
     const BACKUP: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
@@ -261,6 +262,54 @@ mod tests {
     /// means "not ended and not cancelled" rather than "currently executing".
     /// The caller decides what goes in `active`; this test pins the intent so
     /// a future caller filtering paused runs out has to argue with it.
+    /// The case the `args` parameter exists for: one job, two modes, two
+    /// different holds. A consistency tenant reads the corpus in discovery and
+    /// rewrites it under `?repair=true`, so an arg-independent answer cannot
+    /// be right for both — which is exactly what a boolean had to be.
+    #[test]
+    fn a_job_may_need_a_different_lock_per_mode() {
+        const EXCLUSIVE: &[JobLock] = &[JobLock::BackendBytes(Access::Exclusive)];
+        const SHARED: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
+
+        fn modal_locks(args: &JobRunArgs) -> &'static [JobLock] {
+            if args.get_bool("repair") {
+                EXCLUSIVE
+            } else {
+                SHARED
+            }
+        }
+
+        let discovery = JobRunArgs::default();
+        let repair = JobRunArgs::new(
+            [("repair".to_string(), JobParamValue::Boolean(true))]
+                .into_iter()
+                .collect(),
+        );
+        let backup = vec![("backup".to_string(), SHARED)];
+
+        assert_eq!(
+            first_conflict(modal_locks(&discovery), &backup),
+            None,
+            "two readers must overlap — deferring a discovery-only run while a \
+             backup reads is the over-restriction a single boolean forced"
+        );
+        assert!(
+            first_conflict(modal_locks(&repair), &backup).is_some(),
+            "a repair run rewrites the corpus, so it must not run alongside a \
+             backup reading it"
+        );
+    }
+
+    /// `NO_LOCK` is a real answer and must behave like one: a lockless job is
+    /// neither blocked nor blocking.
+    #[test]
+    fn no_lock_neither_blocks_nor_is_blocked() {
+        let holder = vec![("backend_rotate".to_string(), ROTATE)];
+        assert_eq!(first_conflict(NO_LOCK, &holder), None);
+        let lockless = vec![("session_cleanup".to_string(), NO_LOCK)];
+        assert_eq!(first_conflict(ROTATE, &lockless), None);
+    }
+
     #[test]
     fn a_paused_holder_still_blocks() {
         let conflict = first_conflict(BACKUP, &active("backend_rotate", ROTATE))

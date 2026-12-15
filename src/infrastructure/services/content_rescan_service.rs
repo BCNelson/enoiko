@@ -469,7 +469,7 @@ impl RecoverableJobHandler for ContentRescan {
     /// Nothing. Additive — it creates new objects and never rewrites one at
     /// an existing hash, so a bundle taken alongside it simply contains an
     /// unreferenced blob, which is a tolerated orphan.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {

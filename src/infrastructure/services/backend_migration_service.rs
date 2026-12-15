@@ -199,7 +199,7 @@ impl BackendMigrationService {
 impl RecoverableJobHandler for BackendMigrationService {
     /// Moves objects between backends, so a concurrent reader would record a
     /// `backend_kind` and locator the copy no longer came from.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         &[JobLock::BackendBytes(Access::Exclusive)]
     }
     fn name(&self) -> &str {

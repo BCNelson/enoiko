@@ -473,7 +473,7 @@ pub trait RecoverableJobHandler: Send + Sync {
     /// `job_run_stalled` escalates on the lock held.
     ///
     /// [`JobHandler::locks`]: crate::infrastructure::scheduler::JobHandler::locks
-    fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock];
+    fn locks(&self, args: &JobRunArgs) -> &'static [crate::infrastructure::scheduler::JobLock];
 
     /// What this job does, for the admin UI.
     ///
@@ -1707,10 +1707,12 @@ impl RecoverableAdapter {
 
 #[async_trait]
 impl JobHandler for RecoverableAdapter {
-    /// Forwarded from the wrapped tenant: the adapter holds whatever the job
-    /// inside it declared.
-    fn locks(&self) -> &'static [JobLock] {
-        self.inner.locks()
+    /// Forwarded from the wrapped tenant, **args included**: the lock a
+    /// recoverable job needs depends on its mode, and swallowing `args` here
+    /// would silently downgrade a repair-mode run's exclusive hold to
+    /// whatever the tenant answers for discovery.
+    fn locks(&self, args: &JobRunArgs) -> &'static [JobLock] {
+        self.inner.locks(args)
     }
     fn name(&self) -> &str {
         &self.name
@@ -2340,7 +2342,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for TransientlyFailingHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2367,7 +2372,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for PermanentlyFailingHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2391,7 +2399,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for CompletingHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2412,7 +2423,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for PausingHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2439,7 +2453,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for RepairablePausingHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2468,7 +2485,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for FailingHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2492,7 +2512,10 @@ mod tests {
     #[async_trait]
     impl RecoverableJobHandler for ResumeInspectHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {
@@ -2521,9 +2544,16 @@ mod tests {
         struct Annotated;
         #[async_trait]
         impl RecoverableJobHandler for Annotated {
-            /// Test double: exercises dispatch, not contention.
-            fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
-                crate::infrastructure::scheduler::NO_LOCK
+            /// Mode-dependent, like a real `OnRepairOnly` tenant: reads the
+            /// corpus in discovery, rewrites it under `?repair=true`.
+            fn locks(
+                &self,
+                args: &JobRunArgs,
+            ) -> &'static [crate::infrastructure::scheduler::JobLock] {
+                use crate::infrastructure::scheduler::{Access, JobLock};
+                const RO: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
+                const RW: &[JobLock] = &[JobLock::BackendBytes(Access::Exclusive)];
+                if args.get_bool("repair") { RW } else { RO }
             }
             fn name(&self) -> &str {
                 "annotated"
@@ -2571,6 +2601,34 @@ mod tests {
             "tenant parameters must reach the registry through the adapter"
         );
         assert_eq!(as_handler.parameters()[0].name, "repair");
+
+        // Same failure shape as `parameters` above, one trait method later:
+        // the adapter must forward `locks` AND the args it was handed. A
+        // version that answered `self.inner.locks(&JobRunArgs::default())`
+        // would compile, pass every other assertion here, and silently
+        // downgrade a repair-mode run's exclusive hold to the discovery
+        // answer — letting a corpus rewrite run alongside a backup reading
+        // it, which is the one thing the declaration exists to prevent.
+        use crate::infrastructure::scheduler::{Access, JobLock};
+        let repair_args = JobRunArgs::new(
+            [(
+                "repair".to_string(),
+                crate::infrastructure::scheduler::JobParamValue::Boolean(true),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(
+            as_handler.locks(&JobRunArgs::default()),
+            &[JobLock::BackendBytes(Access::Shared)],
+            "discovery mode must reach the registry as a shared hold"
+        );
+        assert_eq!(
+            as_handler.locks(&repair_args),
+            &[JobLock::BackendBytes(Access::Exclusive)],
+            "repair mode must reach the registry as an exclusive hold — the \
+             adapter has to pass the args through, not substitute its own"
+        );
     }
 
     #[tokio::test]

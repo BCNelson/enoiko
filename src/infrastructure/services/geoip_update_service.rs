@@ -330,7 +330,7 @@ impl GeoipUpdateJob {
 #[async_trait::async_trait]
 impl JobHandler for GeoipUpdateJob {
     /// Nothing. Operates on a resource no backup reads.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {

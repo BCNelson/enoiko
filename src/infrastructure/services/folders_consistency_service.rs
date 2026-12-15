@@ -121,7 +121,7 @@ impl RecoverableJobHandler for FoldersConsistencyCheck {
     /// half-written: the backends replace objects atomically, so a reader
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {

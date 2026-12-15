@@ -119,7 +119,7 @@ impl ConsistencyBatch {
 impl JobHandler for ConsistencyBatch {
     /// Nothing of its own — it dispatches other tenants, and each of those
     /// declares what it holds.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {

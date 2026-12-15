@@ -517,7 +517,7 @@ impl RecoverableJobHandler for BlobsConsistencyCheck {
     /// half-written: the backends replace objects atomically, so a reader
     /// sees either the old bytes or the new ones and both hash to the same
     /// content address.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {
@@ -959,7 +959,10 @@ mod tests {
     #[async_trait]
     impl crate::infrastructure::scheduler::JobHandler for NoopHandler {
         /// Test double: exercises dispatch, not contention.
-        fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
             crate::infrastructure::scheduler::NO_LOCK
         }
         fn name(&self) -> &str {

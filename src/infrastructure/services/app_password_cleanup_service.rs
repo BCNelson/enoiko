@@ -126,7 +126,7 @@ impl AppPasswordCleanupService {
 #[async_trait]
 impl JobHandler for AppPasswordCleanupService {
     /// Nothing. Touches database rows only, never a stored object.
-    fn locks(&self) -> &'static [JobLock] {
+    fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         NO_LOCK
     }
     fn name(&self) -> &str {

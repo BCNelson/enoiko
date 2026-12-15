@@ -83,7 +83,7 @@ pub trait JobHandler: Send + Sync {
     /// A run holds its locks while **paused** too, and releases them only
     /// when it ends or is cancelled: the declaration records "this work is
     /// incomplete", not "this work is executing".
-    fn locks(&self) -> &'static [crate::infrastructure::scheduler::JobLock];
+    fn locks(&self, args: &JobRunArgs) -> &'static [crate::infrastructure::scheduler::JobLock];
 
     /// One execution. Called at the registered interval and (optionally)
     /// on admin trigger.
