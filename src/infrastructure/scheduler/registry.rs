@@ -28,17 +28,6 @@ use super::types::{JobOutcome, JobParam, JobParamValue, JobRunArgs, Mutates};
 pub struct JobEntry {
     pub(super) handler: Arc<dyn JobHandler>,
     pub(super) timeout: Option<Duration>,
-    /// `true` = this job writes to the storage backend (PUT / DELETE
-    /// chunk objects, migrate satellites, re-encrypt blobs). The
-    /// scheduler's dispatch prologue consults
-    /// `JobRegistry::backend_write_gate` on every tick; a held gate
-    /// defers THIS job's tick to its next interval and records a
-    /// `JobOutcome::Ok` with `extra.deferred_reason = "backend_write_locked"`.
-    /// `false` = DB-only or local-cache maintenance; dispatches
-    /// unconditionally. Registered at `register(…, mutates = …)` time
-    /// via [`Mutates::backend`]; non-backend `Mutates` variants
-    /// default to `false`.
-    pub(super) is_backend_writer: bool,
     /// Single-permit gate enforcing the "one in-flight run per
     /// `job_name`" invariant. A tick that finds the permit taken
     /// emits `job.tick_skipped` and does not spawn.
@@ -106,8 +95,8 @@ pub struct JobRegistry {
     finding_notifier: Arc<std::sync::OnceLock<Arc<super::finding_notifier::FindingNotifier>>>,
 
     /// Backend write-lock gate. Consulted by the dispatch prologue
-    /// for any job whose handler declares
-    /// [`JobHandler::is_backend_writer() == true`]. `None` =
+    /// for every dispatch, comparing the run's
+    /// [`JobHandler::locks`] declaration against the holder. `None` =
     /// gate not wired yet (unit tests exercise the registry without
     /// one, which short-circuits the prologue to "proceed"). `Some(_)`
     /// in a wired server — set by DI exactly once via
@@ -128,7 +117,7 @@ impl JobRegistry {
     }
 
     /// Install the backend write-lock gate the dispatch prologue
-    /// consults for `is_backend_writer` jobs. Idempotent — a
+    /// consults on every dispatch. Idempotent — a
     /// second call is ignored (same contract as the message bus and
     /// finding notifier). Set by DI once both the gate and the
     /// registry exist.
@@ -274,11 +263,9 @@ impl JobRegistry {
             Utc::now()
                 + chrono::Duration::from_std(dur).unwrap_or_else(|_| chrono::Duration::seconds(0))
         });
-        let is_backend_writer = handler.is_backend_writer();
         let entry = Arc::new(JobEntry {
             handler,
             timeout,
-            is_backend_writer,
             in_flight: Semaphore::new(1),
             state: Mutex::new(JobState {
                 interval,

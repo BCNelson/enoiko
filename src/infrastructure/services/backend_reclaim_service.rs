@@ -323,8 +323,10 @@ impl BackendReclaim {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendReclaim {
-    /// Exclusive: it DELETEs objects from the backend, so nothing may be
-    /// reading or copying the corpus while it drains.
+    /// Exclusive: it issues DELETEs to the storage backend, and a reclaim
+    /// that deletes a hash **behind the holder's cursor** corrupts that
+    /// walk's view of the source — so nothing may be copying or rewriting the
+    /// corpus while it drains.
     ///
     /// The backup race over blobs orphaned mid-window is a SEPARATE concern,
     /// covered by the orphan grace period — this hold is about exclusive
@@ -357,14 +359,6 @@ impl RecoverableJobHandler for BackendReclaim {
 
     fn repair_description(&self) -> Option<&'static str> {
         None
-    }
-
-    fn is_backend_writer(&self) -> bool {
-        // Issues DELETEs to the storage backend. During a migration /
-        // backup / rotation / External lock, a reclaim that deletes a
-        // hash behind the holder's cursor can corrupt the walk's
-        // view of the source — defer the tick instead.
-        true
     }
 
     async fn count_total(&self) -> Option<u64> {

@@ -132,9 +132,13 @@ impl BackendRotateService {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendRotateService {
-    /// Rewrites the bytes behind an existing content hash, so anything
-    /// reading the whole set meanwhile records facts that are false by the
-    /// time it finishes.
+    /// Exclusive: it rewrites every blob under a new key, in place.
+    ///
+    /// Concurrently with a migration that means the migration copies the OLD
+    /// ciphertext while the rotation replaces it underneath — undefined
+    /// ordering, likely data loss. A reader is milder but still wrong: it
+    /// records a `blob_format_max` and key fingerprint that were true when it
+    /// started and are not when it finishes.
     fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         &[JobLock::BackendBytes(Access::Exclusive)]
     }
@@ -168,14 +172,6 @@ impl RecoverableJobHandler for BackendRotateService {
     /// fallback — the previous ciphertext is gone once a blob is rewritten.
     fn mutates(&self) -> Mutates {
         Mutates::Always
-    }
-
-    fn is_backend_writer(&self) -> bool {
-        // Rewrites every blob with a new key. A rotation that runs
-        // concurrently with a migration would have the migration
-        // copying the OLD ciphertext while the rotation is replacing
-        // it in place — undefined ordering, likely data loss.
-        true
     }
 
     /// Definitive count — one row per blob. Same query as

@@ -502,31 +502,6 @@ impl RecoverableJobHandler for ContentRescan {
         &PARAMETERS
     }
 
-    /// `true` **despite writing nothing to the backend**, and that is
-    /// deliberate — do not "correct" it.
-    ///
-    /// The flag's literal wording is "issues PUT/DELETE"; its actual job
-    /// is to gate the dispatch prologue on the backend write lock, i.e.
-    /// "must not run while the backend is under exclusive maintenance".
-    /// This job qualifies on that meaning for two independent reasons:
-    ///
-    /// * it READS the head of every distinct content in the corpus, and
-    ///   under `rederive` streams whole blobs — competing for the exact
-    ///   bandwidth a migration or rotation is saturating, and risking
-    ///   reads against a backend mid-cutover;
-    /// * it rewrites `mime_type` and `category_order` corpus-wide, which
-    ///   is the last thing wanted while the storage layer underneath is
-    ///   itself being rewritten.
-    ///
-    /// The gate covers admin-triggered runs as well as scheduled ticks
-    /// (`registry::trigger` passes it to `dispatch`), which matters here
-    /// because this job has no interval and ONLY ever runs on demand —
-    /// returning `false` would have left it completely ungated in
-    /// practice.
-    fn is_backend_writer(&self) -> bool {
-        true
-    }
-
     /// **Never resume unattended.** The default keys on `repair`/`deep`;
     /// this job declares neither, so with `Mutates::Always` it would
     /// inherit `true` and a paused full-corpus sweep could be restarted by
@@ -1503,8 +1478,14 @@ mod tests {
             None,
             std::env::temp_dir(),
         );
-        assert!(
-            job.is_backend_writer(),
+        // Gated by the backend write lock. Declared as a SHARED hold rather
+        // than the old flat `is_backend_writer() == true`: this job reads the
+        // whole corpus and writes no backend bytes, so it must defer under
+        // exclusive maintenance while still being able to run alongside
+        // another reader.
+        assert_eq!(
+            job.locks(&JobRunArgs::default()),
+            &[JobLock::BackendBytes(Access::Shared)],
             "content_rescan must be gated by the backend write lock",
         );
         // And it must never be resumed by a scheduled tick: a paused

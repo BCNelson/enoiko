@@ -387,13 +387,21 @@ fn decode_cursor(bytes: Vec<u8>) -> Result<Cursor, String> {
 
 #[async_trait]
 impl RecoverableJobHandler for SatellitesConsistencyCheck {
-    /// Mode-dependent, and the reason `locks` takes `args` at all: discovery
-    /// reads the corpus, while the repair arm (pass 3 onward) writes
-    /// satellites — which is why this job counts as a backend writer despite
-    /// its first two passes being read-only.
+    /// Mode-dependent, and the reason `locks` takes `args` at all.
     ///
-    /// A discovery run may therefore proceed alongside another reader; only a
-    /// repair run demands exclusivity.
+    /// Under `?repair=true` this releases blob references, which routes
+    /// orphaned derived blobs into `pending_actions` for `backend_reclaim` to
+    /// delete — a backend mutation. A discovery-only run touches no objects.
+    ///
+    /// **This reverses a deliberate earlier decision**, so it is worth
+    /// naming: `is_backend_writer()` returned a flat `true` here, accepting
+    /// that a discovery run would be deferred as a false positive, on the
+    /// grounds that "gating on args would spread backend-write-lock logic
+    /// into every job's handler. One rule per job." That objection is sound
+    /// and is answered rather than ignored — the rule is still one per job
+    /// and still lives in a declaration the framework reads; what changed is
+    /// that the declaration can now see the run's mode, so the false positive
+    /// no longer has to be accepted. No write-lock logic enters the handler.
     fn locks(&self, args: &JobRunArgs) -> &'static [JobLock] {
         const RO: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
         const RW: &[JobLock] = &[JobLock::BackendBytes(Access::Exclusive)];
@@ -438,18 +446,6 @@ impl RecoverableJobHandler for SatellitesConsistencyCheck {
 
     fn parameters(&self) -> &'static [JobParam] {
         &PARAMETERS
-    }
-
-    fn is_backend_writer(&self) -> bool {
-        // Under `?repair=true` this releases blob references, which
-        // routes orphaned derived blobs into `pending_actions` for
-        // `backend_reclaim` to delete. A plain discovery-only run
-        // doesn't touch the backend, so the deferral is a false
-        // positive on that path — accepted: a weekly discovery
-        // skipping one window during a migration is harmless, and
-        // gating on args would spread backend-write-lock logic into
-        // every job's handler. One rule per job.
-        true
     }
 
     async fn count_total(&self) -> Option<u64> {

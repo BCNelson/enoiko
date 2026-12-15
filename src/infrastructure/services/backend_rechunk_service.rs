@@ -89,9 +89,10 @@ impl BackendRechunk {
 
 #[async_trait]
 impl RecoverableJobHandler for BackendRechunk {
-    /// Rewrites the bytes behind an existing content hash, so anything
-    /// reading the whole set meanwhile records facts that are false by the
-    /// time it finishes.
+    /// Exclusive: it writes new chunk blobs AND deletes the legacy whole-file
+    /// blob once the rechunk verifies, so the set of objects behind a hash
+    /// changes shape mid-flight. Anything reading or copying the corpus
+    /// meanwhile records facts that are false by the time it finishes.
     fn locks(&self, _args: &JobRunArgs) -> &'static [JobLock] {
         &[JobLock::BackendBytes(Access::Exclusive)]
     }
@@ -123,13 +124,6 @@ impl RecoverableJobHandler for BackendRechunk {
         // No repair arm: there is no discovery-only half to opt out of, and
         // `count_total` already answers "how much is left?" without mutating.
         None
-    }
-
-    fn is_backend_writer(&self) -> bool {
-        // Writes new chunk blobs AND deletes legacy whole-file blobs
-        // once the rechunk is verified. Both are backend ops that must
-        // not race a migration / backup / rotation / External hold.
-        true
     }
 
     async fn count_total(&self) -> Option<u64> {

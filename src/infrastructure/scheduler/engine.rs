@@ -194,19 +194,41 @@ pub(super) async fn dispatch(
     // with `extra.deferred_reason`/`extra.deferred_holder` — the admin
     // panel's run history can show it as "deferred" rather than "ok"
     // or "err" (both would be wrong).
-    if entry.is_backend_writer
-        && let Some(gate) = backend_write_gate.as_ref()
-        && gate.is_held()
+    //
+    // The decision comes from the job's own `locks(args)` declaration
+    // compared against what the gate's holder is doing, not from a
+    // boolean: a `Backup` holder READS the corpus, so a job that also
+    // only reads may run alongside it, while anything exclusive defers.
+    // A single flag could not express that, and could not vary with the
+    // run's mode — a consistency job reads in discovery and rewrites
+    // under `?repair=true`.
+    //
+    // Self-exclusion matters: `backend_migration` declares an exclusive
+    // hold AND is the thing holding the gate, so comparing its
+    // declaration against the live holder without skipping itself
+    // defers the migration against its own lock.
+    if let Some(gate) = backend_write_gate.as_ref()
+        && let Some(holder) = gate.held_by()
+        && holder.holder_job() != Some(name)
+        && let Some(conflict) = crate::infrastructure::scheduler::first_conflict(
+            entry.handler.locks(args),
+            &[(holder.kind().to_string(), holder_locks(holder.access()))],
+        )
     {
-        let holder = gate.held_by();
-        let holder_kind = holder.as_ref().map(|r| r.kind()).unwrap_or("unknown");
-        let holder_display = holder.as_ref().map(|r| r.display()).unwrap_or_default();
+        let holder_kind = holder.kind();
+        let holder_display = holder.display();
         tracing::info!(
             target: "audit",
             event = "job.deferred",
             reason = "backend_write_locked",
             holder_kind = %holder_kind,
             job = %name,
+            // Which hold was wanted and which was in the way. Without these
+            // two an operator reading "deferred" cannot tell a job that
+            // would always conflict from one that merely picked the wrong
+            // moment — and after `?repair=true` the same job can be either.
+            wanted = ?conflict.wanted,
+            held = ?conflict.held,
             "⏸️  {name} deferred — backend write-lock held by {holder_kind}: {holder_display}"
         );
         advance_next_run(&entry);
@@ -341,6 +363,23 @@ pub(super) async fn dispatch(
 
     drop(permit);
     outcome
+}
+
+/// The gate holder's hold, as the lock vocabulary sees it.
+///
+/// Two constants rather than a built value so the comparison stays
+/// allocation-free on the dispatch hot path, and so the holder side has
+/// exactly the same shape as a job's own `&'static` declaration.
+fn holder_locks(
+    access: crate::infrastructure::scheduler::Access,
+) -> &'static [crate::infrastructure::scheduler::JobLock] {
+    use crate::infrastructure::scheduler::{Access, JobLock};
+    const SHARED: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
+    const EXCLUSIVE: &[JobLock] = &[JobLock::BackendBytes(Access::Exclusive)];
+    match access {
+        Access::Shared => SHARED,
+        Access::Exclusive => EXCLUSIVE,
+    }
 }
 
 /// Advance `next_run_at` by one interval without touching outcome or
@@ -524,6 +563,169 @@ mod tests {
         async fn run(&self, _args: &JobRunArgs) -> JobOutcome {
             panic!("intentional test panic");
         }
+    }
+
+    // ── Lock-driven deferral ─────────────────────────────────────────
+    //
+    // Before the declaration drove this, the prologue read a single
+    // boolean and nothing tested it at all. These pin the matrix the
+    // declaration exists to express, through the real dispatch path.
+
+    struct LockingHandler {
+        name: &'static str,
+        locks: &'static [crate::infrastructure::scheduler::JobLock],
+        calls: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl JobHandler for LockingHandler {
+        fn locks(
+            &self,
+            _args: &JobRunArgs,
+        ) -> &'static [crate::infrastructure::scheduler::JobLock] {
+            self.locks
+        }
+        fn name(&self) -> &str {
+            self.name
+        }
+        async fn run(&self, _args: &JobRunArgs) -> JobOutcome {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            JobOutcome::ok(1)
+        }
+    }
+
+    /// Dispatch `name` holding `declares`, while the gate is held by
+    /// `holder`. Returns (outcome, how many times the handler ran).
+    async fn dispatch_under(
+        name: &'static str,
+        declares: &'static [crate::infrastructure::scheduler::JobLock],
+        holder: Option<crate::application::services::backend_write_gate::BackendWriteLockReason>,
+    ) -> (JobOutcome, u64) {
+        use crate::application::services::backend_write_gate::BackendWriteGate;
+        let calls = Arc::new(AtomicU64::new(0));
+        let registry = Arc::new(crate::infrastructure::scheduler::JobRegistry::default());
+        let _ = registry
+            .register(
+                Arc::new(LockingHandler {
+                    name,
+                    locks: declares,
+                    calls: calls.clone(),
+                }),
+                Some(Duration::from_secs(60)),
+                None,
+            )
+            .await;
+        let entry = registry.get(name).await.expect("registered");
+        let gate = Arc::new(BackendWriteGate::new_seeded(holder));
+        let outcome = dispatch(name, entry, &JobRunArgs::default(), None, Some(gate)).await;
+        (outcome, calls.load(Ordering::SeqCst))
+    }
+
+    fn migration() -> crate::application::services::backend_write_gate::BackendWriteLockReason {
+        crate::application::services::backend_write_gate::BackendWriteLockReason::Migration {
+            source: "local_main".into(),
+            target: "s3_prod".into(),
+        }
+    }
+
+    fn backup() -> crate::application::services::backend_write_gate::BackendWriteLockReason {
+        crate::application::services::backend_write_gate::BackendWriteLockReason::Backup {
+            destination: "s3_backup".into(),
+            started_at: Utc::now(),
+        }
+    }
+
+    fn deferred_reason(outcome: &JobOutcome) -> Option<String> {
+        match outcome {
+            JobOutcome::Ok { extra, .. } => extra
+                .get("deferred_reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exclusive_job_defers_under_an_exclusive_holder() {
+        const EXCL: &[crate::infrastructure::scheduler::JobLock] =
+            &[crate::infrastructure::scheduler::JobLock::BackendBytes(
+                crate::infrastructure::scheduler::Access::Exclusive,
+            )];
+        let (outcome, calls) = dispatch_under("rewriter", EXCL, Some(migration())).await;
+        assert_eq!(
+            deferred_reason(&outcome).as_deref(),
+            Some("backend_write_locked")
+        );
+        assert_eq!(calls, 0, "a deferred run must not execute the handler");
+    }
+
+    /// `NO_LOCK` is not "unknown" — it is a declaration, and it means this
+    /// job is unaffected by exclusive maintenance. A DB-only janitor must
+    /// keep running during a migration.
+    #[tokio::test]
+    async fn a_lockless_job_runs_under_any_holder() {
+        let (outcome, calls) = dispatch_under(
+            "janitor",
+            crate::infrastructure::scheduler::NO_LOCK,
+            Some(migration()),
+        )
+        .await;
+        assert_eq!(deferred_reason(&outcome), None, "must not defer");
+        assert_eq!(calls, 1);
+    }
+
+    /// The capability the whole shared/exclusive distinction buys: a reader
+    /// runs alongside a backup, which also only reads. The boolean this
+    /// replaced deferred it, losing a run for no reason.
+    #[tokio::test]
+    async fn a_shared_job_runs_alongside_a_backup() {
+        const SHARED: &[crate::infrastructure::scheduler::JobLock] =
+            &[crate::infrastructure::scheduler::JobLock::BackendBytes(
+                crate::infrastructure::scheduler::Access::Shared,
+            )];
+        let (outcome, calls) = dispatch_under("reader", SHARED, Some(backup())).await;
+        assert_eq!(
+            deferred_reason(&outcome),
+            None,
+            "two readers must coexist: {outcome:?}"
+        );
+        assert_eq!(calls, 1);
+    }
+
+    /// ...but the same reader still defers under exclusive maintenance,
+    /// because a full-corpus read competes for the bandwidth a migration is
+    /// saturating and can straddle its cutover.
+    #[tokio::test]
+    async fn a_shared_job_defers_under_a_migration() {
+        const SHARED: &[crate::infrastructure::scheduler::JobLock] =
+            &[crate::infrastructure::scheduler::JobLock::BackendBytes(
+                crate::infrastructure::scheduler::Access::Shared,
+            )];
+        let (outcome, calls) = dispatch_under("reader", SHARED, Some(migration())).await;
+        assert_eq!(
+            deferred_reason(&outcome).as_deref(),
+            Some("backend_write_locked")
+        );
+        assert_eq!(calls, 0);
+    }
+
+    /// Self-exclusion. `backend_migration` declares an exclusive hold AND is
+    /// the thing holding the gate; without skipping itself it would defer
+    /// against its own lock — a deadlock that appears the first time anyone
+    /// triggers a migration, not in any unit test of the matrix.
+    #[tokio::test]
+    async fn the_holder_is_not_deferred_against_its_own_lock() {
+        const EXCL: &[crate::infrastructure::scheduler::JobLock] =
+            &[crate::infrastructure::scheduler::JobLock::BackendBytes(
+                crate::infrastructure::scheduler::Access::Exclusive,
+            )];
+        let (outcome, calls) = dispatch_under("backend_migration", EXCL, Some(migration())).await;
+        assert_eq!(
+            deferred_reason(&outcome),
+            None,
+            "the gate's own holder must dispatch: {outcome:?}"
+        );
+        assert_eq!(calls, 1);
     }
 
     #[tokio::test]

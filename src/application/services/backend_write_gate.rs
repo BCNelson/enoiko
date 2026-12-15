@@ -103,6 +103,44 @@ impl BackendWriteLockReason {
         }
     }
 
+    /// How the holder is using the backend, so a dispatching job can compare
+    /// its own declared hold against this one instead of treating "held" as a
+    /// single state.
+    ///
+    /// `Backup` reads the corpus, so it is [`Access::Shared`] and a job that
+    /// also only reads may run alongside it — that is the whole point of the
+    /// distinction. Everything else is exclusive: a migration and a rotation
+    /// rewrite or relocate objects, and `External` means an operator asked
+    /// for a quiesced backend, where "nothing changes" is the request.
+    pub fn access(&self) -> crate::infrastructure::scheduler::Access {
+        use crate::infrastructure::scheduler::Access;
+        match self {
+            Self::Backup { .. } => Access::Shared,
+            Self::Migration { .. } | Self::Rotation { .. } | Self::External { .. } => {
+                Access::Exclusive
+            }
+        }
+    }
+
+    /// The job whose run holds this, when a job holds it at all.
+    ///
+    /// Needed for **self-exclusion**: `backend_migration` declares an
+    /// exclusive hold and is also the thing holding the gate, so a dispatch
+    /// prologue that compared its declaration against the live holder without
+    /// this would defer the migration against its own lock — a deadlock that
+    /// only shows up the first time someone triggers one.
+    ///
+    /// `External` returns `None`: an operator holds it, not a job, so nothing
+    /// is ever excluded on its account.
+    pub fn holder_job(&self) -> Option<&'static str> {
+        match self {
+            Self::Migration { .. } => Some("backend_migration"),
+            Self::Rotation { .. } => Some("backend_rotate"),
+            Self::Backup { .. } => Some("backup"),
+            Self::External { .. } => None,
+        }
+    }
+
     /// Human-readable one-line summary — ADMIN-FACING only. Includes
     /// operator-authored context (`label` on External, entry names
     /// on Migration/Rotation/Backup). Used by the admin UI's
