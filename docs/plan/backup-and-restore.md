@@ -200,7 +200,8 @@ Without it you have two artifacts and a hope. It records:
 |---|---|
 | `format` | the manifest's own version — without it, the first format change makes old fixtures unreadable |
 | `migration_head` | `_sqlx_migrations` head at dump time. Drives the version rule in §3 |
-| `oxicloud_version` | `OXICLOUD_VERSION` of the process that took it |
+| `product` | which product wrote it — `"enoiko"`. A VALUE, not part of a key; see § Naming below for why that distinction is the whole decision. Also the fork gate: `migration_head` assumes one history, and sibling forks diverge after their split, so a head alone cannot tell a foreign bundle from a newer one |
+| `product_version` | the version of the process that took it |
 | `backend_kind` + locator | Local / S3 / Azure, and where |
 | `blob_count`, `blob_bytes` | lets restore detect a partial bundle before starting. **`blob_bytes` is the STORED total** — header + nonce + tag + compressed body — because that is what the copy actually transferred and what a partial bundle is short of. Record `blob_logical_bytes` alongside it so a restore can report "3.1 GB logical, 900 MB on disk" instead of one ambiguous number |
 | `blob_format_max` | the highest OXCPT body format in the bundle (`1`, or `3` once compression ships). Needed because the §3 version rule otherwise infers blob readability from `migration_head`, which only works by accident: compression happens to add a migration (`stored_bytes`), so the heads differ — but a future format change with no schema change would slip through and fail at first read instead of at the gate |
@@ -208,6 +209,44 @@ Without it you have two artifacts and a hope. It records:
 | `window_start`, `window_end` | the consistency window from §2 |
 | `source` | `live` or `snapshot` — see § Future. Costs nothing now, avoids a format bump later |
 | `encryption` | which KEK the blobs are under, or `none` — see [§ Not in the bundle](#not-in-the-bundle) |
+
+### Naming: the brand goes in values, never in keys
+
+Decided 2026-12-15, after the fork renamed the product from OxiCloud to Enoiko
+and old bundles still have to be readable — which for the fixture profile is
+not a nicety but the definition of the feature.
+
+**A renamed key is undetectable.** A reader looking for `oxicloud_version`
+finds nothing, and "absent" is indistinguishable from a corrupt manifest. A
+renamed *value* reads back plainly — `product: "oxicloud"` — and changes
+without a format bump. Hence `product` + `product_version` rather than
+`<brand>_version`.
+
+The exception this project already paid for: scope strings put the brand in a
+value and it STILL cost a migration plus permanent dual-parsing
+(`ScopeSet::parse` accepting both `enoiko:` and `oxicloud:` forever,
+`20261212200000_scope_namespace_to_enoiko.sql`). The difference is what kind of
+value it is — a scope is an **identifier third parties match against**, stored
+on client devices and inside already-issued JWTs, where `product` is
+descriptive and only ever read by us. So: brand is fine in descriptive values,
+never in keys, and never in a token somebody else compares.
+
+Two consequences beyond the manifest:
+
+- **`pg_restore --create` is forbidden on the restore path.** The custom-format
+  dump does not pin a target database name *unless* restored with `--create`,
+  at which point an old bundle resurrects the old database name. Schema names
+  (`auth`, `storage`) are in the dump and are not brand-derived, so they are
+  safe. `restore.sh` already has this right — it drops and recreates a database
+  named from config, not from the dump — and that property has to survive the
+  port into Rust.
+- **The env prefix is still `OXICLOUD_*`** (`config.rs`), so this plan's
+  `OXICLOUD_BACKUP_DESTINATION` is correct as written. If the prefix ever
+  migrates, the mechanism is already in this codebase and proven:
+  `OXICLOUD_STARTUP_JOBS` → `OXICLOUD_JOBS_STARTUP` reads both, **refuses to
+  boot when both are set**, and warns on the deprecated spelling
+  (`config.rs:3820-3840`). Ambiguity as an error rather than a precedence rule
+  is the part worth copying.
 
 ### Two profiles, one format
 
@@ -582,6 +621,20 @@ are v3 cannot be restored into a binary that only reads v1, and that is a
 different question from the schema head. Two gates, same asymmetry — refuse
 newer, accept older, because accepting older is the whole point of §4.
 
+**And `product` gates before either of them**, because the head comparison
+assumes a single migration history. Sibling forks share history up to their
+split and diverge after it, so two bundles can carry heads that are not
+comparable at all — a timestamp present in one lineage and absent from the
+other, or worse, the same timestamp naming different migrations. Comparing
+those as "newer" or "older" is a category error with a confident-looking
+answer.
+
+So: a foreign `product` is refused by name, with the name in the message. That
+is not a closed door forever — restoring an upstream OxiCloud bundle into
+Enoiko is a legitimate thing to want, and shared history up to the fork point
+makes it tractable — but it is a deliberate, tested path rather than something
+the version gate falls into by accident.
+
 ### A restore is not done when `pg_restore` exits
 
 It is done when the restored pair is proven coherent. `blobs_consistency` and
@@ -712,6 +765,7 @@ somebody switches off:
 ```json
 {
   "format": 1,
+  "product": "enoiko",
   "created_by": "0.9.2",
   "migration_head": "20261103000004",
 
@@ -1105,8 +1159,9 @@ have to stay readable by definition.
 | Verification needs the key | And the verifier reads it from the same `OXICLOUD_*` env / TOML config the server uses. `oxicloud backup verify` is therefore a key-holding operation; § Three properties no longer claims otherwise. |
 | `blob_bytes` is the stored total | With `blob_logical_bytes` beside it. Ambiguity resolved before the format exists rather than after. |
 | `blob_format_max` in the manifest | A second, independent gate next to `migration_head`. Blob readability is not a schema question. |
+| `product` + `product_version`, not `<brand>_version` (2026-12-15) | A renamed KEY is undetectable — absent reads as corrupt. A renamed value reads back plainly and needs no format bump. `product` also gates foreign bundles, since fork lineages make `migration_head` incomparable. No `pg_restore --create`, or an old bundle resurrects the old database name. |
 | `stored_bytes` lands now (§0b) | Pulled forward from the compression plan; additive, no format implications. |
 | Vault drives are behavioural-only in `expected.json` | The server cannot verify what it cannot read; only the user can. |
 | DR bundles keep credentials; fixtures keep none | Omitting them turns a restore into a fleet-wide device reconfiguration. A fixture is committed forever, so it excludes `auth.sessions` and uses a documented test password. |
-| OxiCloud does not encrypt bundles — operators may | A bundle is a directory; `age` / `restic` / SSE wrap one without us. Building it in would add a second artifact whose loss makes the backup worthless. Operator encryption and §6's scrub are alternatives, not layers. |
+| Enoiko does not encrypt bundles — operators may | A bundle is a directory; `age` / `restic` / SSE wrap one without us. Building it in would add a second artifact whose loss makes the backup worthless. Operator encryption and §6's scrub are alternatives, not layers. |
 | `restore --revoke-sessions`, default off | Restoring sessions keeps clients working (DPoP-bound to keys they still hold) but resurrects revoked ones. Only the operator knows whether the incident was a disk or a compromise. |
