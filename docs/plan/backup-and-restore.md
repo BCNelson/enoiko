@@ -766,7 +766,7 @@ somebody switches off:
 {
   "format": 1,
   "product": "enoiko",
-  "created_by": "0.9.2",
+  "product_version": "0.9.2",
   "migration_head": "20261103000004",
 
   "files": [{
