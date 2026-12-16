@@ -3911,6 +3911,37 @@ impl Default for PluginConfig {
     }
 }
 
+/// Scheduled backup — §2 of `docs/plan/backup-and-restore.md`.
+///
+/// Off unless a destination is configured, deliberately: a backup that
+/// silently writes into the storage root because nobody named a destination
+/// is a backup on the disk it exists to survive. Naming the destination IS
+/// the opt-in.
+#[derive(Debug, Clone, Default)]
+pub struct BackupConfig {
+    /// Where bundle directories are created —
+    /// `OXICLOUD_BACKUP_DESTINATION`. `None` leaves scheduled backups off;
+    /// `enoiko backup create --destination` still works without it.
+    pub destination: Option<PathBuf>,
+}
+
+impl BackupConfig {
+    /// Read from the environment. Absent destination = feature off.
+    pub fn from_env() -> Self {
+        Self {
+            destination: env::var("OXICLOUD_BACKUP_DESTINATION")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
+        }
+    }
+
+    /// Should the scheduled job be registered at all?
+    pub fn scheduled(&self) -> bool {
+        self.destination.is_some()
+    }
+}
+
 /// Global application configuration
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -4078,6 +4109,8 @@ pub struct AppConfig {
     pub plugins: PluginConfig,
     /// Face-recognition (People) model configuration
     pub faces: FacesConfig,
+    /// Scheduled backup destination and cadence
+    pub backup: BackupConfig,
 }
 
 /// Server-side i18n knobs.
@@ -4214,6 +4247,7 @@ impl Default for AppConfig {
             content_search: ContentSearchConfig::default(),
             search_cache: SearchCacheConfig::default(),
             plugins: PluginConfig::default(),
+            backup: BackupConfig::default(),
             faces: FacesConfig::default(),
             metrics_listen: None,
             startup_jobs: parse_startup_jobs(DEFAULT_STARTUP_JOBS),
@@ -5222,6 +5256,11 @@ impl AppConfig {
         {
             config.faces.det_threshold = val;
         }
+
+        // Scheduled backup. One read, because the whole section is one
+        // question: where do bundles go? Absent means the scheduled job is not
+        // registered at all — see `BackupConfig`.
+        config.backup = BackupConfig::from_env();
         if let Ok(v) = env::var("OXICLOUD_FACES_NMS_THRESHOLD").map(|v| v.parse::<f32>())
             && let Ok(val) = v
         {

@@ -39,6 +39,11 @@ pub struct BackupService {
     /// from parts so there is exactly one spelling of the connection in the
     /// process.
     database_url: String,
+    /// Destination for the SCHEDULED job, from
+    /// `OXICLOUD_BACKUP_DESTINATION`. `None` when no scheduled backup is
+    /// configured; the CLI passes its own destination per invocation and does
+    /// not consult this.
+    scheduled_destination: Option<PathBuf>,
     /// Where the blobs were read from, for the manifest.
     ///
     /// Supplied by the caller, which resolved the active storage entry and
@@ -65,6 +70,7 @@ impl BackupService {
         gate: Arc<BackendWriteGate>,
         database_url: String,
         backend_locator: String,
+        scheduled_destination: Option<PathBuf>,
     ) -> Self {
         Self {
             pool,
@@ -72,6 +78,7 @@ impl BackupService {
             gate,
             database_url,
             backend_locator,
+            scheduled_destination,
         }
     }
 
@@ -84,7 +91,7 @@ impl BackupService {
     /// refuse user writes: a backup reads for hours, and quiescing an
     /// instance for hours is not an acceptable price (see
     /// `BackendWriteLockReason::refuses_user_writes`).
-    pub async fn run(
+    pub async fn create_bundle(
         &self,
         destination: &Path,
         profile: BundleProfile,
@@ -460,12 +467,13 @@ mod integration_tests {
             gate.clone(),
             test_db_url(),
             "test".to_string(),
+            None,
         );
         let dest = dir.path().join("dest");
         std::fs::create_dir_all(&dest).unwrap();
 
         let err = service
-            .run(&dest, BundleProfile::CiFixture)
+            .create_bundle(&dest, BundleProfile::CiFixture)
             .await
             .expect_err("must refuse a database with no migration history");
         let msg = err.to_string();
@@ -524,12 +532,13 @@ mod integration_tests {
             gate.clone(),
             test_db_url(),
             dir.path().join("blobs").display().to_string(),
+            None,
         );
         let dest = dir.path().join("dest");
         std::fs::create_dir_all(&dest).unwrap();
 
         let summary = service
-            .run(&dest, BundleProfile::CiFixture)
+            .create_bundle(&dest, BundleProfile::CiFixture)
             .await
             .expect("backup must succeed");
 
@@ -598,12 +607,13 @@ mod integration_tests {
             gate.clone(),
             "postgres://nobody@127.0.0.1:1/nothing".to_string(),
             "test".to_string(),
+            None,
         );
         let dest = dir.path().join("dest");
         std::fs::create_dir_all(&dest).unwrap();
 
         let err = service
-            .run(&dest, BundleProfile::Dr)
+            .create_bundle(&dest, BundleProfile::Dr)
             .await
             .expect_err("must fail");
         assert!(
@@ -615,5 +625,218 @@ mod integration_tests {
             "a failed backup must release — otherwise backend_reclaim stays \
              deferred and an operator hunts a phantom hold"
         );
+    }
+}
+
+/// Job name — the admin URL fragment and the audit field.
+pub const BACKUP_JOB_NAME: &str = "backup";
+
+/// §2 — the backup as a registry job.
+///
+/// **A plain [`JobHandler`], deliberately, not a recoverable tenant.** The
+/// decision that a backup cannot pause is thereby enforced by construction
+/// rather than written down and hoped for: a plain handler has no cursor, no
+/// paused state and nothing to resume. A transient failure fails the run, and
+/// the next tick starts over — which is cheap precisely because the blob copy
+/// is content-addressed, so a restart re-walks what is already there instead
+/// of re-transferring it.
+///
+/// What that costs: no per-run findings drawer in the admin panel, and no
+/// resume of a half-finished copy. What it buys: the paused-holder hazard
+/// cannot arise, because there is no pause.
+#[async_trait::async_trait]
+impl crate::infrastructure::scheduler::JobHandler for BackupService {
+    fn name(&self) -> &str {
+        BACKUP_JOB_NAME
+    }
+
+    /// Shared: a backup READS the whole corpus.
+    ///
+    /// That is what defers `backend_reclaim` — the only job that unlinks
+    /// bytes — and the rewriters that would otherwise falsify the manifest,
+    /// while still allowing another reader (a discovery sweep) to run
+    /// alongside. See `docs/plan/backup-and-restore.md` § What the backup
+    /// actually has to do about other jobs.
+    fn locks(
+        &self,
+        _args: &crate::infrastructure::scheduler::JobRunArgs,
+    ) -> &'static [crate::infrastructure::scheduler::JobLock] {
+        use crate::infrastructure::scheduler::{Access, JobLock};
+        const READS_THE_CORPUS: &[JobLock] = &[JobLock::BackendBytes(Access::Shared)];
+        READS_THE_CORPUS
+    }
+
+    /// `None` — this job takes its own hold inside [`BackupService::run`],
+    /// for the whole run including the dump, and releases it on every exit
+    /// path. The prologue must not acquire a second one underneath it.
+    fn write_lock_reason(
+        &self,
+        _args: &crate::infrastructure::scheduler::JobRunArgs,
+    ) -> Option<BackendWriteLockReason> {
+        None
+    }
+
+    fn description(&self) -> &'static str {
+        "Writes a backup bundle — a database dump, every blob it references, \
+         and a manifest binding the two — to the configured destination. The \
+         manifest is written last, so a bundle that has one is a bundle whose \
+         payload finished."
+    }
+
+    fn mutates(&self) -> crate::infrastructure::scheduler::Mutates {
+        // Never, as far as the instance is concerned: it reads the corpus and
+        // writes somewhere else entirely. The bundle is an artifact, not state.
+        crate::infrastructure::scheduler::Mutates::Never
+    }
+
+    async fn run(
+        &self,
+        _args: &crate::infrastructure::scheduler::JobRunArgs,
+    ) -> crate::infrastructure::scheduler::JobOutcome {
+        use crate::infrastructure::scheduler::JobOutcome;
+        let Some(destination) = self.scheduled_destination.as_ref() else {
+            // Unreachable while registration is gated on the destination
+            // existing, and an explicit error rather than a silent `Ok(0)`
+            // if that ever changes: a backup job reporting success without
+            // writing a bundle is the exact failure this plan opens with.
+            return JobOutcome::err(
+                "no backup destination configured — set OXICLOUD_BACKUP_DESTINATION".to_string(),
+            );
+        };
+        if let Err(e) = std::fs::create_dir_all(destination) {
+            return JobOutcome::err(format!(
+                "backup destination {} is not usable: {e}",
+                destination.display()
+            ));
+        }
+        match self.create_bundle(destination, BundleProfile::Dr).await {
+            Ok(summary) => JobOutcome::ok_with(
+                summary.blob_count,
+                serde_json::json!({
+                    "bundle": summary.layout.dir.display().to_string(),
+                    "dump_bytes": summary.dump_bytes,
+                    "blob_bytes": summary.blob_bytes,
+                }),
+            ),
+            Err(e) => JobOutcome::err(format!("backup failed: {e}")),
+        }
+    }
+}
+
+impl BackupService {
+    /// Register the scheduled backup, if a destination is configured.
+    ///
+    /// No destination means NO REGISTRATION — the job does not appear in
+    /// `GET /api/admin/jobs` at all. That is deliberate: a registered backup
+    /// job with nowhere to write would tick, fail, and alert forever, and an
+    /// operator who never configured one has not asked for any of that.
+    /// Naming a destination is the opt-in.
+    pub async fn register(
+        self: std::sync::Arc<Self>,
+        registry: &crate::infrastructure::scheduler::JobRegistry,
+        interval: std::time::Duration,
+    ) -> std::sync::Arc<Self> {
+        if self.scheduled_destination.is_some() {
+            let _ = registry.register(self.clone(), Some(interval), None).await;
+        }
+        self
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use crate::infrastructure::scheduler::{
+        Access, JobHandler, JobLock, JobRegistry, JobRunArgs, Mutates,
+    };
+    use std::time::Duration;
+
+    /// A service with no database or backend behind it — enough to ask the
+    /// declaration questions, which is all these tests do.
+    fn service(destination: Option<PathBuf>) -> Arc<BackupService> {
+        // `new` only stores its arguments, so the pool and backend are never
+        // touched by the assertions below. Building a real pool here would
+        // make a declaration test need Postgres.
+        Arc::new(BackupService {
+            pool: Arc::new(
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(1)
+                    .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+                    .expect("lazy pool never connects"),
+            ),
+            backend: Arc::new(
+                crate::infrastructure::services::local_blob_backend::LocalBlobBackend::new(
+                    std::path::Path::new("/nonexistent"),
+                ),
+            ),
+            gate: Arc::new(BackendWriteGate::new()),
+            database_url: "postgres://unused".to_string(),
+            backend_locator: "unused".to_string(),
+            scheduled_destination: destination,
+        })
+    }
+
+    /// Shared, not exclusive: a backup READS the corpus. That is what lets a
+    /// discovery sweep run alongside it while still deferring
+    /// `backend_reclaim` and the rewriters.
+    // `#[tokio::test]`, not `#[test]`: building the lazy pool the fixture
+    // holds needs a Tokio context even though it never connects.
+    #[tokio::test]
+    async fn the_backup_declares_a_shared_hold() {
+        let svc = service(None);
+        assert_eq!(
+            svc.locks(&JobRunArgs::default()),
+            &[JobLock::BackendBytes(Access::Shared)]
+        );
+        assert_eq!(svc.mutates(), Mutates::Never);
+    }
+
+    /// `None`: the service takes its own hold for the whole run, dump
+    /// included, and releases it on every exit path. A prologue acquiring a
+    /// second one underneath would collide with it.
+    #[tokio::test]
+    async fn the_backup_manages_its_own_hold() {
+        assert!(
+            service(None)
+                .write_lock_reason(&JobRunArgs::default())
+                .is_none(),
+            "the prologue must not acquire on this job's behalf"
+        );
+    }
+
+    /// No destination means the job is NOT registered — not registered and
+    /// failing, not registered and reporting `Ok(0)`. An operator who never
+    /// configured a destination has not asked for a job that alerts nightly.
+    #[tokio::test]
+    async fn without_a_destination_the_job_is_not_registered() {
+        let registry = JobRegistry::new();
+        let _ = service(None)
+            .register(&registry, Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            registry.len().await,
+            0,
+            "a backup with nowhere to write must not appear in the registry"
+        );
+
+        let registry = JobRegistry::new();
+        let _ = service(Some(PathBuf::from("/tmp/enoiko-backups")))
+            .register(&registry, Duration::from_secs(60))
+            .await;
+        assert_eq!(
+            registry.len().await,
+            1,
+            "a configured destination registers it"
+        );
+    }
+
+    /// And if it ever IS dispatched without one — a future refactor moving
+    /// the check — it must report an error, never a success. A backup job
+    /// reporting `Ok` without writing a bundle is the failure this whole plan
+    /// opens with.
+    #[tokio::test]
+    async fn dispatched_without_a_destination_it_errors() {
+        let outcome = service(None).run(&JobRunArgs::default()).await;
+        assert!(!outcome.is_ok(), "must not report success: {outcome:?}");
     }
 }

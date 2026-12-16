@@ -4080,6 +4080,48 @@ impl AppServiceFactory {
             }
         }
 
+        // Scheduled backup (§2 of `docs/plan/backup-and-restore.md`).
+        //
+        // Registered LAST because it is the only job that needs the backend
+        // write gate, which is built well after the services that register
+        // during their own construction. Registering is conditional on a
+        // destination being configured: a backup job with nowhere to write
+        // would tick, fail and alert forever, and an operator who never
+        // configured one has not asked for that. `BackupService::register`
+        // owns that check so the condition lives in one place.
+        //
+        // A plain `JobHandler`, not a recoverable tenant — that is how "a
+        // backup cannot pause" is enforced rather than documented: there is
+        // no cursor and no paused state to hold a lock across. A transient
+        // failure fails the run and the next tick starts over, which is cheap
+        // because the blob copy is content-addressed.
+        if let Some(db) = app_state.db_pool.clone() {
+            let locator = app_state
+                .core
+                .active_backend_name
+                .read()
+                .map(|n| n.clone())
+                .unwrap_or_else(|_| "unknown".to_string());
+            let backup = Arc::new(
+                crate::infrastructure::services::backup_service::BackupService::new(
+                    db,
+                    app_state.core.blob_backend.clone(),
+                    app_state.backend_write_gate.clone(),
+                    self.config.database.connection_string.clone(),
+                    locator,
+                    self.config.backup.destination.clone(),
+                ),
+            );
+            // Daily by default; operators retune through
+            // `OXICLOUD_JOBS_SCHEDULED` like every other job's cadence.
+            let _ = backup
+                .register(
+                    &app_state.core.job_registry,
+                    std::time::Duration::from_secs(24 * 60 * 60),
+                )
+                .await;
+        }
+
         // Start the periodic-job scheduler AFTER every native service has
         // finished registering its jobs on `core.job_registry`. Starting
         // it earlier would race the first tick against late registrations.

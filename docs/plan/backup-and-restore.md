@@ -34,7 +34,7 @@ Progress, kept current as work lands:
 | §0 delete `backup.sh` | **SHIPPED** — `enoiko backup create` + `BackupService`; the script is gone, its defects were the acceptance criteria |
 | §0b `storage.blobs.stored_bytes` | **SHIPPED** — `20261215120000_blobs_stored_bytes.sql`; new writes populate it from `put_blob*`'s return, pre-existing rows stay NULL |
 | §1 bundle format + manifest | **NOT STARTED** — the foundation everything composes on |
-| §2 backup as a registry job | **NOT STARTED** — DB dump + blob copy, ordering, reclaim interlock |
+| §2 backup as a registry job | **SHIPPED** — plain `JobHandler` (no pause state by construction), registered only when a destination is configured — DB dump + blob copy, ordering, reclaim interlock |
 | §3 restore + verification gate | **NOT STARTED** — asymmetric version rule, consistency pass, two modes (full / selective) |
 | §4 CI fixture profile | **NOT STARTED** — `expected.json` and the harness |
 | §5 retention by reachability | **NOT STARTED** — N dumps over one blob set |
@@ -272,7 +272,7 @@ Two consequences beyond the manifest:
 
 ---
 
-## §2 — Backup as a registry job **NOT STARTED**
+## §2 — Backup as a registry job **SHIPPED**
 
 Not a cron shell script. As a job it inherits cursor paging, retry-then-pause
 (per [`jobs-handling-recoverable-error.md`](jobs-handling-recoverable-error.md)),

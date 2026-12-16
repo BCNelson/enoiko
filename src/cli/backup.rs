@@ -121,8 +121,10 @@ async fn run_create(destination: Option<PathBuf>, profile: BundleProfile) -> u8 
     // guessed: its root for a local entry, otherwise the entry name, which is
     // what identifies an S3 or Azure target in `OXICLOUD_STORAGE_ENTRIES`.
     let locator = entry.root_dir.clone().unwrap_or_else(|| entry.name.clone());
-    let service = BackupService::new(pool, backend, gate, db_url, locator);
-    match service.run(&dest, profile).await {
+    // The CLI passes its destination per invocation, so the scheduled one is
+    // `None` here: there is no cadence to inherit.
+    let service = BackupService::new(pool, backend, gate, db_url, locator, None);
+    match service.create_bundle(&dest, profile).await {
         Ok(summary) => {
             println!("bundle: {}", summary.layout.dir.display());
             println!(
