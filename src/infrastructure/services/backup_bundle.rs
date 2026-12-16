@@ -115,6 +115,15 @@ impl From<RestoreRefusal> for BundleError {
 
 type Result<T> = std::result::Result<T, BundleError>;
 
+/// The hash an object file is filed under: its stem, with the `.blob` suffix
+/// the backend uses stripped. A name that is not a plausible hash still comes
+/// back as-is, so the audit reports it rather than skipping it — an unexpected
+/// file in `blobs/` is something an operator should hear about.
+fn object_hash(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    Some(name.strip_suffix(".blob").unwrap_or(name).to_string())
+}
+
 fn io_err(path: &Path, e: &std::io::Error) -> BundleError {
     BundleError::Io {
         path: path.to_path_buf(),
@@ -164,6 +173,38 @@ impl BundleLayout {
     pub fn blobs(&self) -> PathBuf {
         self.dir.join(BLOBS_DIR)
     }
+    /// Where one object lives inside the bundle: `blobs/<aa>/<hash>.blob`,
+    /// byte for byte the layout `LocalBlobBackend::blob_path` uses.
+    ///
+    /// Mirrored rather than flattened for two reasons:
+    ///
+    ///   * **Directory size.** At the 10k-user target a flat `blobs/` holds
+    ///     every object an instance has, and a directory with millions of
+    ///     entries is slow to walk on every filesystem and pathological on
+    ///     some. 256 buckets is what the backend already decided.
+    ///   * **One layout for blob storage, not two.** A reader of either side
+    ///     recognises the other, and nothing has to explain which shape it is
+    ///     looking at.
+    ///
+    /// It also means an operator *could* `cp -r` a bundle's objects into a
+    /// local backend. That is NOT recommended and is not why this exists: it
+    /// bypasses the hash check that keeps a corrupt object out of a
+    /// content-addressed name, and it is wrong outright on an encrypted-at-
+    /// rest backend, where the bundle's plaintext objects (`copy_one` reads
+    /// through `get_blob_stream`, which decrypts) would land where framed ones
+    /// are expected.
+    ///
+    /// The `.blob` suffix is part of the parity. Without it the bundle would
+    /// be a THIRD layout — sharded like the backend but named unlike it.
+    pub fn object_path(&self, hash: &str) -> PathBuf {
+        // A BLAKE3 hex hash is 64 chars; anything shorter is a caller bug and
+        // slicing would panic. Bucket such a name under `__` instead: the
+        // audit then reports it as not matching its name, which is both true
+        // and the right place to notice it.
+        let prefix = if hash.len() >= 2 { &hash[0..2] } else { "__" };
+        self.blobs().join(prefix).join(format!("{hash}.blob"))
+    }
+
     pub fn expected(&self) -> PathBuf {
         self.dir.join(EXPECTED_FILE)
     }
@@ -325,45 +366,67 @@ impl BundleReader {
     /// rather than the first, because an operator deciding between two
     /// bundles needs to know whether one object rotted or a thousand did.
     pub async fn audit_objects(&self) -> Result<ObjectAudit> {
-        let blobs = self.layout().blobs();
         let mut audit = ObjectAudit::default();
-        for entry in fs::read_dir(&blobs).map_err(|e| io_err(&blobs, &e))? {
-            let entry = entry.map_err(|e| io_err(&blobs, &e))?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let actual =
-                crate::infrastructure::services::blob_handler::BlobHandler::hash_file(&path)
-                    .await
-                    .map_err(|e| io_err(&path, &e))?;
-            audit.checked += 1;
-            audit.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if actual != name {
-                audit.corrupt.push((name.to_string(), actual));
+        for shard in self.shards()? {
+            for (name, path) in self.objects_in(&shard)? {
+                let actual =
+                    crate::infrastructure::services::blob_handler::BlobHandler::hash_file(&path)
+                        .await
+                        .map_err(|e| io_err(&path, &e))?;
+                audit.checked += 1;
+                audit.bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if actual != name {
+                    audit.corrupt.push((name, actual));
+                }
             }
         }
         Ok(audit)
     }
 
-    /// Objects directly under `blobs/`. Flat on purpose: the directory mirrors
-    /// a content-addressed backend, so there is no hierarchy to walk.
-    fn count_blobs(&self) -> Result<u64> {
-        let blobs = self.layout.blobs();
-        let entries = fs::read_dir(&blobs).map_err(|e| io_err(&blobs, &e))?;
-        let mut n = 0u64;
-        for entry in entries {
-            let entry = entry.map_err(|e| io_err(&blobs, &e))?;
-            let is_file = entry
-                .file_type()
-                .map_err(|e| io_err(&entry.path(), &e))?
-                .is_file();
-            if is_file {
-                n += 1;
+    /// The buckets to scan: `blobs/<aa>/`, plus `blobs/` itself when it holds
+    /// objects directly.
+    ///
+    /// At most 257 entries, so this one IS safe to materialise — which is the
+    /// point of returning the buckets rather than the objects. A bundle from a
+    /// 10k-user instance can hold millions of objects, and a `Vec` of those
+    /// would be hundreds of megabytes on a box that is also the fileserver.
+    /// Callers scan one bucket at a time and keep counters, so peak memory is
+    /// one 256th of the corpus listing.
+    ///
+    /// `blobs/` is included because bundles written before the layout matched
+    /// the backend are flat, and reading one is discovery, not repair. A write
+    /// always produces the sharded form.
+    pub fn shards(&self) -> Result<Vec<PathBuf>> {
+        let blobs = self.layout().blobs();
+        let mut out = vec![blobs.clone()];
+        for shard in fs::read_dir(&blobs).map_err(|e| io_err(&blobs, &e))? {
+            let path = shard.map_err(|e| io_err(&blobs, &e))?.path();
+            if path.is_dir() {
+                out.push(path);
             }
+        }
+        Ok(out)
+    }
+
+    /// The objects in one bucket, as `(hash, path)`.
+    pub fn objects_in(&self, shard: &Path) -> Result<Vec<(String, PathBuf)>> {
+        let mut out = Vec::new();
+        for object in fs::read_dir(shard).map_err(|e| io_err(shard, &e))? {
+            let path = object.map_err(|e| io_err(shard, &e))?.path();
+            if path.is_file()
+                && let Some(hash) = object_hash(&path)
+            {
+                out.push((hash, path));
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many objects the bundle holds, counted the same way they are read.
+    fn count_blobs(&self) -> Result<u64> {
+        let mut n = 0u64;
+        for shard in self.shards()? {
+            n += self.objects_in(&shard)?.len() as u64;
         }
         Ok(n)
     }
@@ -426,7 +489,12 @@ mod tests {
         let writer = BundleWriter::create(root.join("bundle")).expect("create");
         fs::write(writer.layout().dump(), b"-- dump --").expect("dump");
         for i in 0..n {
-            fs::write(writer.layout().blobs().join(format!("blob{i}")), b"x").expect("blob");
+            // Through `object_path`, so the fixture exercises the layout the
+            // writer actually produces rather than a flat one the reader
+            // merely tolerates.
+            let target = writer.layout().object_path(&format!("blob{i}"));
+            fs::create_dir_all(target.parent().unwrap()).expect("shard");
+            fs::write(target, b"x").expect("blob");
         }
         let mut m = manifest_for(root, n);
         m.dump_sha256 = sha256_file(&writer.layout().dump()).expect("hash");
@@ -561,7 +629,11 @@ mod tests {
     fn a_short_blob_copy_fails_preflight() {
         let tmp = TempDir::new().unwrap();
         let layout = whole_bundle(tmp.path(), 3);
-        fs::remove_file(layout.blobs().join("blob2")).expect("unlink");
+        // Through `object_path` too — the object is at `blobs/bl/blob2.blob`
+        // now, and removing a flat path that no longer exists would make this
+        // test pass for the wrong reason (nothing removed, count still 3,
+        // refusal never fired).
+        fs::remove_file(layout.object_path("blob2")).expect("unlink");
 
         let err = BundleReader::open(&layout.dir)
             .expect("open")

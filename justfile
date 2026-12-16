@@ -803,6 +803,17 @@ test-bundle:
 # the comment block touching a recipe, so the summary goes there and the
 # reasoning stays up here.)
 
+# It also leaves NO test database behind: step 2b drops it and nothing
+# recreates it. That strands nothing, because every DB-using recipe provisions
+# its own — `test-integration`, `tests/api/run.sh`, `tests/bundled-binary/run.sh`
+# and `tests/e2e/start-server-spa.sh` all call `spawn-db.sh`, which does
+# `down -v` first. Which is also why this recipe's POSITION in
+# `pre-pull-request` does not matter: its own step 0 spawns a fresh one.
+#
+# What it does mean: after running it by hand, `psql …/oxicloud_test` will not
+# connect until something spawns the database again.
+
+# Included in `pre-pull-request`.
 # Backup → restore → validate, end to end. WIPES the test DB on 5433.
 test-backup:
     ./tests/backup/chain.sh
@@ -1031,4 +1042,4 @@ check-container-user:
 
 # Check and test everything
 # recommanded before pull request
-pre-pull-request: test-docker-tags test-docker-verify check-ci-gate check-container-user check fe-check audit check-migrations check-asyncapi-gen check-openapi-gen check-openapi-lint test test-integration fe-test build test-bundle test-api fe-build-e2e front-test
+pre-pull-request: test-docker-tags test-docker-verify check-ci-gate check-container-user check fe-check audit check-migrations check-asyncapi-gen check-openapi-gen check-openapi-lint test test-integration fe-test build test-bundle test-api test-backup fe-build-e2e front-test

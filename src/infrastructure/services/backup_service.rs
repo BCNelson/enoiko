@@ -308,7 +308,25 @@ impl BackupService {
     /// the per-backend strategy §1 asks for, and on a local backend it is
     /// the difference between a stream through user space and a `copy_file_range`.
     async fn copy_one(&self, hash: &str, into: &Path) -> Result<bool, DomainError> {
-        let target = into.join(hash);
+        // `blobs/<aa>/<hash>.blob`, the same layout the backend uses — see
+        // `BundleLayout::object_path`. `into` is the bundle's `blobs/`, so the
+        // shard directory has to be created on the way.
+        let target = BundleLayout::new(
+            into.parent()
+                .ok_or_else(|| {
+                    DomainError::internal_error("Backup", "blobs/ has no parent".to_string())
+                })?
+                .to_path_buf(),
+        )
+        .object_path(hash);
+        if let Some(shard) = target.parent() {
+            std::fs::create_dir_all(shard).map_err(|e| {
+                DomainError::internal_error(
+                    "Backup",
+                    format!("creating the shard directory for {hash}: {e}"),
+                )
+            })?;
+        }
         if target.exists() {
             // Already copied by an earlier run or an earlier attempt of this
             // one. Content-addressed: the name IS the content, so there is

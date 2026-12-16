@@ -297,87 +297,81 @@ impl RestoreService {
         backend: &dyn BlobStorageBackend,
     ) -> Result<ImportReport, DomainError> {
         let reader = BundleReader::open(bundle).map_err(bundle_err)?;
-        let blobs_dir = reader.layout().blobs();
 
         let mut report = ImportReport::default();
-        let entries = std::fs::read_dir(&blobs_dir).map_err(|e| {
-            DomainError::internal_error("Restore", format!("reading the bundle's blobs: {e}"))
-        })?;
-
         let mut imported_hashes = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| {
-                DomainError::internal_error("Restore", format!("reading a bundle object: {e}"))
-            })?;
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            // The bundle names each object by its hash, flat.
-            let Some(hash) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
 
-            if backend.blob_exists(hash).await? {
-                report.skipped += 1;
-                continue;
-            }
+        // One bucket at a time: `blobs/<aa>/<hash>.blob` mirrors the backend's
+        // own layout, and scanning per shard keeps peak memory at a fraction
+        // of the corpus listing rather than all of it.
+        for shard in reader.shards().map_err(bundle_err)? {
+            for (hash, path) in reader.objects_in(&shard).map_err(bundle_err)? {
+                let hash = hash.as_str();
 
-            // Re-hash BEFORE the name is occupied. A mismatch means the
-            // bundle itself is damaged, so refuse the whole import rather
-            // than carry on: the operator needs to go back to another copy,
-            // and a partial import they believe is complete is how a restore
-            // turns into silent data loss.
-            let actual =
-                crate::infrastructure::services::blob_handler::BlobHandler::hash_file(&path)
-                    .await
+                if backend.blob_exists(hash).await? {
+                    report.skipped += 1;
+                    continue;
+                }
+
+                // Re-hash BEFORE the name is occupied. A mismatch means the
+                // bundle itself is damaged, so refuse the whole import rather
+                // than carry on: the operator needs to go back to another copy,
+                // and a partial import they believe is complete is how a restore
+                // turns into silent data loss.
+                let actual =
+                    crate::infrastructure::services::blob_handler::BlobHandler::hash_file(&path)
+                        .await
+                        .map_err(|e| {
+                            DomainError::internal_error(
+                                "Restore",
+                                format!("re-hashing {hash}: {e}"),
+                            )
+                        })?;
+                if actual != hash {
+                    tracing::error!(
+                        target: "audit",
+                        event = "restore.blob_corrupt",
+                        reason = "hash_mismatch",
+                        expected = %hash,
+                        actual = %actual,
+                        "🧱 bundle object {hash} hashes to {actual}; refusing the import"
+                    );
+                    return Err(DomainError::internal_error(
+                        "Restore",
+                        format!(
+                            "bundle object {hash} hashes to {actual}. The bundle is damaged —                          restore from another copy. Nothing was written under a wrong name,                          so the backend is unchanged by this object."
+                        ),
+                    ));
+                }
+
+                // Stage a COPY, because `put_blob` consumes what it is given:
+                // the local backend `rename(2)`s the source into place, or
+                // copy-and-deletes it across filesystems, and deletes it outright
+                // when the target already exists. Handing it the bundle's own
+                // object would make a restore EAT THE BACKUP as it went — and a
+                // half-finished import would then leave neither a whole bundle
+                // nor a whole backend. Found by asserting idempotency: the second
+                // run reported nothing to skip, because the first had emptied the
+                // bundle's `blobs/`.
+                let staged = tempfile::Builder::new()
+                    .prefix("enoiko-restore-")
+                    .tempfile()
                     .map_err(|e| {
-                        DomainError::internal_error("Restore", format!("re-hashing {hash}: {e}"))
+                        DomainError::internal_error("Restore", format!("staging {hash}: {e}"))
                     })?;
-            if actual != hash {
-                tracing::error!(
-                    target: "audit",
-                    event = "restore.blob_corrupt",
-                    reason = "hash_mismatch",
-                    expected = %hash,
-                    actual = %actual,
-                    "🧱 bundle object {hash} hashes to {actual}; refusing the import"
-                );
-                return Err(DomainError::internal_error(
-                    "Restore",
-                    format!(
-                        "bundle object {hash} hashes to {actual}. The bundle is damaged —                          restore from another copy. Nothing was written under a wrong name,                          so the backend is unchanged by this object."
-                    ),
-                ));
-            }
-
-            // Stage a COPY, because `put_blob` consumes what it is given:
-            // the local backend `rename(2)`s the source into place, or
-            // copy-and-deletes it across filesystems, and deletes it outright
-            // when the target already exists. Handing it the bundle's own
-            // object would make a restore EAT THE BACKUP as it went — and a
-            // half-finished import would then leave neither a whole bundle
-            // nor a whole backend. Found by asserting idempotency: the second
-            // run reported nothing to skip, because the first had emptied the
-            // bundle's `blobs/`.
-            let staged = tempfile::Builder::new()
-                .prefix("enoiko-restore-")
-                .tempfile()
-                .map_err(|e| {
+                std::fs::copy(&path, staged.path()).map_err(|e| {
                     DomainError::internal_error("Restore", format!("staging {hash}: {e}"))
                 })?;
-            std::fs::copy(&path, staged.path()).map_err(|e| {
-                DomainError::internal_error("Restore", format!("staging {hash}: {e}"))
-            })?;
-            // `TempPath` removes the file on drop if it is still there, which
-            // covers the error paths; on success `put_blob` has moved it and
-            // the removal is a no-op tempfile ignores.
-            let staged = staged.into_temp_path();
+                // `TempPath` removes the file on drop if it is still there, which
+                // covers the error paths; on success `put_blob` has moved it and
+                // the removal is a no-op tempfile ignores.
+                let staged = staged.into_temp_path();
 
-            let stored = backend.put_blob(hash, &staged).await?;
-            report.imported += 1;
-            report.stored_bytes += stored;
-            imported_hashes.push(hash.to_string());
+                let stored = backend.put_blob(hash, &staged).await?;
+                report.imported += 1;
+                report.stored_bytes += stored;
+                imported_hashes.push(hash.to_string());
+            }
         }
 
         // Durability once, at the end: a per-object fsync would make a large
@@ -437,7 +431,16 @@ impl RestoreService {
             after = rows.last().map(|(h,)| h.clone());
             for (hash,) in rows {
                 referenced += 1;
-                if !blobs_dir.join(&hash).exists() {
+                // `blobs/<aa>/<hash>.blob` first, then the flat name: a
+                // bundle written before the layout matched the backend has
+                // its objects directly under `blobs/`, and a verify that
+                // only knew the new shape would call every one of them
+                // MISSING — reporting data loss against a bundle that is
+                // whole. Two `stat`s rather than a set of every hash, so a
+                // corpus of millions costs no memory here.
+                let present =
+                    reader.layout().object_path(&hash).exists() || blobs_dir.join(&hash).exists();
+                if !present {
                     // Capped: an operator needs examples, not a hundred
                     // thousand hashes. The COUNT is what decides the gate.
                     if missing.len() < 20 {
@@ -467,16 +470,13 @@ impl RestoreService {
         green.close().await;
 
         // Orphans: objects present with no row. Counted, never fatal.
-        let present = std::fs::read_dir(&blobs_dir)
-            .map_err(|e| {
-                DomainError::internal_error(
-                    "Restore",
-                    format!("reading {}: {e}", blobs_dir.display()),
-                )
-            })?
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .count() as u64;
+        // Objects the bundle actually holds, counted the way they are
+        // stored: one shard at a time, so this stays flat in memory however
+        // large the corpus.
+        let mut present = 0u64;
+        for shard in reader.shards().map_err(bundle_err)? {
+            present += reader.objects_in(&shard).map_err(bundle_err)?.len() as u64;
+        }
 
         Ok(VerifyReport {
             orphaned: present.saturating_sub(referenced.saturating_sub(missing.len() as u64)),
