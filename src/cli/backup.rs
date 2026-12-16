@@ -33,7 +33,8 @@ pub enum Action {
         #[arg(long)]
         fixture: bool,
     },
-    /// Restore a bundle into a NEW database and migrate it. Stops there:
+    /// Restore a bundle into a NEW database and migrate it, and import its
+    /// blob objects into the backend. Stops there:
     /// promoting is a separate command, deliberately.
     Restore {
         /// The bundle directory (the one containing `manifest.json`).
@@ -46,6 +47,15 @@ pub enum Action {
         /// disambiguate.
         #[arg(long)]
         database: String,
+        /// Restore the database only, leaving the backend untouched.
+        ///
+        /// For rehearsing the schema half, or when the objects are already
+        /// in place — the import is idempotent, so skipping it is never
+        /// required, only faster. The default imports them, because a
+        /// database whose bytes are missing looks healthy until someone
+        /// opens a file.
+        #[arg(long)]
+        skip_blobs: bool,
     },
     /// Check a restored database against its bundle, and say whether it can
     /// be promoted.
@@ -75,7 +85,11 @@ pub async fn run(action: Action) -> u8 {
             )
             .await
         }
-        Action::Restore { bundle, database } => run_restore(&bundle, &database).await,
+        Action::Restore {
+            bundle,
+            database,
+            skip_blobs,
+        } => run_restore(&bundle, &database, skip_blobs).await,
         Action::Verify { bundle, database } => run_verify(&bundle, &database).await,
     }
 }
@@ -95,7 +109,7 @@ fn database_url() -> String {
         .unwrap_or_else(|_| AppConfig::from_env().database.connection_string.clone())
 }
 
-async fn run_restore(bundle: &std::path::Path, database: &str) -> u8 {
+async fn run_restore(bundle: &std::path::Path, database: &str, skip_blobs: bool) -> u8 {
     use crate::application::dtos::backup_dto::RestoreCapabilities;
     use crate::infrastructure::services::restore_service::RestoreService;
 
@@ -110,6 +124,33 @@ async fn run_restore(bundle: &std::path::Path, database: &str) -> u8 {
             if report.migrations_applied {
                 println!("  migrations were applied — this bundle predates the running binary");
             }
+            // The blob half, unless asked to skip it.
+            //
+            // Done HERE rather than left to the operator as a third command,
+            // because forgetting it yields a database that lists every file
+            // and serves none of their bytes — and nothing downstream
+            // notices: `verify` asks whether the objects are in the BUNDLE,
+            // not whether they are in the backend. The next
+            // `backend_consistency` run would say so, hours later.
+            //
+            // Safe to do before the promote: the import is additive and
+            // idempotent, and objects nothing references are collectable.
+            // That is why the pivot belongs to the database half alone.
+            if !skip_blobs {
+                match import_bundle_blobs(bundle, &report.target_database).await {
+                    Ok(imported) => println!("  blobs: {imported}"),
+                    Err(e) => {
+                        eprintln!("blob import failed: {e}");
+                        eprintln!(
+                            "the database is restored but its objects are NOT — \
+                             do not promote it. Fix the cause and re-run; the \
+                             import is idempotent."
+                        );
+                        return 1;
+                    }
+                }
+            }
+
             // The next step is NOT taken automatically. An operator decides to
             // promote after seeing the verification, which is why this prints
             // the command rather than running it.
@@ -125,6 +166,66 @@ async fn run_restore(bundle: &std::path::Path, database: &str) -> u8 {
             eprintln!("restore failed: {e}");
             1
         }
+    }
+}
+
+/// Import a bundle's objects into the backend the RESTORED database names.
+///
+/// The active entry is read from the green database's `auth.admin_settings`
+/// and matched against the entries THIS host declares. Both halves matter: the
+/// name comes from the data being restored, so the objects land where that
+/// deployment expects to read them, and an unmatched name is an error rather
+/// than a guess — filling the wrong backend leaves the right one empty and
+/// says nothing.
+async fn import_bundle_blobs(bundle: &std::path::Path, database: &str) -> Result<String, String> {
+    use crate::common::config::AppConfig;
+    use crate::infrastructure::services::entry_backend::{
+        ActiveEntry, build_entry_backend, resolve_active_entry,
+    };
+    use crate::infrastructure::services::restore_service::RestoreService;
+
+    let config = AppConfig::from_env();
+    let green_url = replace_database(&database_url(), database);
+    let green = sqlx::PgPool::connect(&green_url)
+        .await
+        .map_err(|e| format!("connecting to the restored database: {e}"))?;
+
+    let entry = match resolve_active_entry(&green, &config.storage_entries).await {
+        Ok(ActiveEntry::Explicit(e)) => e,
+        Ok(ActiveEntry::Unset) => config.storage_entries.first().ok_or_else(|| {
+            "no storage entries declared — set OXICLOUD_STORAGE_ENTRIES".to_string()
+        })?,
+        Err(e) => {
+            return Err(format!(
+                "resolving the restored instance's storage entry: {e}"
+            ));
+        }
+    };
+    let backend = build_entry_backend(entry, std::path::Path::new(&config.storage.root_dir));
+    backend
+        .initialize()
+        .await
+        .map_err(|e| format!("preparing the backend: {e}"))?;
+
+    let service = RestoreService::new(admin_url_from(&database_url()));
+    let report = service
+        .import_blobs(bundle, backend.as_ref())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{} imported, {} already present, {} bytes stored",
+        report.imported, report.skipped, report.stored_bytes
+    ))
+}
+
+/// Swap the database component of a connection URL.
+///
+/// Same job as `RestoreService`'s own, which is private to it; this is the
+/// CLI needing to reach the green side it just created.
+fn replace_database(url: &str, database: &str) -> String {
+    match url.rsplit_once('/') {
+        Some((prefix, _)) => format!("{prefix}/{database}"),
+        None => url.to_string(),
     }
 }
 

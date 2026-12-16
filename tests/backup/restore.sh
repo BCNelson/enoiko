@@ -58,6 +58,7 @@ SEARCH="$(dirname "$BUNDLE")"
 # by hand: it streams to a fixed, tailable log and keeps the feature set
 # (`--features dev`) identical to every other harness, so switching between
 # them does not invalidate `target/` and force a full recompile.
+COMMON="$REPO/tests/common"
 REPO_ROOT="$REPO"
 # shellcheck source=../common/cargo_build.sh
 source "$REPO/tests/common/cargo_build.sh"
@@ -79,8 +80,19 @@ echo "[restore] bundle:   $BUNDLE"
 echo "[restore] database: $TARGET"
 echo "[restore] binary:   $("$BIN" --version 2>/dev/null | head -1)"
 
-"$BIN" backup restore --bundle "$BUNDLE" --database "$TARGET"
-"$BIN" backup verify  --bundle "$BUNDLE" --database "$TARGET"
+# `OXICLOUD_CONFIG`, not `--config`: the flag is parsed AFTER the subcommand
+# dispatch (`main.rs:244-247` says so outright), so `enoiko --config X backup
+# restore` dies with "Unknown argument: backup". A subcommand takes its pinned
+# config from the environment variable.
+#
+# It is needed at all because without it `OXICLOUD_STORAGE_ENTRIES` is unset,
+# the entry list is empty, and the blob import has no backend to import into.
+#
+# It does not fight the caller over where those bytes land: `server.env`
+# deliberately omits `OXICLOUD_STORAGE_PATH` (its line 3), and `local_main`'s
+# root falls back to it — so the chain's green storage root still decides.
+OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup restore --bundle "$BUNDLE" --database "$TARGET"
+OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup verify  --bundle "$BUNDLE" --database "$TARGET"
 
 echo "[restore] ✅ $BOOK restores and verifies under this build"
 # Hand the name onward so a validate step can point a server at it.
