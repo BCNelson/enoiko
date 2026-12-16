@@ -551,6 +551,69 @@ pre-flight compares `blob_referenced_count` against `blob_count`, so an actual
 short copy fails the run loudly instead of passing as a success over skipped
 work.
 
+### What the backup actually has to do about other jobs
+
+Shipped state, decided 2026-12-16 after building more than this and reverting
+it. **The backup takes the hold itself:**
+
+```rust
+gate.try_acquire(BackendWriteLockReason::Backup { destination, started_at })?;
+// … dump, copy blobs, write the manifest …
+gate.release();
+```
+
+One pair, at one site, exactly as `backend_migration` already does. The
+alternative — a dispatch prologue that acquires on every job's behalf from its
+declaration — was built and reverted: it touches the dispatch path of every
+job and interacts with pause, resume, decline, timeout and cancel, a state
+space far larger than its tests, for a consumer that did not exist yet. It
+belongs with a concrete need, not ahead of one.
+
+What the declarations already shipped then buy, with the backup holding
+`Backup` (which is `Access::Shared` — it reads the corpus):
+
+| job | declares | during a backup |
+|---|---|---|
+| `backend_reclaim` | Exclusive | **deferred** — the only thing that unlinks bytes |
+| `backend_rotate`, `backend_rechunk`, `backend_migration` | Exclusive | **deferred** — each would otherwise falsify the manifest |
+| `thumb_attached_import`, `thumb_derived_import`, `transcode_import` | Exclusive | **deferred** — a PUT after the copy swept past is lost |
+| `satellites_consistency` under `?repair=true` | Exclusive | **deferred** |
+| `satellites_consistency` discovery, `content_rescan` | Shared | run alongside — two readers |
+| `dedup_gc`, the DB-only detectors and janitors | `NO_LOCK` | run |
+
+**`dedup_gc` needs no handling, and that is verified rather than assumed.** It
+never unlinks: it deletes the `storage.blobs` row and enqueues the hash into
+`storage.pending_actions` in the same transaction, and `backend_reclaim` —
+which IS deferred — does the unlinking (`blob_handler.rs`, "NO backend unlink
+here any more"). So an operator triggering it mid-backup, even with
+`?force=true` which drops the grace window to zero, removes no bytes. The
+backup's copy still finds every object its dump references.
+
+Its effect on a bundle is benign and self-correcting in both directions:
+
+- rows gone from the dump but the object still copied → an unreferenced blob
+  in the bundle, which is a tolerated orphan, not a refusal;
+- the queued deletions travel IN the dump, so a restore brings back
+  `pending_actions` and `backend_reclaim` finishes the job;
+- anything neither referenced nor queued surfaces as `blob_orphaned` from
+  `backend_consistency` — a finding, never `data_loss`, so it does not block a
+  promote.
+
+**And the grace window is the backstop** for whatever slips: a blob referenced
+at dump time can only vanish if it was orphaned afterwards and swept at least
+`grace` later, so `grace > backup duration` keeps the bundle whole, and a
+window that was exceeded fails the run loudly at pre-flight on
+`blob_referenced_count` vs `blob_copied_count` rather than producing a short
+bundle quietly.
+
+**The gap this leaves**, recorded rather than hidden: nothing forces a job to
+make that `try_acquire` call. `backend_rotate` already demonstrates the
+failure — `BackendWriteLockReason::Rotation` exists, its doc says "Same
+hold/release call as backup", and nothing calls it, so a rotation excludes
+nothing today. The backup's pair must therefore be pinned by a test, and
+finishing the framework-acquire side is tracked as its own piece of work. See
+`docs/architecture/jobs.md` § Known gaps.
+
 ### Job locks are declared, not arranged
 
 The jobs that genuinely conflict with a backup are not the deleters — they are
@@ -1640,4 +1703,6 @@ have to stay readable by definition.
 | A lock is held through pause, released on end or cancel (2026-12-15) | It records "this work is incomplete", not "this work is executing": a half-rotated backend is no safer for the rotate having stopped. Safe because the one holder that could wedge the system cannot pause — see below. |
 | A backup cannot pause; pausing cancels it (2026-12-15) | Removes the unbounded-hold hazard at the root. Costs little: the dump is not resumable anyway and the copy is content-addressed, so a restart re-walks at skip-if-present speed. A paused backup's window is blown regardless. |
 | Blocked-on-lock is a reported outcome (2026-12-15) | A scheduled backup that quietly did not run is the failure nobody notices until an incident. Same rule as §7: a run that did not happen alerts as loudly as one that failed. |
+| The backup takes its own hold (2026-12-16) | `try_acquire(Backup)` / `release`, one pair at one site, as `backend_migration` already does. The framework-acquire layer was built and reverted: it touches every job's dispatch and interacts with pause/resume/decline/timeout/cancel for a consumer that did not exist yet. |
+| `dedup_gc` needs no handling (2026-12-16) | Verified: it never unlinks — it deletes the row and queues the hash, and `backend_reclaim` (deferred) does the unlinking. Even `?force=true` removes no bytes. Its effect on a bundle self-corrects: restored `pending_actions` lets reclaim finish, and anything else is a `blob_orphaned` finding, never `data_loss`. |
 | `job_run_stalled` after 4h paused (2026-12-15) | `notify_run_error` already fires once when a run pauses; nothing fires on day three. Longer than any transient worth waiting out, shorter than a night — so a rotate paused at 03:00 is reported before it has blocked two backup windows. Severity escalates with the lock held; the watchdog itself declares `&[]`. |
