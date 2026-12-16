@@ -1041,6 +1041,14 @@ they are *still* true under a new binary. Creating a fixture generation becomes
 
 ### A committed fixture carries no live secrets
 
+> **NOT YET IMPLEMENTED, and blocking the first fixture.** `--fixture` today
+> changes only the dump FORMAT (plain instead of `-F c`). It excludes nothing.
+> A bundle produced by it and committed to `tests/backup/playbook1` would
+> publish `auth.sessions.refresh_token` — live bearer secrets — and every
+> user's Argon2 hash into a public repository, permanently. The exclusion list
+> below has to ship BEFORE the first generation is committed, not alongside
+> it.
+
 The DR profile keeps credential material on purpose (§ What IS in the bundle).
 A fixture is the opposite case — it is committed to the repository and kept
 forever — so it excludes `auth.sessions`, whose `refresh_token` values are live
@@ -1646,12 +1654,15 @@ kind.
 2. **Does the CI fixture carry its own Postgres version expectation?** A dump
    taken under PG 16 restoring into PG 13 is its own failure mode, separate from
    the migration head.
-3. **Where do fixture bundles live?** In-repo (simple, but grows the clone
-   forever), Git LFS, or release assets fetched by CI. Affects nothing in the
-   format; decide before the first fixture is committed, because moving them
-   later rewrites history. Hosting only — retention is settled at *forever*
-   (§ The dataset is permanent), so the question is where a growing corpus
-   lives, not whether it grows.
+3. ~~**Where do fixture bundles live?**~~ **CLOSED 2026-12-16 — in-repo, at
+   `tests/backup/playbook1`** (Ed), with a directory per generation beside it.
+   In-repo is viable precisely because the fixture profile is "a few KB,
+   deliberately minimal": the clone grows by kilobytes per release, and no LFS
+   or fetched release asset adds a moving part to CI.
+
+   Numbered rather than versioned, with `product_version` inside each
+   manifest, so "which release wrote this" is read from the bundle rather than
+   inferred from a directory name that can drift.
 4. **Should `expected.json` be generated for the DR profile too?** It costs
    little and would make every operator backup self-verifying on restore, not
    just the CI ones.
