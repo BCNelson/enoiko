@@ -82,3 +82,38 @@ backup_guard_server_env() {
   export BACKUP_BASE_URL="http://localhost:$OXICLOUD_SERVER_PORT"
   return 0
 }
+
+# Print a command, then run it.
+#
+# These scripts exist to exercise `enoiko backup`, and a developer reading
+# their output should come away knowing how to drive it by hand — which they
+# cannot if the real invocation is buried in a shell variable. So the line that
+# runs is the line that prints, including the environment that matters.
+#
+# `$ ` prefix and cyan, matching `cargo_build_logged`'s `[build]`, because a
+# copyable command reads differently from a progress message.
+run_cli() {
+  printf '\033[1;36m  $\033[0m %s\n' "$(_shorten "$@")"
+  "$@"
+}
+
+# Absolute paths make a printed command unreadable and uncopyable — the binary
+# and the config alone are 120 characters of repo root. Printing them relative
+# to the repo gives a line a developer can paste from the repo root, which is
+# where they already are.
+_shorten() {
+  local out=""
+  for word in "$@"; do
+    out+=" ${word#"${REPO:-$PWD}"/}"
+  done
+  printf '%s' "${out# }"
+}
+
+# Same, for a command that needs a variable in its environment. Printed as
+# `VAR=value cmd …` so what is copied is what ran.
+run_cli_env() {
+  local assignment="$1"; shift
+  printf '\033[1;36m  $\033[0m %s=%s %s\n' \
+    "${assignment%%=*}" "$(_shorten "${assignment#*=}")" "$(_shorten "$@")"
+  env "$assignment" "$@"
+}

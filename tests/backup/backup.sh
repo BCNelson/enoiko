@@ -69,7 +69,7 @@ COMMON="$REPO/tests/common"
 echo "[backup] database:    $DATABASE_URL"
 echo "[backup] destination: $DEST"
 # shellcheck disable=SC2086
-"$BIN" backup create --destination "$DEST" $PROFILE_FLAG
+run_cli "$BIN" backup create --destination "$DEST" $PROFILE_FLAG
 
 BUNDLE="$(find "$DEST" -maxdepth 1 -type d -name 'backup-*' | head -1)"
 [ -n "$BUNDLE" ] || { echo "[backup] no bundle was produced" >&2; exit 1; }
@@ -80,7 +80,8 @@ BUNDLE="$(find "$DEST" -maxdepth 1 -type d -name 'backup-*' | head -1)"
 # live backend seconds ago, so a mismatch here means the copy went wrong — a
 # short read, a truncated write, a backend handing back the wrong bytes. Cheap
 # to catch now, expensive to discover during a restore.
-OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup check --bundle "$BUNDLE" --deep \
+run_cli_env "OXICLOUD_CONFIG=$COMMON/server.env" \
+  "$BIN" backup check --bundle "$BUNDLE" --deep \
   || { echo "[backup] the bundle it just wrote does not verify" >&2; exit 1; }
 
 echo "[backup] bundle: $BUNDLE"

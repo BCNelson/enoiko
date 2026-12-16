@@ -137,11 +137,42 @@ hurl_run "$HERE/validate-tempbook1.hurl"
 rc=$?
 stop
 
+# What a developer can run next.
+#
+# Printed on success as well as failure: the commands are how you work ON this
+# suite, not only how you debug it. Someone who has just watched the chain pass
+# is exactly the person about to want the pieces separately.
+hints() {
+  printf '\n\033[1mThe pieces, runnable on their own:\033[0m\n'
+  cat <<HINTS
+  just test-backup                        this whole chain
+  just backup-check <bundle>              audit a bundle: structure + every object re-hashed
+  tests/backup/backup.sh  tempbook1       take a bundle (throwaway, DR profile)
+  tests/backup/backup.sh  playbook1       record the committed CI fixture (fixture profile)
+  tests/backup/restore.sh tempbook1       restore the last bundle + verify it
+  CHAIN_KEEP_GREEN=1 just test-backup     keep the restored database to poke at
+  BACKUP_KEEP_GREEN=1 tests/backup/restore.sh tempbook1
+                                          same, for a restore run on its own
+
+  Driving the CLI by hand (what the lines above printed as they ran):
+  enoiko backup create  --destination <dir> [--fixture]
+  enoiko backup check   --bundle <dir> [--deep]
+  enoiko backup restore --bundle <dir> --database <new-name> [--skip-blobs]
+  enoiko backup verify  --bundle <dir> --database <name>
+
+  A subcommand reads its config from OXICLOUD_CONFIG, NOT --config: that flag
+  is parsed after the subcommand dispatch, so \`enoiko --config X backup …\`
+  fails with "Unknown argument: backup".
+HINTS
+}
+
 if [ "$rc" -eq 0 ]; then
   echo "[chain] ✅ the scenario survived a full backup → restore round trip"
+  hints
 else
   echo "[chain] ❌ validation failed against the restored instance" >&2
   echo "[chain]    green database: $GREEN_DB (re-run with CHAIN_KEEP_GREEN=1 to inspect)" >&2
   echo "[chain]    server log:     /tmp/enoiko-chain-green.log" >&2
+  hints
 fi
 exit $rc

@@ -96,11 +96,14 @@ echo "[restore] binary:   $("$BIN" --version 2>/dev/null | head -1)"
 # and written objects, while a refusal here costs nothing and names the
 # problem. `--deep` because a committed playbook has sat at rest for releases,
 # which is exactly where bit-rot lives.
-OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup check --bundle "$BUNDLE" --deep \
+run_cli_env "OXICLOUD_CONFIG=$COMMON/server.env" \
+  "$BIN" backup check --bundle "$BUNDLE" --deep \
   || { echo "[restore] the bundle does not verify — not restoring it" >&2; exit 1; }
 
-OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup restore --bundle "$BUNDLE" --database "$TARGET"
-OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup verify  --bundle "$BUNDLE" --database "$TARGET"
+run_cli_env "OXICLOUD_CONFIG=$COMMON/server.env" \
+  "$BIN" backup restore --bundle "$BUNDLE" --database "$TARGET"
+run_cli_env "OXICLOUD_CONFIG=$COMMON/server.env" \
+  "$BIN" backup verify --bundle "$BUNDLE" --database "$TARGET"
 
 echo "[restore] ✅ $BOOK restores and verifies under this build"
 # Hand the name onward so a validate step can point a server at it.
