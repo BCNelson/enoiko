@@ -45,6 +45,7 @@
 
 use clap::{Parser, Subcommand};
 
+pub mod backup;
 pub mod geoip;
 pub mod migrate;
 pub mod opaque;
@@ -67,6 +68,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Domain {
+    /// Backup bundles — dump + blobs + manifest.
+    Backup {
+        #[command(subcommand)]
+        action: backup::Action,
+    },
     /// OPAQUE aPAKE substrate management (setup, reset).
     Opaque {
         #[command(subcommand)]
@@ -126,6 +132,7 @@ pub fn run() -> u8 {
     rt.block_on(async {
         let cli = Cli::parse();
         match cli.domain {
+            Domain::Backup { action } => backup::run(action).await,
             Domain::Opaque { action } => opaque::run(action).await,
             Domain::Migrate { action } => migrate::run(action).await,
             Domain::Geoip { action } => geoip::run(action).await,

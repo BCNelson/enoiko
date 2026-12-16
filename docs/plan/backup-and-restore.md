@@ -1,7 +1,7 @@
 # Plan — Backup and restore: one bundle format, two profiles
 
 **Status:** design captured 2026-10-15, **not started**. Triggered by the state
-of the current tooling: [`scripts/backup.sh`](../../scripts/backup.sh) is five
+of the tooling this replaced: `scripts/backup.sh` (deleted) was five
 lines of hardcoded sandbox `pg_dump` with no error handling, and
 [`scripts/restore.sh`](../../scripts/restore.sh) — which is careful and
 well-reasoned — covers the database only, and says so:
@@ -31,7 +31,7 @@ Progress, kept current as work lands:
 
 | phase | state |
 |---|---|
-| §0 delete `backup.sh` | **NOT STARTED** — one implementation (job + CLI); its defects become the job's acceptance criteria |
+| §0 delete `backup.sh` | **SHIPPED** — `enoiko backup create` + `BackupService`; the script is gone, its defects were the acceptance criteria |
 | §0b `storage.blobs.stored_bytes` | **SHIPPED** — `20261215120000_blobs_stored_bytes.sql`; new writes populate it from `put_blob*`'s return, pre-existing rows stay NULL |
 | §1 bundle format + manifest | **NOT STARTED** — the foundation everything composes on |
 | §2 backup as a registry job | **NOT STARTED** — DB dump + blob copy, ordering, reclaim interlock |
@@ -92,7 +92,7 @@ because immutable blobs are shareable. This is what makes §5 cheap.
 
 ---
 
-## §0 — Delete `backup.sh`; one implementation **NOT STARTED**
+## §0 — Delete `backup.sh`; one implementation **SHIPPED**
 
 Decided 2026-11-15: the script goes, rather than being hardened. Its
 replacement is the registry job plus the `oxicloud backup` subcommand
