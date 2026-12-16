@@ -9,6 +9,24 @@ loops, the two-engine split, plugin future) lives in the plan doc:
 [`docs/plan/job-registry.md`](../plan/job-registry.md). This page
 is the "how to plug in" reference.
 
+> ## ⚠️ Scheduled jobs run ONE AT A TIME
+>
+> There is a single supervisor task, and it `await`s each run to
+> completion before picking the next. **Two scheduled jobs never
+> overlap.** A long run therefore monopolises the scheduled slot — a
+> multi-hour job stalls every other scheduled job for its duration.
+>
+> Only **triggered** runs are concurrent: `JobRegistry::trigger` dispatches
+> from the caller's task (the admin HTTP handler), so an operator-triggered
+> run executes alongside supervisor ticks.
+>
+> Read this before reasoning about races, locks or starvation between
+> jobs. It is stated here, at the top, because a comment in the loop reads
+> "fire and forget from the supervisor's perspective" — meaning it discards
+> the *outcome* — and two people have already concluded the opposite from
+> it. Details and consequences: [§ Execution and
+> locking](#execution-and-locking).
+
 ---
 
 ## When does a background loop belong here?
@@ -340,14 +358,28 @@ Honest list, because each is a decision someone will otherwise rediscover:
   `backend_migration` still calls `try_acquire` by hand and `Rotation`
   remains an unacquired variant. Until that lands, an exclusive declarer
   does not actually exclude anything — it only waits.
+- **`backend_rotate` never takes the lock it is supposed to.**
+  `BackendWriteLockReason::Rotation` exists, its doc says "Same hold/release
+  call as backup", and NOTHING calls it — `backend_migration` is the only
+  acquirer in the codebase. So a rotation does not exclude anything today,
+  and a migration triggered during one proceeds. This is the concrete
+  evidence that an imperative `try_acquire` gets forgotten, and the reason
+  the declaration is mandatory while taking the gate is not.
+- **The one-slot queue is half-connected.** A deferred TRIGGERED run takes
+  the promise, and `release_backend_write_lock` hands it over, but
+  `backend_migration`'s own release paths call `gate.release()` directly
+  and do not notify the queue. Nothing consults the promise when acquiring
+  either, so it cannot hold the door — its only effect is the
+  `next_run_at` nudge when a handover does fire. Completing it belongs with
+  the acquire side, not before it.
 - **Starvation.** Deferral is a skip, not a wait: the loser earns no
   precedence, so two jobs on the same interval can phase-lock and collide
-  on every tick. The fix is a one-slot reservation per resource — a
-  deferred job promises the resource to itself, new acquirers are refused
-  even when it is free, and the release sets the waiter's
-  `next_run_at = now` so the existing supervisor picks it up first. Depth
-  one is enough; a deeper FIFO only orders waiters among themselves, at
-  the cost of persistence and unpredictability.
+  on every tick — though with ONE supervisor this only bites a triggered
+  run against a scheduled one. The intended fix is the reservation above,
+  completed: new acquirers refused even when the resource is free, so the
+  release genuinely hands over. Depth one is enough; a deeper FIFO only
+  orders waiters among themselves, at the cost of persistence and
+  unpredictability.
 - **A paused holder nobody resumes.** `notify_run_error` fires once when a
   run pauses; nothing fires on day three. Planned: `job_run_stalled` after
   4h (`OXICLOUD_JOBS_PAUSED_ALERT_AFTER`), severity escalating with the
