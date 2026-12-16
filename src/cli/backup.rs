@@ -33,6 +33,30 @@ pub enum Action {
         #[arg(long)]
         fixture: bool,
     },
+    /// Restore a bundle into a NEW database and migrate it. Stops there:
+    /// promoting is a separate command, deliberately.
+    Restore {
+        /// The bundle directory (the one containing `manifest.json`).
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Name for the green database. Must not already exist.
+        ///
+        /// Spelled the same as `verify --database`, because it is the same
+        /// database: the bundle names the source, so there is no direction to
+        /// disambiguate.
+        #[arg(long)]
+        database: String,
+    },
+    /// Check a restored database against its bundle, and say whether it can
+    /// be promoted.
+    Verify {
+        /// The bundle the database was restored from.
+        #[arg(long)]
+        bundle: PathBuf,
+        /// The restored (green) database.
+        #[arg(long)]
+        database: String,
+    },
 }
 
 pub async fn run(action: Action) -> u8 {
@@ -50,6 +74,90 @@ pub async fn run(action: Action) -> u8 {
                 },
             )
             .await
+        }
+        Action::Restore { bundle, database } => run_restore(&bundle, &database).await,
+        Action::Verify { bundle, database } => run_verify(&bundle, &database).await,
+    }
+}
+
+/// Admin connection: the same server, maintenance database. `CREATE DATABASE`
+/// cannot be issued from inside the database it creates.
+fn admin_url_from(db_url: &str) -> String {
+    match db_url.rfind('/') {
+        Some(i) => format!("{}/postgres", &db_url[..i]),
+        None => db_url.to_string(),
+    }
+}
+
+fn database_url() -> String {
+    use crate::common::config::AppConfig;
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| AppConfig::from_env().database.connection_string.clone())
+}
+
+async fn run_restore(bundle: &std::path::Path, database: &str) -> u8 {
+    use crate::application::dtos::backup_dto::RestoreCapabilities;
+    use crate::infrastructure::services::restore_service::RestoreService;
+
+    let service = RestoreService::new(admin_url_from(&database_url()));
+    match service
+        .prepare(bundle, database, &RestoreCapabilities::current())
+        .await
+    {
+        Ok(report) => {
+            println!("restored into: {}", report.target_database);
+            println!("  bundle schema head: {}", report.bundle_head);
+            if report.migrations_applied {
+                println!("  migrations were applied — this bundle predates the running binary");
+            }
+            // The next step is NOT taken automatically. An operator decides to
+            // promote after seeing the verification, which is why this prints
+            // the command rather than running it.
+            println!(
+                "\nNothing has been promoted. Verify it next:\n  \
+                 enoiko backup verify --bundle {} --database {}",
+                bundle.display(),
+                report.target_database
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("restore failed: {e}");
+            1
+        }
+    }
+}
+
+async fn run_verify(bundle: &std::path::Path, database: &str) -> u8 {
+    use crate::infrastructure::services::restore_service::RestoreService;
+
+    let service = RestoreService::new(admin_url_from(&database_url()));
+    let report = match service.verify(database, bundle).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("verification failed: {e}");
+            return 1;
+        }
+    };
+    println!("blobs referenced: {}", report.referenced);
+    println!("unreferenced objects in the bundle: {}", report.orphaned);
+    if report.orphaned > 0 {
+        println!(
+            "  (reclaimable, not a problem — a backup that raced a deletion \
+             leaves these)"
+        );
+    }
+    match service.promote(&report, database) {
+        Ok(()) => {
+            println!(
+                "\n✅ `{database}` is coherent and may be promoted. Point the \
+                 deployment's database connection at it and restart."
+            );
+            0
+        }
+        Err(e) => {
+            eprintln!("\n{e}");
+            1
         }
     }
 }

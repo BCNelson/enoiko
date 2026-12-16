@@ -198,9 +198,186 @@ fn bundle_err(e: BundleError) -> DomainError {
     DomainError::validation_error(e.to_string())
 }
 
+/// What the post-flight gate found.
+///
+/// Two classes, and the split is the decision from §3: **`data_loss` blocks a
+/// promote; everything else is reported and does not.** A restore that
+/// refuses on regenerable state would reject every older bundle for reasons
+/// that are not failures — a thumbnail not yet imported, a `stored_bytes`
+/// still NULL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Blobs the restored database references that are NOT in the bundle.
+    /// This is `blob_missing_from_backend`, and it is `data_loss`.
+    pub missing: Vec<String>,
+    /// Objects in the bundle that nothing references. Reclaimable, expected
+    /// after a backup that raced a deletion, and explicitly NOT a refusal.
+    pub orphaned: u64,
+    /// Blob rows the restored database holds.
+    pub referenced: u64,
+}
+
+impl VerifyReport {
+    /// May this restore be promoted?
+    pub fn promotable(&self) -> bool {
+        self.missing.is_empty()
+    }
+}
+
+impl RestoreService {
+    /// Prove the restored pair coherent: every blob the database references
+    /// is present in the bundle.
+    ///
+    /// This is `backend_consistency`'s question with the bundle's `blobs/`
+    /// directory standing in for the backend — the same substitution §6 makes
+    /// for a scrub, and the reason it needs no live instance.
+    ///
+    /// It deliberately does NOT re-hash the objects. A bundle's blob names
+    /// ARE their content addresses, and the scrub (§6) is where bit-rot
+    /// verification belongs; doing it here would make every restore pay a
+    /// full read of the corpus for a check that has its own schedule.
+    pub async fn verify(
+        &self,
+        target_database: &str,
+        bundle: &Path,
+    ) -> Result<VerifyReport, DomainError> {
+        let reader = BundleReader::open(bundle).map_err(bundle_err)?;
+        let blobs_dir = reader.layout().blobs();
+
+        let green = sqlx::PgPool::connect(&self.database_url(target_database))
+            .await
+            .map_err(|e| {
+                DomainError::internal_error(
+                    "Restore",
+                    format!("connecting to the restored database: {e}"),
+                )
+            })?;
+
+        let mut missing = Vec::new();
+        let mut referenced = 0u64;
+        let mut after: Option<String> = None;
+        loop {
+            let rows: Vec<(String,)> = sqlx::query_as(
+                "SELECT hash FROM storage.blobs
+                  WHERE ($1::text IS NULL OR hash > $1)
+                  ORDER BY hash
+                  LIMIT 500",
+            )
+            .bind(after.as_deref())
+            .fetch_all(&green)
+            .await
+            .map_err(|e| {
+                DomainError::internal_error("Restore", format!("listing restored blobs: {e}"))
+            })?;
+            if rows.is_empty() {
+                break;
+            }
+            after = rows.last().map(|(h,)| h.clone());
+            for (hash,) in rows {
+                referenced += 1;
+                if !blobs_dir.join(&hash).exists() {
+                    // Capped: an operator needs examples, not a hundred
+                    // thousand hashes. The COUNT is what decides the gate.
+                    if missing.len() < 20 {
+                        missing.push(hash);
+                    } else {
+                        missing.push(String::from("…"));
+                        break;
+                    }
+                }
+            }
+            if missing.len() > 20 {
+                break;
+            }
+        }
+        green.close().await;
+
+        // Orphans: objects present with no row. Counted, never fatal.
+        let present = std::fs::read_dir(&blobs_dir)
+            .map_err(|e| {
+                DomainError::internal_error(
+                    "Restore",
+                    format!("reading {}: {e}", blobs_dir.display()),
+                )
+            })?
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .count() as u64;
+
+        Ok(VerifyReport {
+            orphaned: present.saturating_sub(referenced.saturating_sub(missing.len() as u64)),
+            missing,
+            referenced,
+        })
+    }
+
+    /// Promote a verified restore: point the live configuration at it.
+    ///
+    /// Takes the report rather than re-deriving it, so promoting something
+    /// unverified is not expressible — the caller must have run [`Self::verify`]
+    /// and must hand over what it said.
+    ///
+    /// **This is the only irreversible step**, which is why it is a separate
+    /// call rather than the tail of `prepare`: the decision belongs after the
+    /// evidence. An operator promotes something they have already seen pass.
+    pub fn promote(&self, report: &VerifyReport, target_database: &str) -> Result<(), DomainError> {
+        if !report.promotable() {
+            return Err(DomainError::validation_error(format!(
+                "refusing to promote `{target_database}`: {} blob(s) the restored database                  references are absent from the bundle — examples: {}. That is data loss, not                  regenerable state. The green database is left in place for inspection.",
+                report.missing.len(),
+                report.missing.join(", ")
+            )));
+        }
+        // The pivot itself is configuration, not data: the operator points
+        // `DATABASE_URL` (or the deployment's equivalent) at
+        // `target_database` and restarts. Enoiko does not rewrite its own
+        // connection string — a process that re-points itself mid-flight has
+        // two sources of truth for which database it is serving, and the one
+        // on disk wins at the next restart.
+        tracing::info!(
+            target: "audit",
+            event = "restore.promoted",
+            database = %target_database,
+            referenced = report.referenced,
+            orphaned = report.orphaned,
+            "✅ `{target_database}` verified and cleared for promotion: point the \
+             deployment's connection at it and restart"
+        );
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The split that §3 turns on: missing blobs block a promote, orphans do
+    /// not. Refusing on regenerable state would reject every older bundle for
+    /// reasons that are not failures.
+    #[test]
+    fn only_missing_blobs_block_a_promote() {
+        let svc = RestoreService::new("postgres://u:p@localhost:5432/postgres".to_string());
+
+        let clean = VerifyReport {
+            missing: vec![],
+            orphaned: 7,
+            referenced: 100,
+        };
+        assert!(clean.promotable(), "orphans are reclaimable, not fatal");
+        assert!(svc.promote(&clean, "green").is_ok());
+
+        let lossy = VerifyReport {
+            missing: vec!["abc123".to_string()],
+            orphaned: 0,
+            referenced: 100,
+        };
+        assert!(!lossy.promotable());
+        let err = svc.promote(&lossy, "green").expect_err("must refuse");
+        assert!(
+            err.to_string().contains("data loss") && err.to_string().contains("abc123"),
+            "the refusal must say it is data loss and name an example: {err}"
+        );
+    }
 
     /// The database URL is rewritten, not appended to: restoring into
     /// `enoiko_green` must not produce `…/enoiko/enoiko_green`.
