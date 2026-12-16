@@ -5,6 +5,15 @@ export type ClientOptions = {
 };
 
 /**
+ * How a run holds a resource.
+ *
+ * Serializable because it travels inside a persisted
+ * `BackendWriteLockReason::Job` — a restart has to recover not just THAT a
+ * job held the gate but whether it held it exclusively.
+ */
+export type Access = 'shared' | 'exclusive';
+
+/**
  * Drive info for `AccessSourceKind::Drive`. Split out so serde can drop
  * it (`skip_serializing_if = "Option::is_none"`) when the kind isn't drive.
  */
@@ -574,6 +583,15 @@ export type BackendWriteLockReason = {
 } | {
     entry: string;
     kind: 'rotation';
+} | {
+    /**
+     * What the job's own `locks()` declared — a reader and a rewriter
+     * both hold the gate as `Job`, and only this tells them apart.
+     */
+    access: Access;
+    kind: 'job';
+    name: string;
+    started_at: string;
 } | {
     acquired_at: string;
     admin_id: string;
