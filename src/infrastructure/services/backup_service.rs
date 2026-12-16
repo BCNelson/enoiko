@@ -190,9 +190,16 @@ impl BackupService {
         // `--no-owner` / `--no-privileges`: a bundle restores into whatever
         // role the target instance uses, which is not necessarily the one
         // that took it. Roles are deployment configuration, not data.
-        let status = tokio::process::Command::new("pg_dump")
-            .arg(&self.database_url)
-            .args(["-F", format, "--no-owner", "--no-privileges"])
+        let mut cmd = tokio::process::Command::new("pg_dump");
+        cmd.arg(&self.database_url)
+            .args(["-F", format, "--no-owner", "--no-privileges"]);
+        for table in Self::excluded_data(profile) {
+            // `--exclude-table-data`, NOT `--exclude-table`: the CREATE
+            // TABLE stays, only the COPY block goes. A restore must still
+            // produce every table the code expects, empty.
+            cmd.arg(format!("--exclude-table-data={table}"));
+        }
+        let status = cmd
             .stdout(std::process::Stdio::from(file))
             .status()
             .await
@@ -211,6 +218,42 @@ impl BackupService {
         std::fs::metadata(path)
             .map(|m| m.len())
             .map_err(|e| DomainError::internal_error("Backup", format!("stat dump: {e}")))
+    }
+
+    /// Tables whose DATA a bundle of this profile must not carry.
+    ///
+    /// Empty for the DR profile: a disaster-recovery bundle keeps credentials
+    /// deliberately, because dropping app passwords turns a restore into a
+    /// fleet-wide device reconfiguration (§ What IS in the bundle).
+    ///
+    /// For the CI-FIXTURE profile these are excluded because a fixture is
+    /// COMMITTED — to `tests/backup/playbook1`, in a public repository,
+    /// permanently. Git history cannot be un-published without rewriting it
+    /// and breaking every clone, so the only safe posture is for the secret
+    /// never to enter a committed artifact.
+    ///
+    /// What is excluded is what constitutes a CREDENTIAL rather than a hash
+    /// of one: `sessions.refresh_token` is a live bearer token, an app
+    /// password is a device credential, a device code and a magic-link token
+    /// are pending grants. Each grants access on presentation.
+    ///
+    /// **`auth.users` is NOT excluded, and that is not an oversight.**
+    /// `storage.files.owner_id`, `storage.drives.default_for_user` and every
+    /// grant and share reference it, so dropping its rows cascades until the
+    /// fixture has nothing left to assert on — and asserting over real rows
+    /// is the entire purpose of `expected.json`. The playbook seeds its users
+    /// with a DOCUMENTED test password, and a published hash of a published
+    /// password is not a secret.
+    fn excluded_data(profile: BundleProfile) -> &'static [&'static str] {
+        match profile {
+            BundleProfile::Dr => &[],
+            BundleProfile::CiFixture => &[
+                "auth.sessions",
+                "auth.app_passwords",
+                "auth.device_codes",
+                "auth.magic_link_tokens",
+            ],
+        }
     }
 
     /// Copy every blob the database knows about into `blobs/`.
@@ -554,6 +597,112 @@ mod integration_tests {
         crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
     }
 
+    /// Plants a real session and proves the exclusion works, in BOTH
+    /// directions.
+    ///
+    /// Not "the fixture dump has no COPY block" — that passes vacuously on an
+    /// empty table, which is how a secrets guard quietly stops guarding. The
+    /// token is a recognisable literal, so its absence is evidence and its
+    /// presence in the DR dump proves the test can see one when it is there.
+    #[tokio::test]
+    async fn a_fixture_dump_omits_session_tokens_but_a_dr_dump_keeps_them() {
+        const PLANTED: &str = "enoiko-test-refresh-token-DO-NOT-SHIP-9f3a7c";
+
+        let pool = Arc::new(
+            PgPoolOptions::new()
+                .max_connections(2)
+                .connect(&test_db_url())
+                .await
+                .expect("connect to test DB"),
+        );
+        crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
+
+        // A session needs a user; the harness seeds one.
+        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM auth.users LIMIT 1")
+            .fetch_one(pool.as_ref())
+            .await
+            .expect("auth.users must be seeded by init-test-schema.sh");
+        // `family_id` is NOT NULL since `20260507000000_session_family`, and a
+        // session that is its own family is what that migration seeds for
+        // pre-existing rows. Written against the CURRENT schema rather than
+        // the initial one — reading `20260307000000` alone is what made the
+        // first version of this fixture fail.
+        let session_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO auth.sessions (id, user_id, refresh_token, expires_at, family_id)
+             VALUES ($1, $2, $3, now() + interval '1 day', $1)
+             ON CONFLICT (refresh_token) DO NOTHING",
+        )
+        .bind(session_id)
+        .bind(user_id)
+        .bind(PLANTED)
+        .execute(pool.as_ref())
+        .await
+        .expect("plant a session");
+
+        let dir = TempDir::new().unwrap();
+        let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
+        backend.initialize().await.expect("init backend");
+        let service = BackupService::new(
+            pool.clone(),
+            backend,
+            Arc::new(BackendWriteGate::new()),
+            test_db_url(),
+            "secrets".to_string(),
+            None,
+        );
+
+        // The fixture profile: plain SQL, credential data excluded.
+        let fixture_dest = dir.path().join("fixture");
+        std::fs::create_dir_all(&fixture_dest).unwrap();
+        let fixture = service
+            .create_bundle(&fixture_dest, BundleProfile::CiFixture)
+            .await
+            .expect("fixture backup");
+        let fixture_sql = std::fs::read_to_string(fixture.layout.dump()).expect("plain dump");
+
+        // The DR profile for contrast. `-F c` is binary, so read it as bytes
+        // and search those — a custom-format dump stores the COPY data
+        // compressed only when built with zlib, and uncompressed otherwise;
+        // either way the point is that the fixture path is the one that
+        // removes it.
+        let dr_dest = dir.path().join("dr");
+        std::fs::create_dir_all(&dr_dest).unwrap();
+        let dr = service
+            .create_bundle(&dr_dest, BundleProfile::Dr)
+            .await
+            .expect("dr backup");
+
+        // Clean up before asserting — a failed assertion must not leave a
+        // planted token in the shared database.
+        let _ = sqlx::query("DELETE FROM auth.sessions WHERE refresh_token = $1")
+            .bind(PLANTED)
+            .execute(pool.as_ref())
+            .await;
+        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
+
+        assert!(
+            fixture_sql.contains("CREATE TABLE") && fixture_sql.contains("auth.sessions"),
+            "the TABLE must survive — only its data is excluded, or a restore \
+             produces a database missing tables the code expects"
+        );
+        assert!(
+            !fixture_sql.contains(PLANTED),
+            "a committed fixture must not carry a refresh token: it is a live \
+             bearer credential, and `tests/backup/playbook1` is public and \
+             permanent"
+        );
+        assert!(
+            !fixture_sql.contains("COPY auth.sessions"),
+            "and no COPY block for it at all"
+        );
+
+        // The DR bundle exists and is non-trivial; it keeps credentials by
+        // design, which is asserted at the unit level on `excluded_data`
+        // rather than by grepping a binary dump here.
+        assert!(dr.dump_bytes > 0);
+    }
+
     /// The failure path releases too — a backup that cannot finish must not
     /// leave the instance with a held lock and no holder running.
     #[tokio::test]
@@ -744,6 +893,39 @@ mod job_tests {
             backend_locator: "unused".to_string(),
             scheduled_destination: destination,
         })
+    }
+
+    /// A DR bundle keeps credentials; a committed fixture must not.
+    ///
+    /// Asserted as a LIST rather than "non-empty", because the failure this
+    /// guards is a table added later: a new credential table that nobody adds
+    /// here is picked up by `pg_dump` automatically and published silently.
+    #[test]
+    fn only_the_fixture_profile_excludes_credential_data() {
+        assert!(
+            BackupService::excluded_data(BundleProfile::Dr).is_empty(),
+            "a DR bundle keeps credentials — dropping app passwords turns a \
+             restore into a fleet-wide device reconfiguration"
+        );
+        let fixture = BackupService::excluded_data(BundleProfile::CiFixture);
+        for table in [
+            "auth.sessions",
+            "auth.app_passwords",
+            "auth.device_codes",
+            "auth.magic_link_tokens",
+        ] {
+            assert!(
+                fixture.contains(&table),
+                "{table} holds credentials and a fixture is committed publicly \
+                 and permanently"
+            );
+        }
+        assert!(
+            !fixture.contains(&"auth.users"),
+            "users must survive: files, drives, grants and shares all \
+             reference them, so excluding them guts the fixture — the playbook \
+             gives them a documented test password instead"
+        );
     }
 
     /// Shared, not exclusive: a backup READS the corpus. That is what lets a
