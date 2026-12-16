@@ -487,23 +487,25 @@ mod integration_tests {
     /// binary upgraded but not yet booted.
     #[tokio::test]
     async fn a_database_with_no_migration_history_is_refused() {
-        let pool = Arc::new(
-            PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&test_db_url())
-                .await
-                .expect("connect to test DB — run tests/common/spawn-db.sh first"),
-        );
-        // Make sure the table is absent for this assertion, whatever another
-        // test left behind.
-        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
+        // `PrivateOnly`: this test's premise is that the lookup finds NOTHING,
+        // and `public` is where a booted server puts its own
+        // `_sqlx_migrations` — `tests/api/run.sh` boots one against this very
+        // database. With `public` on the path the refusal would fire or not
+        // depending on whether that suite had run, which is how this test
+        // previously passed alone and failed in a full run.
+        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
+            "backup_nohist",
+            crate::integration_test_support::SchemaFallback::PrivateOnly,
+        )
+        .await;
+        let pool = Arc::new(raw_pool);
 
         let dir = TempDir::new().unwrap();
         let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
         backend.initialize().await.expect("init backend");
         let gate = Arc::new(BackendWriteGate::new());
         let service = BackupService::new(
-            pool,
+            pool.clone(),
             backend,
             gate.clone(),
             test_db_url(),
@@ -523,17 +525,21 @@ mod integration_tests {
             "the message must name the cause and what to do: {msg}"
         );
         assert!(!gate.is_held(), "and must release the lock");
+
+        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
     }
 
     #[tokio::test]
     async fn a_backup_run_produces_a_readable_bundle() {
-        let pool = Arc::new(
-            PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&test_db_url())
-                .await
-                .expect("connect to test DB — run tests/common/spawn-db.sh first"),
-        );
+        // Its own schema, so the history seeded below is this test's alone and
+        // a sibling cannot drop it mid-run. `PublicVisible` because the backup
+        // reads `storage.*` and pg_dump needs the rest of the database.
+        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
+            "backup_bundle",
+            crate::integration_test_support::SchemaFallback::PublicVisible,
+        )
+        .await;
+        let pool = Arc::new(raw_pool);
         crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
 
         let dir = TempDir::new().unwrap();
@@ -592,9 +598,9 @@ mod integration_tests {
             "the write-lock must be released on the success path"
         );
 
-        // Leave the shared database as it was found: the sibling test asserts
-        // the table is ABSENT, and these two run in one binary.
-        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
+        // Take the private schema away with it. Nothing shared was touched,
+        // so there is no state a sibling could have depended on either way.
+        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
     }
 
     /// Plants a real session and proves the exclusion works, in BOTH
@@ -608,13 +614,12 @@ mod integration_tests {
     async fn a_fixture_dump_omits_session_tokens_but_a_dr_dump_keeps_them() {
         const PLANTED: &str = "enoiko-test-refresh-token-DO-NOT-SHIP-9f3a7c";
 
-        let pool = Arc::new(
-            PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&test_db_url())
-                .await
-                .expect("connect to test DB"),
-        );
+        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
+            "backup_secrets",
+            crate::integration_test_support::SchemaFallback::PublicVisible,
+        )
+        .await;
+        let pool = Arc::new(raw_pool);
         crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
 
         // A session needs a user; the harness seeds one.
@@ -679,7 +684,7 @@ mod integration_tests {
             .bind(PLANTED)
             .execute(pool.as_ref())
             .await;
-        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
+        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
 
         assert!(
             fixture_sql.contains("CREATE TABLE") && fixture_sql.contains("auth.sessions"),

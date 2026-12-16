@@ -66,6 +66,166 @@ pub async fn ensure_clean_test_db(pool: &PgPool) {
         .await;
 }
 
+/// Where an unqualified table name may resolve.
+///
+/// `PrivateOnly` is the stricter one, and the only one a test asserting the
+/// ABSENCE of a table may use: with `public` on the path, a `_sqlx_migrations`
+/// that a booted server left in `public` — `tests/api/run.sh` boots one against
+/// this same database — satisfies the lookup and the refusal never fires.
+pub enum SchemaFallback {
+    /// `"<private>", public` — extensions and shared objects stay reachable.
+    PublicVisible,
+    /// `"<private>"` alone. Nothing outside the test's own schema is visible.
+    PrivateOnly,
+}
+
+/// A pool whose UNQUALIFIED table lookups resolve to a schema of this test's
+/// own, created here and dropped by `drop_private_schema`.
+///
+/// Integration tests in one binary run concurrently against one database, so
+/// a test that creates, seeds or drops `_sqlx_migrations` in `public` is
+/// mutating every sibling's world. Three of them did, and the symptoms named
+/// three different causes: "relation does not exist" (a sibling dropped it),
+/// "duplicate key" (a sibling created it first), and — the one that matters —
+/// a backup SUCCEEDING in the test that asserts it is refused, because a
+/// sibling had seeded history the refusal is defined by its absence.
+///
+/// A private schema removes the shared object rather than sequencing access to
+/// it: `search_path` makes each test's `_sqlx_migrations` a different table,
+/// so there is nothing left to race over and no ordering to get right.
+pub async fn private_schema_pool(tag: &str, fallback: SchemaFallback) -> (sqlx::PgPool, String) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    // Process id and a counter: unique across concurrent test binaries as
+    // well as across tests inside one.
+    let schema = format!(
+        "it_{tag}_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+
+    let bootstrap = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_db_url())
+        .await
+        .expect("connect to test DB — run tests/common/spawn-db.sh first");
+    sqlx::query(&format!("CREATE SCHEMA IF NOT EXISTS \"{schema}\""))
+        .execute(&bootstrap)
+        .await
+        .expect("create the test's private schema");
+    bootstrap.close().await;
+
+    let path = match fallback {
+        SchemaFallback::PublicVisible => format!("\"{schema}\", public"),
+        SchemaFallback::PrivateOnly => format!("\"{schema}\""),
+    };
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        // Per CONNECTION, not per pool: a pooled connection that reset its
+        // session would otherwise go back to the default path mid-test.
+        .after_connect(move |conn, _| {
+            let path = path.clone();
+            Box::pin(async move {
+                sqlx::query(&format!("SET search_path TO {path}"))
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&test_db_url())
+        .await
+        .expect("connect to test DB — run tests/common/spawn-db.sh first");
+
+    (pool, schema)
+}
+
+/// A DATABASE of this test's own, migrated by the embedded migrator.
+///
+/// A private schema is enough when the subject reads its own tables. It is NOT
+/// enough for anything that takes a whole-database dump: `pg_dump` ignores
+/// `search_path` and copies every schema, so a sibling's rows land in the dump
+/// and the bundle's blob count is compared against THEIR references.
+/// `copy_one` is right to let such a bundle come out short, and pre-flight is
+/// right to refuse it — so a round-trip test cannot assert success while
+/// anything else shares the database. Not even an empty one can: the foreign
+/// rows are in the dump whether or not this test adds any.
+///
+/// Migrations run here rather than `seed_migration_history`, which makes the
+/// history genuine — real versions, real checksums, applied in order — at the
+/// cost of some seconds. Returns the URL to hand a service, plus a pool.
+pub async fn private_database(tag: &str) -> (String, sqlx::PgPool) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    let name = format!(
+        "oxicloud_test_it_{tag}_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    // Keep the discriminator in the name: `test_db_url`'s guard is what stops
+    // these helpers from ever pointing at a real database.
+    assert!(name.contains(TEST_DB_DISCRIMINATOR));
+
+    let url = test_db_url();
+    let (prefix, _) = url.rsplit_once('/').expect("a database URL has a path");
+    let admin_url = format!("{prefix}/postgres");
+    let own_url = format!("{prefix}/{name}");
+
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&admin_url)
+        .await
+        .expect("connect to the maintenance database");
+    // CREATE DATABASE cannot run inside a transaction, nor from within the
+    // database it targets — hence the separate maintenance connection.
+    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+        .execute(&admin)
+        .await
+        .expect("create the test's private database");
+    admin.close().await;
+
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&own_url)
+        .await
+        .expect("connect to the test's private database");
+    sqlx::migrate!()
+        .run(&pool)
+        .await
+        .expect("migrate the test's private database");
+
+    (own_url, pool)
+}
+
+/// Drop a database `private_database` created.
+///
+/// The pool must be closed first: Postgres refuses to drop a database that
+/// still has a session on it, and a pool holds idle connections open. Takes it
+/// by reference — a service under test holds a clone, so the caller cannot
+/// hand over the last handle — and `close` only needs `&self`. Closing one
+/// handle closes the shared pool, which is exactly what is wanted here.
+pub async fn drop_private_database(pool: &sqlx::PgPool, url: &str) {
+    pool.close().await;
+    let (prefix, name) = url.rsplit_once('/').expect("a database URL has a path");
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{prefix}/postgres"))
+        .await
+        .expect("connect to the maintenance database");
+    let _ = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+        .execute(&admin)
+        .await;
+    admin.close().await;
+}
+
+/// Drop a schema `private_schema_pool` created, with whatever it holds.
+pub async fn drop_private_schema(pool: &sqlx::PgPool, schema: &str) {
+    let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .execute(pool)
+        .await;
+}
+
 /// Seed `_sqlx_migrations` exactly as a booted server would.
 ///
 /// The harness applies migrations with psql, so the table does not exist.
@@ -73,6 +233,9 @@ pub async fn ensure_clean_test_db(pool: &PgPool) {
 /// synthetic single row makes sqlx re-run the initial schema against a
 /// database that already has it, and a synthetic checksum fails sqlx's
 /// validation of applied migrations.
+///
+/// Call this on a `private_schema_pool`: the CREATE below is unqualified, so
+/// it lands in whichever schema leads that pool's `search_path`.
 pub async fn seed_migration_history(pool: &sqlx::PgPool) {
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
@@ -104,10 +267,10 @@ pub async fn seed_migration_history(pool: &sqlx::PgPool) {
     }
 }
 
-/// Drop it again — the sibling tests assert its ABSENCE, and they share a
-/// database.
-pub async fn clear_migration_history(pool: &sqlx::PgPool) {
-    let _ = sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations")
-        .execute(pool)
-        .await;
-}
+// There is deliberately no `clear_migration_history`. It existed, dropping
+// `_sqlx_migrations` so that the test asserting its absence would see what it
+// expected "whatever another test left behind" — which is a global DROP issued
+// to win a race, and it lost both ways: it made the refusal test's premise
+// depend on scheduling, and it pulled the table out from under the two tests
+// that had just seeded it. `private_schema_pool` makes the table private
+// instead, so absence is a property of the test's own schema.

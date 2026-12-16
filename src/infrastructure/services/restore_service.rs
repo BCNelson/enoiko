@@ -530,18 +530,19 @@ mod integration_tests {
 
     #[tokio::test]
     async fn a_bundle_this_code_wrote_restores_into_a_green_database() {
-        let pool = Arc::new(
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&test_db_url())
-                .await
-                .expect("connect to test DB — run tests/common/spawn-db.sh first"),
-        );
-
-        // The harness provisions with psql, so give the source database the
-        // migration history a booted server would have — §0 refuses to
-        // describe a database without one, deliberately.
-        crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
+        // A DATABASE of its own, not just a schema. `pg_dump` ignores
+        // `search_path`, so a dump taken from the shared database carries
+        // every sibling's `storage.blobs` rows — and this test then asserts a
+        // restore SUCCEEDS, while pre-flight correctly refuses a bundle whose
+        // blob count falls short of what its dump references. Three foreign
+        // rows were enough to fail it, and an empty test would fail the same
+        // way, because the rows are in the dump either way.
+        //
+        // Migrating it here also retires the synthetic history for this test:
+        // the versions and checksums are the real ones, applied in order.
+        let (source_url, raw_pool) =
+            crate::integration_test_support::private_database("roundtrip").await;
+        let pool = Arc::new(raw_pool);
 
         let dir = TempDir::new().unwrap();
         let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
@@ -550,7 +551,9 @@ mod integration_tests {
             pool.clone(),
             backend,
             Arc::new(BackendWriteGate::new()),
-            test_db_url(),
+            // `source_url`, not `test_db_url()`: pg_dump connects by URL, so
+            // this is what decides which database the dump describes.
+            source_url.clone(),
             "roundtrip".to_string(),
             None,
         );
@@ -585,8 +588,8 @@ mod integration_tests {
         ))
         .execute(&admin)
         .await;
-        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
         admin.close().await;
+        crate::integration_test_support::drop_private_database(pool.as_ref(), &source_url).await;
 
         let report = report.expect("restore must succeed");
         assert_eq!(report.target_database, target);
@@ -598,13 +601,12 @@ mod integration_tests {
     /// side behind is a refusal an operator has to clean up after.
     #[tokio::test]
     async fn a_bundle_from_the_future_is_refused_before_a_database_exists() {
-        let pool = Arc::new(
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(2)
-                .connect(&test_db_url())
-                .await
-                .expect("connect to test DB"),
-        );
+        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
+            "restore_future",
+            crate::integration_test_support::SchemaFallback::PublicVisible,
+        )
+        .await;
+        let pool = Arc::new(raw_pool);
         crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
 
         let dir = TempDir::new().unwrap();
@@ -648,7 +650,7 @@ mod integration_tests {
         ))
         .execute(&admin)
         .await;
-        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
+        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
         admin.close().await;
 
         assert!(
