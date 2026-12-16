@@ -64,6 +64,7 @@ REPO_ROOT="$REPO"
 source "$REPO/tests/common/cargo_build.sh"
 cargo_build_logged "Enoiko (debug)" --bin enoiko || { echo "[backup] build failed" >&2; exit 1; }
 BIN="$REPO/target/debug/enoiko"
+COMMON="$REPO/tests/common"
 
 echo "[backup] database:    $DATABASE_URL"
 echo "[backup] destination: $DEST"
@@ -72,6 +73,15 @@ echo "[backup] destination: $DEST"
 
 BUNDLE="$(find "$DEST" -maxdepth 1 -type d -name 'backup-*' | head -1)"
 [ -n "$BUNDLE" ] || { echo "[backup] no bundle was produced" >&2; exit 1; }
+
+# Audit what was just written, re-hashing every object.
+#
+# On this side it is a WRITE check: the bundle's objects were copied out of a
+# live backend seconds ago, so a mismatch here means the copy went wrong — a
+# short read, a truncated write, a backend handing back the wrong bytes. Cheap
+# to catch now, expensive to discover during a restore.
+OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup check --bundle "$BUNDLE" --deep \
+  || { echo "[backup] the bundle it just wrote does not verify" >&2; exit 1; }
 
 echo "[backup] bundle: $BUNDLE"
 

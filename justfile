@@ -789,6 +789,29 @@ api-test: test-api
 test-bundle:
     ./tests/bundled-binary/run.sh
 
+# WIPES the test database on port 5433, as step 2b: the source has to be gone
+# for the validation to mean anything, since a surviving source is a validation
+# that can pass without a restore having happened at all. Nothing else may be
+# using 5433 while this runs.
+#
+# Both sides audit the bundle with `backup check --deep`, re-hashing every
+# object against its BLAKE3 name — on write, because a bad copy is cheap to
+# catch immediately, and before restoring, because a committed fixture has sat
+# at rest since its release.
+#
+# (The blank line below is load-bearing: `just --list` shows the LAST line of
+# the comment block touching a recipe, so the summary goes there and the
+# reasoning stays up here.)
+
+# Backup → restore → validate, end to end. WIPES the test DB on 5433.
+test-backup:
+    ./tests/backup/chain.sh
+
+# Audit a bundle where it lies — no database, no backend, no server.
+backup-check bundle:
+    cargo build --features dev --bin enoiko
+    ./target/debug/enoiko backup check --bundle {{bundle}} --deep
+
 # CalDAV client-driven conformance suite.
 #
 # Drives OxiCloud through the maintained `python-caldav` client library

@@ -91,6 +91,14 @@ echo "[restore] binary:   $("$BIN" --version 2>/dev/null | head -1)"
 # It does not fight the caller over where those bytes land: `server.env`
 # deliberately omits `OXICLOUD_STORAGE_PATH` (its line 3), and `local_main`'s
 # root falls back to it — so the chain's green storage root still decides.
+# Validate the BUNDLE before trusting it — Ed's point, and the ordering that
+# makes it useful: a restore that fails halfway has already created a database
+# and written objects, while a refusal here costs nothing and names the
+# problem. `--deep` because a committed playbook has sat at rest for releases,
+# which is exactly where bit-rot lives.
+OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup check --bundle "$BUNDLE" --deep \
+  || { echo "[restore] the bundle does not verify — not restoring it" >&2; exit 1; }
+
 OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup restore --bundle "$BUNDLE" --database "$TARGET"
 OXICLOUD_CONFIG="$COMMON/server.env" "$BIN" backup verify  --bundle "$BUNDLE" --database "$TARGET"
 
