@@ -100,6 +100,15 @@ pub trait BlobStorageBackend: Send + Sync + 'static {
     ///
     /// Must be **idempotent**: if the blob already exists the call succeeds
     /// without overwriting.  Returns the number of bytes stored.
+    ///
+    /// **CONSUMES `source_path`.** The local backend `rename(2)`s it into
+    /// place, falls back to copy-and-delete across filesystems, and deletes it
+    /// outright when the target already exists — so the file is gone either
+    /// way. That is right for the upload path this was written for, where the
+    /// source IS a temporary, and it is a trap for anything else: a caller
+    /// passing a file it still needs loses it. Pass a staged copy instead.
+    /// `restore_service::import_blobs` does, having discovered this by
+    /// emptying a backup bundle while importing from it.
     fn put_blob(&self, hash: &str, source_path: &Path) -> BoxFut<'_, Result<u64, DomainError>>;
 
     /// Store a blob from in-memory bytes (used by CDC chunk storage).

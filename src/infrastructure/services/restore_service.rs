@@ -21,6 +21,7 @@
 use std::path::Path;
 
 use crate::application::dtos::backup_dto::RestoreCapabilities;
+use crate::application::ports::blob_storage_ports::BlobStorageBackend;
 use crate::common::errors::DomainError;
 use crate::infrastructure::services::backup_bundle::{BundleError, BundleReader};
 
@@ -205,6 +206,19 @@ fn bundle_err(e: BundleError) -> DomainError {
 /// refuses on regenerable state would reject every older bundle for reasons
 /// that are not failures — a thumbnail not yet imported, a `stored_bytes`
 /// still NULL.
+/// What an `import_blobs` run did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImportReport {
+    /// Objects written into the backend by this run.
+    pub imported: u64,
+    /// Objects already present, so already correct — the name is the content.
+    pub skipped: u64,
+    /// Bytes the backend reports written, which is the FRAMED size (OXCPT
+    /// header, nonce and tag), not the logical one. The same number
+    /// `storage.blobs.stored_bytes` carries, per §0b.
+    pub stored_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
     /// Blobs the restored database references that are NOT in the bundle.
@@ -251,6 +265,139 @@ impl RestoreService {
     /// ARE their content addresses, and the scrub (§6) is where bit-rot
     /// verification belongs; doing it here would make every restore pay a
     /// full read of the corpus for a check that has its own schedule.
+    /// Import the bundle's blob objects into a live backend.
+    ///
+    /// The other half of a restore. `verify` proves the objects are in the
+    /// BUNDLE; this is what puts them where a running server will look for
+    /// them, and without it a restored database lists every file at the right
+    /// size and serves none of their bytes.
+    ///
+    /// **Through the backend API, never a `cp` into `.blobs`.** The local
+    /// backend writes each object into `.dedup_temp/` and `rename(2)`s it into
+    /// place only once the bytes are down (`local_blob_backend.rs:286-298`),
+    /// so importing this way inherits atomicity for free — plus S3 and Azure
+    /// working without a second implementation, plus the backend's own
+    /// layout, which is sharded by hash prefix while the bundle is flat.
+    ///
+    /// **Every object is re-hashed before it is accepted, and this is the one
+    /// place that must be.** A content-addressed store cannot notice
+    /// corruption later: let bad bytes occupy `<hash>`, and dedup will SKIP a
+    /// future legitimate upload of that same content — the name is already
+    /// present — and serve the corruption forever, to every file that dedupes
+    /// against it. `verify` skips re-hashing deliberately (bit-rot has its own
+    /// schedule, §6) because it only reads; an import writes, so it pays.
+    ///
+    /// Idempotent by construction: the name IS the content, so an object
+    /// already present is already correct, and a half-finished import leaves
+    /// objects nothing references — harmless, and `backend_reclaim` collects
+    /// them. There is nothing to roll back, hence no pivot for this half.
+    pub async fn import_blobs(
+        &self,
+        bundle: &Path,
+        backend: &dyn BlobStorageBackend,
+    ) -> Result<ImportReport, DomainError> {
+        let reader = BundleReader::open(bundle).map_err(bundle_err)?;
+        let blobs_dir = reader.layout().blobs();
+
+        let mut report = ImportReport::default();
+        let entries = std::fs::read_dir(&blobs_dir).map_err(|e| {
+            DomainError::internal_error("Restore", format!("reading the bundle's blobs: {e}"))
+        })?;
+
+        let mut imported_hashes = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                DomainError::internal_error("Restore", format!("reading a bundle object: {e}"))
+            })?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            // The bundle names each object by its hash, flat.
+            let Some(hash) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+
+            if backend.blob_exists(hash).await? {
+                report.skipped += 1;
+                continue;
+            }
+
+            // Re-hash BEFORE the name is occupied. A mismatch means the
+            // bundle itself is damaged, so refuse the whole import rather
+            // than carry on: the operator needs to go back to another copy,
+            // and a partial import they believe is complete is how a restore
+            // turns into silent data loss.
+            let actual =
+                crate::infrastructure::services::blob_handler::BlobHandler::hash_file(&path)
+                    .await
+                    .map_err(|e| {
+                        DomainError::internal_error("Restore", format!("re-hashing {hash}: {e}"))
+                    })?;
+            if actual != hash {
+                tracing::error!(
+                    target: "audit",
+                    event = "restore.blob_corrupt",
+                    reason = "hash_mismatch",
+                    expected = %hash,
+                    actual = %actual,
+                    "🧱 bundle object {hash} hashes to {actual}; refusing the import"
+                );
+                return Err(DomainError::internal_error(
+                    "Restore",
+                    format!(
+                        "bundle object {hash} hashes to {actual}. The bundle is damaged —                          restore from another copy. Nothing was written under a wrong name,                          so the backend is unchanged by this object."
+                    ),
+                ));
+            }
+
+            // Stage a COPY, because `put_blob` consumes what it is given:
+            // the local backend `rename(2)`s the source into place, or
+            // copy-and-deletes it across filesystems, and deletes it outright
+            // when the target already exists. Handing it the bundle's own
+            // object would make a restore EAT THE BACKUP as it went — and a
+            // half-finished import would then leave neither a whole bundle
+            // nor a whole backend. Found by asserting idempotency: the second
+            // run reported nothing to skip, because the first had emptied the
+            // bundle's `blobs/`.
+            let staged = tempfile::Builder::new()
+                .prefix("enoiko-restore-")
+                .tempfile()
+                .map_err(|e| {
+                    DomainError::internal_error("Restore", format!("staging {hash}: {e}"))
+                })?;
+            std::fs::copy(&path, staged.path()).map_err(|e| {
+                DomainError::internal_error("Restore", format!("staging {hash}: {e}"))
+            })?;
+            // `TempPath` removes the file on drop if it is still there, which
+            // covers the error paths; on success `put_blob` has moved it and
+            // the removal is a no-op tempfile ignores.
+            let staged = staged.into_temp_path();
+
+            let stored = backend.put_blob(hash, &staged).await?;
+            report.imported += 1;
+            report.stored_bytes += stored;
+            imported_hashes.push(hash.to_string());
+        }
+
+        // Durability once, at the end: a per-object fsync would make a large
+        // corpus crawl, and an import that is lost to a crash is simply run
+        // again — it is idempotent.
+        backend.sync_blobs(&imported_hashes).await?;
+
+        tracing::info!(
+            target: "audit",
+            event = "restore.blobs_imported",
+            imported = report.imported,
+            skipped = report.skipped,
+            stored_bytes = report.stored_bytes,
+            "🧱 imported {} objects ({} already present)",
+            report.imported,
+            report.skipped,
+        );
+        Ok(report)
+    }
+
     pub async fn verify(
         &self,
         target_database: &str,
@@ -393,6 +540,126 @@ impl RestoreService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The constants live on the DTO, not on the bundle module that
+    // re-imports them privately.
+    use crate::application::dtos::backup_dto::{
+        BUNDLE_FORMAT, BundleEncryption, BundleManifest, BundleProfile, BundleSource, PRODUCT,
+    };
+    use crate::infrastructure::services::backup_bundle::BundleWriter;
+    use crate::infrastructure::services::local_blob_backend::LocalBlobBackend;
+    use std::path::PathBuf;
+    use tempfile::TempDir;
+
+    /// A whole bundle holding exactly the objects given as `(name, bytes)`.
+    ///
+    /// The name is written as given rather than derived from the bytes, which
+    /// is the point: a corrupt bundle is one whose object does NOT hash to the
+    /// name it is filed under, and a fixture that computes the name can never
+    /// express that.
+    fn bundle_with(root: &Path, objects: &[(&str, &[u8])]) -> PathBuf {
+        let writer = BundleWriter::create(root.join("bundle")).expect("create");
+        std::fs::write(writer.layout().dump(), b"-- dump --").expect("dump");
+        for (name, bytes) in objects {
+            std::fs::write(writer.layout().blobs().join(name), bytes).expect("object");
+        }
+        let manifest = BundleManifest {
+            format: BUNDLE_FORMAT,
+            product: PRODUCT.to_string(),
+            product_version: "0.10.2".to_string(),
+            migration_head: "20261215120000".to_string(),
+            profile: BundleProfile::Dr,
+            backend_kind: "local".to_string(),
+            backend_locator: root.display().to_string(),
+            blob_count: objects.len() as u64,
+            blob_bytes: 0,
+            blob_bytes_measured: objects.len() as u64,
+            blob_logical_bytes: 0,
+            blob_referenced_count: objects.len() as u64,
+            blob_format_max: 1,
+            dump_sha256: String::new(),
+            window_start: chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap(),
+            window_end: chrono::DateTime::from_timestamp(1_765_000_042, 0).unwrap(),
+            source: BundleSource::Live,
+            encryption: BundleEncryption::None,
+        };
+        writer.finish(&manifest).expect("finish").dir
+    }
+
+    fn blake3_of(bytes: &[u8]) -> String {
+        blake3::hash(bytes).to_hex().to_string()
+    }
+
+    /// The poisoning rule from §3, and the reason `import_blobs` re-hashes
+    /// where `verify` deliberately does not.
+    ///
+    /// If bytes that do not hash to `<name>` are allowed to occupy `<name>`,
+    /// dedup will SKIP a future legitimate upload of that content — the name
+    /// is already present — and serve the corruption to every file that
+    /// dedupes against it, forever, with no later check able to notice.
+    ///
+    /// So the assertion is not merely "it returned an error": it is that the
+    /// name is still FREE afterwards. An import that refused but left the
+    /// object behind would satisfy a status-only assertion and poison the
+    /// store anyway.
+    #[tokio::test]
+    async fn an_object_that_does_not_hash_to_its_name_is_refused_and_not_stored() {
+        let tmp = TempDir::new().unwrap();
+        let honest = b"the content this object claims to be".as_slice();
+        let name = blake3_of(honest);
+        // Filed under `name`, holding something else entirely.
+        let bundle = bundle_with(tmp.path(), &[(name.as_str(), b"tampered")]);
+
+        let backend = LocalBlobBackend::new(&tmp.path().join("store"));
+        backend.initialize().await.expect("init");
+
+        let svc = RestoreService::new("postgres://u:p@localhost:5432/postgres".to_string());
+        let err = svc
+            .import_blobs(&bundle, &backend)
+            .await
+            .expect_err("a mismatched object must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&name) && msg.contains("damaged"),
+            "the message must name the object and say the bundle is damaged: {msg}"
+        );
+
+        assert!(
+            !backend.blob_exists(&name).await.expect("exists"),
+            "THE POINT: the content-addressed name must still be free. Storing \
+             the bytes and reporting an error would poison every future upload \
+             of the real content."
+        );
+    }
+
+    /// The happy path, and idempotency in the same test because the second
+    /// run is what proves the first one wrote under the right name: `skipped`
+    /// can only be 1 if `blob_exists` finds what `put_blob` stored.
+    #[tokio::test]
+    async fn a_sound_object_imports_once_and_is_skipped_thereafter() {
+        let tmp = TempDir::new().unwrap();
+        let content = b"honest bytes".as_slice();
+        let name = blake3_of(content);
+        let bundle = bundle_with(tmp.path(), &[(name.as_str(), content)]);
+
+        let backend = LocalBlobBackend::new(&tmp.path().join("store"));
+        backend.initialize().await.expect("init");
+        let svc = RestoreService::new("postgres://u:p@localhost:5432/postgres".to_string());
+
+        let first = svc.import_blobs(&bundle, &backend).await.expect("import");
+        assert_eq!(first.imported, 1, "the object must be imported");
+        assert_eq!(first.skipped, 0);
+        assert!(backend.blob_exists(&name).await.expect("exists"));
+
+        let second = svc
+            .import_blobs(&bundle, &backend)
+            .await
+            .expect("re-import");
+        assert_eq!(second.imported, 0, "nothing left to do");
+        assert_eq!(
+            second.skipped, 1,
+            "the name IS the content, so a present object is already correct"
+        );
+    }
 
     /// The split that §3 turns on: missing blobs block a promote, orphans do
     /// not. Refusing on regenerable state would reject every older bundle for
