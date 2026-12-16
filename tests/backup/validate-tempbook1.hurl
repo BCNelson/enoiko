@@ -326,13 +326,31 @@ HTTP 200
 # itself believes in. A restore that satisfies the suite and raises a finding
 # is not a clean restore.
 # ─────────────────────────────────────────────────────────────
-POST {{base_url}}/api/admin/jobs/consistency_batch/trigger
+POST {{base_url}}/api/admin/jobs/consistency_batch/trigger?deep=true
 Authorization: Bearer {{admin_token}}
 
 HTTP 200
 [Asserts]
 jsonpath "$.ok" == true
 jsonpath "$.outcome.outcome" == "ok"
+# `deep=true` is what makes this a BLAKE3 check rather than a presence check.
+#
+# Everything above asserts BYTE identity — `sha256` of each download against
+# the fixture on disk — which catches wrong bytes under the right name. It
+# cannot catch the opposite: right bytes under the WRONG name. Every download
+# still succeeds, and content-addressing is silently broken, which matters
+# because the name is what dedup trusts.
+#
+# Deep mode re-streams every object from the backend and recomputes its BLAKE3
+# (`backend_consistency_service.rs::recompute_hash`), comparing it to the hash
+# the row is keyed by, and records a finding carrying what the bytes NOW hash
+# to. That is the product's own re-hash, at the layer that owns the invariant —
+# a test that hashed the blobs itself would be prod logic in a shell script,
+# and would check its own arithmetic rather than the server's.
+#
+# Asserted so a silent downgrade to presence-only is a failure, not a quieter
+# pass.
+jsonpath "$.outcome.extra.deep" == true
 # No `run_id` to capture and no run to follow: `consistency_batch` is a
 # DISPATCHER, not a recoverable job, so its outcome carries `per_check`, `ok`
 # and `err` and nothing else. Which is also why the findings cannot be read

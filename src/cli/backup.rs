@@ -57,6 +57,28 @@ pub enum Action {
         #[arg(long)]
         skip_blobs: bool,
     },
+    /// Examine a bundle on its own, with NO database and NO backend.
+    ///
+    /// The question an operator actually asks — "is this bundle still good?"
+    /// — had no cheap answer before this: `preflight` runs only inside
+    /// `restore`, which provisions a database, and an object's bytes were
+    /// never read until `import_blobs` wrote them somewhere. So a bundle's
+    /// soundness was discovered during an incident, which is the worst moment
+    /// to learn it.
+    Check {
+        /// The bundle directory (the one containing `manifest.json`).
+        #[arg(long)]
+        bundle: PathBuf,
+        /// Also re-hash every object against the name it is filed under.
+        ///
+        /// Off by default because it reads the whole corpus, which for a real
+        /// instance is the expensive part — the cheap checks (compatibility,
+        /// members, object count, dump checksum) catch a truncated or
+        /// interrupted bundle on their own. On for anything that has sat at
+        /// rest, which is where bit-rot lives.
+        #[arg(long)]
+        deep: bool,
+    },
     /// Check a restored database against its bundle, and say whether it can
     /// be promoted.
     Verify {
@@ -90,6 +112,7 @@ pub async fn run(action: Action) -> u8 {
             database,
             skip_blobs,
         } => run_restore(&bundle, &database, skip_blobs).await,
+        Action::Check { bundle, deep } => run_check(&bundle, deep).await,
         Action::Verify { bundle, database } => run_verify(&bundle, &database).await,
     }
 }
@@ -226,6 +249,90 @@ fn replace_database(url: &str, database: &str) -> String {
     match url.rsplit_once('/') {
         Some((prefix, _)) => format!("{prefix}/{database}"),
         None => url.to_string(),
+    }
+}
+
+/// Verify a bundle without restoring it.
+///
+/// Needs no database, no backend and no server: a bundle is self-describing,
+/// and every object's name IS its content address, so everything here is
+/// answerable from the directory alone.
+async fn run_check(bundle: &std::path::Path, deep: bool) -> u8 {
+    use crate::application::dtos::backup_dto::RestoreCapabilities;
+    use crate::infrastructure::services::backup_bundle::BundleReader;
+
+    let reader = match BundleReader::open(bundle) {
+        Ok(r) => r,
+        Err(e) => {
+            // `open` distinguishes an INTERRUPTED backup (dump and blobs, no
+            // manifest — the write order makes that unambiguous) from a
+            // corrupt one, and the two send an operator to different places.
+            eprintln!("cannot open the bundle: {e}");
+            return 1;
+        }
+    };
+
+    let m = reader.manifest();
+    println!("bundle:  {}", bundle.display());
+    println!("  product: {} {}", m.product, m.product_version);
+    println!("  profile: {:?}", m.profile);
+    println!("  schema:  {}", m.migration_head);
+    println!("  taken:   {} → {}", m.window_start, m.window_end);
+    println!(
+        "  blobs:   {} objects, {} referenced",
+        m.blob_count, m.blob_referenced_count
+    );
+
+    // The cheap half: compatibility, members present, object count against the
+    // manifest, and the dump's checksum.
+    match reader.preflight(&RestoreCapabilities::current()) {
+        Ok(()) => println!("\n✅ structure, compatibility and dump checksum all check out"),
+        Err(e) => {
+            eprintln!("\n❌ {e}");
+            return 1;
+        }
+    }
+
+    if !deep {
+        println!(
+            "\nObject bytes were NOT read. Pass --deep to re-hash every object \
+             against its name, which is what catches bit-rot at rest."
+        );
+        return 0;
+    }
+
+    match reader.audit_objects().await {
+        Ok(audit) if audit.is_sound() => {
+            println!(
+                "✅ re-hashed {} objects ({} bytes) — every one matches its name",
+                audit.checked, audit.bytes
+            );
+            0
+        }
+        Ok(audit) => {
+            eprintln!(
+                "\n❌ {} of {} objects do NOT hash to the name they are filed under:",
+                audit.corrupt.len(),
+                audit.checked
+            );
+            for (name, actual) in audit.corrupt.iter().take(20) {
+                eprintln!("    {name}\n      hashes to {actual}");
+            }
+            if audit.corrupt.len() > 20 {
+                eprintln!("    … and {} more", audit.corrupt.len() - 20);
+            }
+            eprintln!(
+                "\nDo not restore from this bundle. Importing it would be refused \
+                 object by object, and the reason these must never be forced in is \
+                 that a wrong-but-named object makes dedup serve the corruption to \
+                 every file that matches it."
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!("\n❌ could not read the objects: {e}");
+            1
+        }
     }
 }
 

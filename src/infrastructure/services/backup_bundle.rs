@@ -176,6 +176,24 @@ impl BundleLayout {
     }
 }
 
+/// What `audit_objects` found.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ObjectAudit {
+    /// Objects read and hashed.
+    pub checked: u64,
+    /// Their total size on disk.
+    pub bytes: u64,
+    /// `(name it is filed under, what its bytes actually hash to)` — every
+    /// one, not just the first.
+    pub corrupt: Vec<(String, String)>,
+}
+
+impl ObjectAudit {
+    pub fn is_sound(&self) -> bool {
+        self.corrupt.is_empty()
+    }
+}
+
 /// Creates a bundle, manifest last.
 ///
 /// The writer owns the ordering guarantee: the dump and the blobs go in first
@@ -294,6 +312,43 @@ impl BundleReader {
         Ok(())
     }
 
+    /// Re-hash every object against the name it is filed under.
+    ///
+    /// `preflight` COUNTS objects and hashes the dump; it never reads an
+    /// object's bytes. That gap is why a bundle could only be proven sound by
+    /// importing it, which means provisioning a database and a backend — so
+    /// the question "is this six-month-old bundle still good?" had no cheap
+    /// answer, and an operator found out during an incident.
+    ///
+    /// Each name IS a BLAKE3 content address, so the check needs nothing but
+    /// the bundle: read the object, hash it, compare. Returns every mismatch
+    /// rather than the first, because an operator deciding between two
+    /// bundles needs to know whether one object rotted or a thousand did.
+    pub async fn audit_objects(&self) -> Result<ObjectAudit> {
+        let blobs = self.layout().blobs();
+        let mut audit = ObjectAudit::default();
+        for entry in fs::read_dir(&blobs).map_err(|e| io_err(&blobs, &e))? {
+            let entry = entry.map_err(|e| io_err(&blobs, &e))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let actual =
+                crate::infrastructure::services::blob_handler::BlobHandler::hash_file(&path)
+                    .await
+                    .map_err(|e| io_err(&path, &e))?;
+            audit.checked += 1;
+            audit.bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if actual != name {
+                audit.corrupt.push((name.to_string(), actual));
+            }
+        }
+        Ok(audit)
+    }
+
     /// Objects directly under `blobs/`. Flat on purpose: the directory mirrors
     /// a content-addressed backend, so there is no hierarchy to walk.
     fn count_blobs(&self) -> Result<u64> {
@@ -385,6 +440,62 @@ mod tests {
             migration_head: 20_261_215_120_000,
             blob_format_max: BLOB_FORMAT_MAX,
         }
+    }
+
+    /// The gap `--deep` exists to close, stated as a test rather than as a
+    /// paragraph: a bundle with a ROTTED object passes every cheap check.
+    ///
+    /// `preflight` counts objects and hashes the dump, so an object whose
+    /// bytes changed in place — bit-rot, a bad disk, a truncated copy — leaves
+    /// the count and the dump untouched and sails through. The first half of
+    /// this test asserts that it DOES pass, which is the uncomfortable half
+    /// and the reason the second half has to exist.
+    #[tokio::test]
+    async fn a_rotted_object_passes_preflight_and_fails_the_audit() {
+        let tmp = TempDir::new().unwrap();
+        let content = b"the honest content".as_slice();
+        let name = blake3::hash(content).to_hex().to_string();
+
+        let writer = BundleWriter::create(tmp.path().join("bundle")).expect("create");
+        fs::write(writer.layout().dump(), b"-- dump --").expect("dump");
+        fs::write(writer.layout().blobs().join(&name), content).expect("object");
+        let mut m = manifest_for(tmp.path(), 1);
+        m.dump_sha256 = sha256_file(&writer.layout().dump()).expect("hash");
+        let layout = writer.finish(&m).expect("finish");
+
+        // Sound to begin with, by both measures.
+        let reader = BundleReader::open(&layout.dir).expect("open");
+        reader.preflight(&caps()).expect("a whole bundle must pass");
+        assert!(
+            reader.audit_objects().await.expect("audit").is_sound(),
+            "and its object must hash to its name"
+        );
+
+        // Rot it: same name, same count, same dump, different bytes.
+        fs::write(layout.blobs().join(&name), b"rotted in place").expect("rot");
+
+        let reader = BundleReader::open(&layout.dir).expect("open");
+        reader.preflight(&caps()).expect(
+            "THE POINT: the cheap checks still pass. The count is unchanged and \
+             the dump is untouched, so nothing short of reading the bytes can \
+             tell. A backup verified this way and no further is a backup whose \
+             soundness is discovered during an incident.",
+        );
+
+        let audit = reader.audit_objects().await.expect("audit");
+        assert!(
+            !audit.is_sound(),
+            "the audit must catch what preflight cannot"
+        );
+        assert_eq!(audit.checked, 1);
+        assert_eq!(audit.corrupt.len(), 1);
+        assert_eq!(audit.corrupt[0].0, name, "the name it is filed under");
+        assert_ne!(
+            audit.corrupt[0].1, name,
+            "and what it actually hashes to — reported rather than just a bool, \
+             because a one-bit flip and a truncated read have different \
+             signatures and send an operator to different places"
+        );
     }
 
     #[test]

@@ -189,7 +189,7 @@ it is additive, it has no on-disk format implications, and it removes an
 ambiguity from the manifest format that would otherwise need a format bump to
 fix later.
 
-## §1 — Bundle format + manifest **NOT STARTED**
+## §1 — Bundle format + manifest **SHIPPED**
 
 A backup is three things that must travel together, plus a fourth for the CI
 profile:
@@ -710,7 +710,27 @@ This is a job-registry feature rather than a backup one; implementing it edits
 every registration site and belongs beside
 [`job-registry.md`](../architecture/job-registry.md).
 
-## §3 — Restore + verification gate **NOT STARTED**
+## §3 — Restore + verification gate **SHIPPED (mode A)**
+
+`prepare` / `verify` / `promote`, the CLI, and `import_blobs` are built; the
+chain in `tests/backup/chain.sh` exercises all of them against a database that
+is WIPED between backup and restore. **Mode B — selective recovery — is not
+started**, and the table below is still the design for it.
+
+Two things the implementation taught, both recorded where they bite:
+
+- `verify` originally blessed a restore whose migrations had NOT applied. It
+  answered the blob question only, so a `pg_restore` that succeeded while the
+  migrate step failed came back "0 referenced, 0 missing, may be promoted", and
+  an operator following the printed instruction would have promoted a database
+  whose schema was never brought forward. `pending_migrations` closes it, and
+  it was found by running the binary rather than by reading it.
+- `put_blob` CONSUMES the file it is given — `rename(2)` into place, or
+  copy-and-delete across filesystems, or an outright delete when the target
+  exists. Importing straight from a bundle therefore ATE THE BACKUP as it
+  went, leaving neither a whole bundle nor a whole backend had it failed
+  halfway. The import stages a copy; `put_blob`'s doc comment now says so,
+  which it did not.
 
 ### Two restore modes, and only one of them is destructive
 
@@ -976,7 +996,20 @@ assumption that it is complete:
   [open question 4](#open-questions) — generating it for DR bundles too, so an
   operator's restore is verified the way CI's is.
 
-## §4 — CI fixture profile **NOT STARTED**
+## §4 — CI fixture profile **PARTLY SHIPPED**
+
+The profile, the scripts and the scenario exist — `tests/backup/backup.sh`,
+`restore.sh`, `chain.sh`, `tempbook1.hurl` and `validate-tempbook1.hurl`, with
+`playbook.vars` as the one source of truth for the names and passwords both
+hurl files depend on. What is NOT done is the part that makes it a FIXTURE:
+generating `tests/backup/playbook1/` and committing it, so a later binary
+restores a bundle an earlier one wrote.
+
+The expectations manifest sketched below is a later pass, deliberately. Writing
+the assertions by hand first says which checks are worth generating — and what
+each has to carry. `status` is the worked example: 404 and 403 are different
+answers (no Read grant must not admit the resource exists), and a generated
+check that only recorded "denied" would collapse them.
 
 The fixture is created once per released version, committed, and restored by
 every later version. CI iterates over **every** retained generation, so
