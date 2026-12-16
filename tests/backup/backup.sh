@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# tests/backup/backup.sh <book>
+#
+# Produce a bundle from the current test database.
+#
+#   tests/backup/backup.sh tempbook1    → a throwaway bundle under /tmp
+#   tests/backup/backup.sh playbook1    → into tests/backup/playbook1/, the
+#                                         committed fixture CI replays
+#
+# `tempbook*` is ephemeral: the backup→restore→validate chain creates it, uses
+# it and discards it. `playbook*` is committed and lives forever, which is what
+# makes it an upgrade-compatibility fixture — see
+# `docs/plan/backup-and-restore.md` § The dataset is permanent.
+#
+# Seeding is NOT this script's job. If `<book>.hurl` exists it is the seed, and
+# `tests/api/run.sh` drives it against a running server; this script only takes
+# the picture.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=guard.sh
+source "$HERE/guard.sh"
+
+BOOK="${1:-}"
+[ -n "$BOOK" ] || { echo "usage: tests/backup/backup.sh <book>   (e.g. playbook1)" >&2; exit 2; }
+backup_guard_db || exit 1
+
+cd "$REPO"
+
+# A committed fixture takes the CI profile: plain-format dump (reviewable in a
+# diff) with credential data excluded, because it is published permanently. A
+# tempbook takes the DR profile, so the chain test exercises what an operator
+# actually runs.
+case "$BOOK" in
+  playbook*)
+    DEST="$HERE/$BOOK"
+    PROFILE_FLAG="--fixture"
+    ;;
+  tempbook*)
+    DEST="$(mktemp -d "/tmp/enoiko-$BOOK.XXXXXX")"
+    PROFILE_FLAG=""
+    ;;
+  *)
+    echo "[backup] unknown book kind: $BOOK (expected playbook* or tempbook*)" >&2
+    exit 2
+    ;;
+esac
+
+if [ -d "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
+  echo "[backup] REFUSING: $DEST is not empty." >&2
+  echo "  A fixture generation is written once. Remove it deliberately if you" >&2
+  echo "  mean to re-record: rm -rf $DEST" >&2
+  exit 1
+fi
+mkdir -p "$DEST"
+
+# Build through the shared wrapper rather than telling the operator to do it
+# by hand: it streams to a fixed, tailable log and keeps the feature set
+# (`--features dev`) identical to every other harness, so switching between
+# them does not invalidate `target/` and force a full recompile.
+REPO_ROOT="$REPO"
+# shellcheck source=../common/cargo_build.sh
+source "$REPO/tests/common/cargo_build.sh"
+cargo_build_logged "Enoiko (debug)" --bin enoiko || { echo "[backup] build failed" >&2; exit 1; }
+BIN="$REPO/target/debug/enoiko"
+
+echo "[backup] database:    $DATABASE_URL"
+echo "[backup] destination: $DEST"
+# shellcheck disable=SC2086
+"$BIN" backup create --destination "$DEST" $PROFILE_FLAG
+
+BUNDLE="$(find "$DEST" -maxdepth 1 -type d -name 'backup-*' | head -1)"
+[ -n "$BUNDLE" ] || { echo "[backup] no bundle was produced" >&2; exit 1; }
+
+echo "[backup] bundle: $BUNDLE"
+
+# Hand the path to `restore.sh` rather than making it search.
+#
+# A tempbook lives under a `mktemp -d` name nobody can reconstruct, and the
+# obvious `find /tmp -maxdepth 1` does NOT find it: /tmp is a symlink to
+# /private/tmp on macOS and `find` will not cross it without `-L`. A pointer
+# file is deterministic on every platform.
+echo "$BUNDLE" > "$HERE/.$BOOK-bundle"

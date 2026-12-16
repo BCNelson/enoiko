@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# tests/backup/restore.sh <book> [--into <database>]
+#
+# Restore a book's bundle with the CURRENT binary and verify it.
+#
+#   tests/backup/restore.sh playbook1   → the upgrade-compatibility test: does
+#                                         a bundle written by an older release
+#                                         still restore under this build?
+#   tests/backup/restore.sh tempbook1   → the chain test's restore step
+#
+# Restores into a NEW database and stops. It never promotes and never touches
+# the database the bundle came from — the whole point of the green side.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+# shellcheck source=guard.sh
+source "$HERE/guard.sh"
+
+BOOK="${1:-}"
+[ -n "$BOOK" ] || { echo "usage: tests/backup/restore.sh <book> [--into <db>]" >&2; exit 2; }
+shift || true
+TARGET=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --into) TARGET="${2:-}"; shift 2 ;;
+    *) echo "[restore] unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+backup_guard_db || exit 1
+
+cd "$REPO"
+
+# A playbook is committed here; a tempbook left its path behind when it was
+# created, because its destination is a mktemp directory nobody can guess.
+# A playbook is committed at a known path; a tempbook left a pointer behind
+# when it was created, because its destination is a `mktemp -d` name.
+case "$BOOK" in
+  playbook*)
+    BUNDLE="$(find "$HERE/$BOOK" -maxdepth 1 -type d -name 'backup-*' 2>/dev/null | head -1)"
+    [ -n "$BUNDLE" ] || { echo "[restore] no committed bundle under $HERE/$BOOK" >&2; exit 1; }
+    ;;
+  tempbook*)
+    POINTER="$HERE/.$BOOK-bundle"
+    [ -f "$POINTER" ] || { echo "[restore] no $BOOK bundle recorded — run tests/backup/backup.sh $BOOK first" >&2; exit 1; }
+    BUNDLE="$(cat "$POINTER")"
+    [ -d "$BUNDLE" ] || { echo "[restore] $BOOK pointer is stale: $BUNDLE no longer exists" >&2; exit 1; }
+    ;;
+  *) echo "[restore] unknown book kind: $BOOK" >&2; exit 2 ;;
+esac
+SEARCH="$(dirname "$BUNDLE")"
+
+# A fresh name per run: these scripts share one server with everything else,
+# and a restore never writes into a database that already exists.
+[ -n "$TARGET" ] || TARGET="enoiko_${BOOK}_$(date +%s)_$$"
+
+# Build through the shared wrapper rather than telling the operator to do it
+# by hand: it streams to a fixed, tailable log and keeps the feature set
+# (`--features dev`) identical to every other harness, so switching between
+# them does not invalidate `target/` and force a full recompile.
+REPO_ROOT="$REPO"
+# shellcheck source=../common/cargo_build.sh
+source "$REPO/tests/common/cargo_build.sh"
+cargo_build_logged "Enoiko (debug)" --bin enoiko || { echo "[restore] build failed" >&2; exit 1; }
+BIN="$REPO/target/debug/enoiko"
+
+cleanup() {
+  # The green database is a test artifact. Dropped unless the caller asked to
+  # keep it for inspection, which is what a failing CI run wants.
+  if [ "${BACKUP_KEEP_GREEN:-0}" = "1" ]; then
+    echo "[restore] keeping $TARGET (BACKUP_KEEP_GREEN=1)"
+  else
+    psql "$BACKUP_ADMIN_URL" -q -c "DROP DATABASE IF EXISTS \"$TARGET\" WITH (FORCE)" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT
+
+echo "[restore] bundle:   $BUNDLE"
+echo "[restore] database: $TARGET"
+echo "[restore] binary:   $("$BIN" --version 2>/dev/null | head -1)"
+
+"$BIN" backup restore --bundle "$BUNDLE" --database "$TARGET"
+"$BIN" backup verify  --bundle "$BUNDLE" --database "$TARGET"
+
+echo "[restore] ✅ $BOOK restores and verifies under this build"
+# Hand the name onward so a validate step can point a server at it.
+echo "$TARGET" > "$SEARCH/.last-restore"

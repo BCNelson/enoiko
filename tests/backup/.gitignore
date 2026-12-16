@@ -1,0 +1,4 @@
+# Pointers `backup.sh` leaves for `restore.sh`, and the green-database
+# name `restore.sh` leaves for a validate step. Run state, not source.
+.*-bundle
+.last-restore
