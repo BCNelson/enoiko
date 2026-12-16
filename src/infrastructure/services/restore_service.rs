@@ -215,12 +215,27 @@ pub struct VerifyReport {
     pub orphaned: u64,
     /// Blob rows the restored database holds.
     pub referenced: u64,
+    /// Migrations this binary knows that the restored database has NOT
+    /// applied.
+    ///
+    /// Non-zero means the restore did not FINISH: `pg_restore` can succeed
+    /// while the migrate step fails, leaving a database whose schema was
+    /// never brought forward. Found by running the real thing — `verify`
+    /// answered only the blob question, so it blessed exactly that database
+    /// with "0 referenced, 0 missing, may be promoted", and an operator
+    /// following the printed instruction would have promoted it.
+    pub pending_migrations: u64,
 }
 
 impl VerifyReport {
     /// May this restore be promoted?
+    ///
+    /// Two independent conditions, because they fail independently: nothing
+    /// the database references may be absent from the bundle, AND the schema
+    /// must be fully brought forward. A database with no blobs passes the
+    /// first VACUOUSLY, which is how the second came to exist.
     pub fn promotable(&self) -> bool {
-        self.missing.is_empty()
+        self.missing.is_empty() && self.pending_migrations == 0
     }
 }
 
@@ -290,6 +305,18 @@ impl RestoreService {
                 break;
             }
         }
+        // Has the schema actually been brought forward? `pg_restore` can
+        // succeed while the migrate step fails, and the blob question cannot
+        // see the difference — least of all on a database with no blobs.
+        let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations")
+            .fetch_all(&green)
+            .await
+            .unwrap_or_default();
+        let pending = sqlx::migrate!()
+            .iter()
+            .filter(|m| !applied.contains(&m.version))
+            .count() as u64;
+
         green.close().await;
 
         // Orphans: objects present with no row. Counted, never fatal.
@@ -308,6 +335,7 @@ impl RestoreService {
             orphaned: present.saturating_sub(referenced.saturating_sub(missing.len() as u64)),
             missing,
             referenced,
+            pending_migrations: pending,
         })
     }
 
@@ -321,9 +349,24 @@ impl RestoreService {
     /// call rather than the tail of `prepare`: the decision belongs after the
     /// evidence. An operator promotes something they have already seen pass.
     pub fn promote(&self, report: &VerifyReport, target_database: &str) -> Result<(), DomainError> {
-        if !report.promotable() {
+        // Two refusals, each naming its own cause. "Not promotable" alone
+        // would send an operator looking for missing blobs when the real
+        // problem is an unfinished restore, and those have different remedies.
+        if report.pending_migrations > 0 {
             return Err(DomainError::validation_error(format!(
-                "refusing to promote `{target_database}`: {} blob(s) the restored database                  references are absent from the bundle — examples: {}. That is data loss, not                  regenerable state. The green database is left in place for inspection.",
+                "refusing to promote `{target_database}`: {} migration(s) have not been \
+                 applied to it. The dump was restored but its schema was never brought \
+                 forward, which is an UNFINISHED restore rather than an incoherent one. \
+                 Re-run the restore and read its error; the green database is left in \
+                 place for inspection.",
+                report.pending_migrations
+            )));
+        }
+        if !report.missing.is_empty() {
+            return Err(DomainError::validation_error(format!(
+                "refusing to promote `{target_database}`: {} blob(s) the restored database \
+                 references are absent from the bundle — examples: {}. That is data loss, \
+                 not regenerable state. The green database is left in place for inspection.",
                 report.missing.len(),
                 report.missing.join(", ")
             )));
@@ -362,6 +405,7 @@ mod tests {
             missing: vec![],
             orphaned: 7,
             referenced: 100,
+            pending_migrations: 0,
         };
         assert!(clean.promotable(), "orphans are reclaimable, not fatal");
         assert!(svc.promote(&clean, "green").is_ok());
@@ -370,12 +414,40 @@ mod tests {
             missing: vec!["abc123".to_string()],
             orphaned: 0,
             referenced: 100,
+            pending_migrations: 0,
         };
         assert!(!lossy.promotable());
         let err = svc.promote(&lossy, "green").expect_err("must refuse");
         assert!(
             err.to_string().contains("data loss") && err.to_string().contains("abc123"),
             "the refusal must say it is data loss and name an example: {err}"
+        );
+    }
+
+    /// The bug a real run found. `pg_restore` succeeded, the migrate step
+    /// failed, and `verify` answered only the blob question — "0 referenced,
+    /// 0 missing" — so it declared an UNFINISHED restore promotable, and the
+    /// CLI printed "may be promoted" over the top of a failed restore.
+    ///
+    /// An empty database passes the blob check vacuously, which is exactly
+    /// why the schema condition is independent rather than a refinement.
+    #[test]
+    fn an_unfinished_restore_is_not_promotable_however_clean_its_blobs_look() {
+        let svc = RestoreService::new("postgres://u:p@localhost:5432/postgres".to_string());
+        let unfinished = VerifyReport {
+            missing: vec![],
+            orphaned: 0,
+            referenced: 0,
+            pending_migrations: 12,
+        };
+        assert!(
+            !unfinished.promotable(),
+            "no blobs missing is not the same as a finished restore"
+        );
+        let err = svc.promote(&unfinished, "green").expect_err("must refuse");
+        assert!(
+            err.to_string().contains("UNFINISHED") && err.to_string().contains("12 migration"),
+            "the refusal must name the real cause rather than a blob problem: {err}"
         );
     }
 
