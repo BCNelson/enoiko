@@ -453,9 +453,7 @@ mod integration_tests {
         );
         // Make sure the table is absent for this assertion, whatever another
         // test left behind.
-        let _ = sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations")
-            .execute(pool.as_ref())
-            .await;
+        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
 
         let dir = TempDir::new().unwrap();
         let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
@@ -493,33 +491,7 @@ mod integration_tests {
                 .await
                 .expect("connect to test DB — run tests/common/spawn-db.sh first"),
         );
-        // Stand in for what `sqlx::migrate!().run()` creates at server boot.
-        // The harness provisions with psql, so without this the run hits the
-        // refusal above — which is correct behaviour, and exactly why the
-        // success path has to arrange the history it is describing.
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
-                 version BIGINT PRIMARY KEY,
-                 description TEXT NOT NULL,
-                 installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
-                 success BOOLEAN NOT NULL,
-                 checksum BYTEA NOT NULL,
-                 execution_time BIGINT NOT NULL
-             )",
-        )
-        .execute(pool.as_ref())
-        .await
-        .expect("create migrations table");
-        sqlx::query(
-            "INSERT INTO _sqlx_migrations
-                 (version, description, success, checksum, execution_time)
-             VALUES ($1, 'harness', true, '\\x00', 0)
-             ON CONFLICT (version) DO NOTHING",
-        )
-        .bind(20_261_215_120_000_i64)
-        .execute(pool.as_ref())
-        .await
-        .expect("record a head");
+        crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
 
         let dir = TempDir::new().unwrap();
         let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
@@ -579,9 +551,7 @@ mod integration_tests {
 
         // Leave the shared database as it was found: the sibling test asserts
         // the table is ABSENT, and these two run in one binary.
-        let _ = sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations")
-            .execute(pool.as_ref())
-            .await;
+        crate::integration_test_support::clear_migration_history(pool.as_ref()).await;
     }
 
     /// The failure path releases too — a backup that cannot finish must not

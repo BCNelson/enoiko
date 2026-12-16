@@ -65,3 +65,49 @@ pub async fn ensure_clean_test_db(pool: &PgPool) {
         })
         .await;
 }
+
+/// Seed `_sqlx_migrations` exactly as a booted server would.
+///
+/// The harness applies migrations with psql, so the table does not exist.
+/// Both the versions AND the checksums come from the embedded migrator: a
+/// synthetic single row makes sqlx re-run the initial schema against a
+/// database that already has it, and a synthetic checksum fails sqlx's
+/// validation of applied migrations.
+pub async fn seed_migration_history(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+             version BIGINT PRIMARY KEY,
+             description TEXT NOT NULL,
+             installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+             success BOOLEAN NOT NULL,
+             checksum BYTEA NOT NULL,
+             execution_time BIGINT NOT NULL
+         )",
+    )
+    .execute(pool)
+    .await
+    .expect("create _sqlx_migrations");
+
+    for m in sqlx::migrate!().iter() {
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations
+                 (version, description, success, checksum, execution_time)
+             VALUES ($1, $2, true, $3, 0)
+             ON CONFLICT (version) DO NOTHING",
+        )
+        .bind(m.version)
+        .bind(m.description.as_ref())
+        .bind(m.checksum.as_ref())
+        .execute(pool)
+        .await
+        .expect("record a migration");
+    }
+}
+
+/// Drop it again — the sibling tests assert its ABSENCE, and they share a
+/// database.
+pub async fn clear_migration_history(pool: &sqlx::PgPool) {
+    let _ = sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations")
+        .execute(pool)
+        .await;
+}

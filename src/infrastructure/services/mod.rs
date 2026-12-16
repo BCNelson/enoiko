@@ -75,6 +75,7 @@ pub mod pg_acl_engine;
 #[cfg(feature = "plugins")]
 pub mod plugins;
 pub mod recent_recording_hook;
+pub mod restore_service;
 pub mod retry_blob_backend;
 pub mod rt_ticket_store;
 pub mod s3_blob_backend;
