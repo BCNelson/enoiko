@@ -35,6 +35,9 @@ backup_guard_db || exit 1
 
 # A storage root of its own, so the seeded instance's blobs cannot be confused
 # with the restored instance's — the whole point of step 3.
+# Declared before the trap is armed: `cleanup` reads `rc` to decide whether to
+# keep the evidence, and an early exit would otherwise hit `set -u`.
+rc=1
 SEED_STORAGE="$(mktemp -d /tmp/enoiko-chain-seed.XXXXXX)"
 GREEN_STORAGE="$(mktemp -d /tmp/enoiko-chain-green.XXXXXX)"
 
@@ -44,11 +47,29 @@ cleanup() {
   # The chain tells `restore.sh` to KEEP the green database — it has to, since
   # step 4 boots against it and `restore.sh` would otherwise drop it on its own
   # exit. Which makes dropping it this script's job.
-  if [ "${CHAIN_KEEP_GREEN:-0}" = "1" ]; then
-    echo "[chain] keeping ${GREEN_DB:-<none>} (CHAIN_KEEP_GREEN=1)"
-  elif [ -n "${GREEN_DB:-}" ]; then
-    psql "$BACKUP_ADMIN_URL" -q \
-      -c "DROP DATABASE IF EXISTS \"$GREEN_DB\" WITH (FORCE)" >/dev/null 2>&1 || true
+  #
+  # Same for the BUNDLE: `backup.sh` puts a tempbook under `mktemp -d` and
+  # deliberately leaves it, because a bundle has to outlive the script that
+  # wrote it for `restore.sh` to be runnable on its own. Nobody then owned it,
+  # so every chain run leaked one — 12 directories and 4.4 MB had piled up in
+  # /tmp before this was noticed. The chain drives the whole lifecycle, so the
+  # chain cleans up after it.
+  #
+  # Kept on FAILURE, and on CHAIN_KEEP_GREEN=1, for the same reason the green
+  # database is: a failed round trip is worth examining, and the bundle is half
+  # the evidence. `backup check --bundle <dir> --deep` is what to run on it.
+  if [ "${CHAIN_KEEP_GREEN:-0}" = "1" ] || [ "${rc:-1}" -ne 0 ]; then
+    [ -n "${GREEN_DB:-}" ] && echo "[chain] keeping database $GREEN_DB"
+    [ -n "${BUNDLE:-}" ] && echo "[chain] keeping bundle   $BUNDLE"
+  else
+    [ -n "${GREEN_DB:-}" ] && psql "$BACKUP_ADMIN_URL" -q \
+      -c "DROP DATABASE IF EXISTS \"$GREEN_DB\" WITH (FORCE)" >/dev/null 2>&1
+    # The pointer goes with it: `restore.sh` reports a stale pointer clearly,
+    # but a pointer to a directory that is gone is still worse than no pointer.
+    if [ -n "${BUNDLE:-}" ]; then
+      rm -rf "$(dirname "$BUNDLE")"
+      rm -f "$HERE/.tempbook1-bundle"
+    fi
   fi
   rm -rf "$SEED_STORAGE" "$GREEN_STORAGE"
 }
