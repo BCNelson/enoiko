@@ -47,8 +47,14 @@ case "$BOOK" in
     ;;
 esac
 
-if [ -d "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
-  echo "[backup] REFUSING: $DEST is not empty." >&2
+# "Already used" means a BUNDLE is there, not that the directory has anything
+# in it. A committed fixture's directory also holds a `README.md` that
+# deliberately outlives a re-record, and refusing on that made it impossible to
+# re-record without deleting the documentation too — which is exactly what
+# happened, twice.
+if [ -f "$DEST/manifest.json" ] || [ -f "$DEST/dump.sql" ] || [ -d "$DEST/blobs" ] \
+  || [ -n "$(find "$DEST" -maxdepth 1 -type d -name 'backup-*' 2>/dev/null | head -1)" ]; then
+  echo "[backup] REFUSING: $DEST already holds a bundle." >&2
   echo "  A fixture generation is written once. Remove it deliberately if you" >&2
   echo "  mean to re-record: rm -rf $DEST" >&2
   exit 1

@@ -37,8 +37,14 @@ esac
 source "$HERE/lib.sh"
 backup_guard_db || exit 1
 
-if [ -d "$HERE/$BOOK" ] && [ -n "$(ls -A "$HERE/$BOOK" 2>/dev/null)" ]; then
-  echo "[record] $HERE/$BOOK already exists and is not empty." >&2
+# "Already recorded" means the BUNDLE is there, not that the directory has
+# anything in it. `README.md` is documentation that deliberately outlives a
+# re-record — the bundle's own files are what must not be silently replaced —
+# and treating it as a recording made the refusal fire on a directory holding
+# nothing but a readme.
+if [ -f "$HERE/$BOOK/manifest.json" ] || [ -f "$HERE/$BOOK/dump.sql" ] \
+  || [ -d "$HERE/$BOOK/blobs" ]; then
+  echo "[record] $HERE/$BOOK already holds a bundle." >&2
   echo "[record] Re-recording is deliberate: remove it first, and say in the" >&2
   echo "[record] commit why the old generation no longer serves." >&2
   exit 1
