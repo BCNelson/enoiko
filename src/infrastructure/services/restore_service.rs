@@ -611,6 +611,7 @@ mod tests {
             blob_bytes_measured: objects.len() as u64,
             blob_logical_bytes: 0,
             blob_referenced_count: objects.len() as u64,
+            blob_hash_sum: None,
             blob_format_max: 1,
             dump_sha256: String::new(),
             window_start: chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap(),

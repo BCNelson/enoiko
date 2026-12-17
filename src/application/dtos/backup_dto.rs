@@ -160,6 +160,28 @@ pub struct BundleManifest {
     /// the gap is how a short copy is detected before a restore rather than at
     /// first read.
     pub blob_referenced_count: u64,
+    /// Additive checksum over the hashes of the blobs the dump references:
+    /// their 256-bit sum, modulo 2^256, hex-encoded.
+    ///
+    /// `blob_referenced_count` proves the SIZE of that set; this proves the
+    /// set itself, for the same 32 bytes whatever the corpus. A bundle where
+    /// one chunk is referenced twice while another is absent has a matching
+    /// count and a broken reference graph, and nothing at rest noticed before
+    /// this field.
+    ///
+    /// Addition and not XOR deliberately — XOR cancels duplicates, which is
+    /// exactly the case above. See `infrastructure::services::hash_sum`.
+    ///
+    /// A CHECKSUM, not a commitment: it is not collision-resistant against
+    /// someone who wants a collision, and anyone able to rewrite a bundle's
+    /// objects can rewrite this beside them. Tamper-evidence is the operator
+    /// signing the archive, which is theirs to do and deliberately not ours.
+    ///
+    /// `None` on bundles written before this landed. Absent means "the set is
+    /// not verifiable", never "the set is broken" — older bundles must stay
+    /// restorable, which is the property `playbook1` exists to test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_hash_sum: Option<String>,
     /// Highest OXCPT body format present. An independent gate from
     /// `migration_head`, because blob readability is not a schema question —
     /// a format change with no migration would otherwise slip through and
@@ -357,6 +379,7 @@ mod tests {
             blob_bytes_measured: 10,
             blob_logical_bytes: 3600,
             blob_referenced_count: 10,
+            blob_hash_sum: None,
             blob_format_max: 1,
             dump_sha256: "0".repeat(64),
             // Fixed, not `Utc::now()`: two calls to this helper must produce

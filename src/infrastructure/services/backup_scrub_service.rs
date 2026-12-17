@@ -39,6 +39,7 @@
 //! | `bundle_unreadable` | `data_loss` | the manifest cannot be read or parsed — the bundle cannot describe itself |
 //! | `bundle_incomplete` | `inconsistent` | a dump and blobs but NO manifest: an interrupted backup, not a corrupt one. The write order makes that distinction, and the two send an operator to different places |
 //! | `bundle_blob_count_mismatch` | `inconsistent` | fewer objects than the manifest claims — a copy that did not finish |
+//! | `bundle_blob_set_mismatch` | `data_loss` | the objects present are not the set the dump references: `blob_hash_sum` disagrees. The count can agree while this does not — one chunk referenced twice, another absent |
 //!
 //! # Resumability
 //!
@@ -176,6 +177,38 @@ impl BackupScrubService {
                 severity,
                 detail: json!({ "bundle": name, "error": e.to_string() }),
             });
+        }
+
+        // The reference SET, from filenames alone — cheap enough to belong in
+        // the structural pass, and the only check that sees one chunk
+        // referenced twice while another is absent.
+        match reader.verify_hash_sum() {
+            Ok(Some(verdict)) if !verdict.matches => {
+                out.push(ScrubFinding {
+                    kind: "bundle_blob_set_mismatch",
+                    severity: "data_loss",
+                    detail: json!({
+                        "bundle": name,
+                        "expected": verdict.expected,
+                        "actual": verdict.actual,
+                        "objects_counted": verdict.counted,
+                        "objects_unnamed": verdict.unnamed,
+                    }),
+                });
+            }
+            // `None` is a bundle written before the field existed: the set is
+            // not verifiable, which is not the same as broken.
+            Ok(_) => {}
+            Err(e) => {
+                out.push(ScrubFinding {
+                    kind: "bundle_unreadable",
+                    severity: "data_loss",
+                    detail: json!({
+                        "bundle": name,
+                        "error": format!("checking the blob set: {e}"),
+                    }),
+                });
+            }
         }
 
         if !deep {
@@ -405,6 +438,22 @@ mod tests {
     /// ones are written — through `object_path`, so these fixtures exercise
     /// the shipped layout rather than one the reader merely tolerates.
     fn bundle_with(root: &Path, name: &str, objects: &[(&str, &[u8])]) -> PathBuf {
+        // The honest case: the sum covers exactly the objects written.
+        let mut sum = crate::infrastructure::services::hash_sum::HashSum::new();
+        for (object, _) in objects {
+            sum.add_hex(object);
+        }
+        bundle_with_sum(root, name, objects, Some(sum.to_hex()))
+    }
+
+    /// Same, with the manifest's `blob_hash_sum` chosen by the caller — which
+    /// is how a bundle whose directory disagrees with its manifest gets built.
+    fn bundle_with_sum(
+        root: &Path,
+        name: &str,
+        objects: &[(&str, &[u8])],
+        hash_sum: Option<String>,
+    ) -> PathBuf {
         let writer = BundleWriter::create(root.join(name)).expect("create");
         std::fs::write(writer.layout().dump(), b"-- dump --").expect("dump");
         for (object, bytes) in objects {
@@ -425,6 +474,7 @@ mod tests {
             blob_bytes_measured: objects.len() as u64,
             blob_logical_bytes: 0,
             blob_referenced_count: objects.len() as u64,
+            blob_hash_sum: hash_sum,
             blob_format_max: 1,
             dump_sha256: sha256_file(&writer.layout().dump()).expect("hash"),
             window_start: chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap(),
@@ -526,6 +576,81 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].kind, "bundle_incomplete");
         assert_eq!(found[0].severity, "inconsistent");
+    }
+
+    /// THE case `blob_referenced_count` cannot see, and the reason
+    /// `blob_hash_sum` exists.
+    ///
+    /// The bundle holds the right NUMBER of objects and every one of them
+    /// hashes to its own name, so `preflight` is satisfied and `--deep` finds
+    /// nothing. But one of the objects the dump references was never copied,
+    /// and a different one is there in its place — a substitution, which is
+    /// what "one chunk referenced twice while another is absent" looks like
+    /// from the directory's side.
+    ///
+    /// Ed's question. Before the sum, nothing at rest reported this.
+    #[tokio::test]
+    async fn a_substituted_object_is_caught_though_the_count_agrees() {
+        let tmp = TempDir::new().unwrap();
+        let present = b"the object that IS here".as_slice();
+        let referenced = b"the object the dump actually references".as_slice();
+
+        // The manifest's sum is taken over what the dump REFERENCES, so build
+        // it from `referenced` — while the directory holds `present`.
+        let mut expected = crate::infrastructure::services::hash_sum::HashSum::new();
+        expected.add_hex(&hash_of(referenced));
+
+        let bundle = bundle_with_sum(
+            tmp.path(),
+            "backup-substituted",
+            &[(hash_of(present).as_str(), present)],
+            Some(expected.to_hex()),
+        );
+
+        // Both of the older checks pass, which is the point.
+        let reader =
+            crate::infrastructure::services::backup_bundle::BundleReader::open(&bundle).unwrap();
+        reader
+            .preflight(&crate::application::dtos::backup_dto::RestoreCapabilities::current())
+            .expect("the COUNT agrees — one object, one referenced");
+        assert!(
+            reader.audit_objects().await.unwrap().is_sound(),
+            "and the object present hashes to its own name, so deep is quiet"
+        );
+
+        // The sum is what notices.
+        let found = BackupScrubService::inspect(&bundle, true).await;
+        let set = found
+            .iter()
+            .find(|f| f.kind == "bundle_blob_set_mismatch")
+            .unwrap_or_else(|| panic!("expected a set mismatch, got {found:?}"));
+        assert_eq!(set.severity, "data_loss");
+        assert_ne!(
+            set.detail["expected"], set.detail["actual"],
+            "both sums are reported so an operator can compare against a \
+             sibling generation and tell which bundle is the odd one out"
+        );
+    }
+
+    /// A bundle written before the field existed is not verifiable, and that
+    /// is NOT a finding. Older bundles must stay restorable — the property
+    /// `playbook1` exists to test.
+    #[tokio::test]
+    async fn an_older_bundle_without_the_sum_is_not_a_finding() {
+        let tmp = TempDir::new().unwrap();
+        let content = b"honest bytes".as_slice();
+        let bundle = bundle_with_sum(
+            tmp.path(),
+            "backup-older",
+            &[(hash_of(content).as_str(), content)],
+            None,
+        );
+
+        let found = BackupScrubService::inspect(&bundle, true).await;
+        assert!(
+            found.is_empty(),
+            "absent means not verifiable, never broken: {found:?}"
+        );
     }
 
     /// A dump whose bytes changed under the manifest is `data_loss` too — the

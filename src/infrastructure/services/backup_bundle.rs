@@ -360,6 +360,23 @@ fn is_already_compressed(dump: &Path) -> Result<bool> {
     }
 }
 
+/// What `verify_hash_sum` concluded.
+///
+/// Carries both sums rather than a bool, for the same reason `audit_objects`
+/// reports what an object hashes to: "the set differs" sends an operator
+/// nowhere, while two values they can compare against a sibling generation
+/// tells them whether this bundle or the other one is the odd on out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashSumVerdict {
+    pub matches: bool,
+    pub expected: String,
+    pub actual: String,
+    /// Objects that contributed to the sum.
+    pub counted: u64,
+    /// Files in `blobs/` whose names are not hashes, so they could not.
+    pub unnamed: u64,
+}
+
 /// What `audit_objects` found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ObjectAudit {
@@ -496,6 +513,49 @@ impl BundleReader {
         Ok(())
     }
 
+    /// Does the set of objects present match the set the manifest says the
+    /// dump references?
+    ///
+    /// Cheap: it reads FILENAMES, not bytes — each name is already the
+    /// object's hash — so this runs in the structural pass beside the count,
+    /// not in `--deep`. Which matters, because the failure it catches is the
+    /// one a count cannot see: one chunk referenced twice while another is
+    /// absent leaves `blob_referenced_count` satisfied and the reference graph
+    /// broken.
+    ///
+    /// `Ok(None)` when the manifest predates the field. Absent means "not
+    /// verifiable", never "broken" — an older bundle must stay restorable.
+    pub fn verify_hash_sum(&self) -> Result<Option<HashSumVerdict>> {
+        let Some(expected) = self.manifest().blob_hash_sum.as_deref() else {
+            return Ok(None);
+        };
+
+        let mut actual = crate::infrastructure::services::hash_sum::HashSum::new();
+        let mut counted = 0u64;
+        let mut unnamed = 0u64;
+        for shard in self.shards()? {
+            for (hash, _) in self.objects_in(&shard)? {
+                if actual.add_hex(&hash) {
+                    counted += 1;
+                } else {
+                    // A file in `blobs/` whose name is not a hash. Counted
+                    // separately rather than silently skipped: it cannot
+                    // contribute to the sum, and a bundle holding one is worth
+                    // a word even though it is not itself corruption.
+                    unnamed += 1;
+                }
+            }
+        }
+
+        Ok(Some(HashSumVerdict {
+            matches: actual.to_hex() == expected,
+            expected: expected.to_string(),
+            actual: actual.to_hex(),
+            counted,
+            unnamed,
+        }))
+    }
+
     /// Re-hash every object against the name it is filed under.
     ///
     /// `preflight` COUNTS objects and hashes the dump; it never reads an
@@ -617,6 +677,7 @@ mod tests {
             blob_bytes_measured: blob_count,
             blob_logical_bytes: 0,
             blob_referenced_count: blob_count,
+            blob_hash_sum: None,
             blob_format_max: 1,
             dump_sha256: String::new(),
             window_start: chrono::DateTime::from_timestamp(1_765_000_000, 0).unwrap(),

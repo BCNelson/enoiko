@@ -1441,10 +1441,12 @@ is now the main reason to do §5 next.
   a custom-format archive PARSES is a second signal and still open.
   `backup_scrub_service::dump_parse_checkable` records which formats could
   carry it, so the gap is greppable.
-- **It needs the key.** A scrub runs where plaintext can be read, so a backup
-  host holding only ciphertext cannot participate unless the manifest carries
-  stored-form digests — [open question 5](#open-questions), now with a second
-  reason to answer yes.
+- ~~**It needs the key.**~~ **Wrong as written, corrected 2026-12-18.** A
+  bundle's objects are PLAINTEXT even when the source backend is encrypted:
+  `EncryptedBlobBackend::local_blob_path` returns `None`, so `copy_blobs` reads
+  through `get_blob_stream`, which decrypts. The scrub needs no key. Only a
+  bundle encrypted by an operator tool (`age`, `restic` — whose own tool
+  scrubs it) or a future `BundleEncryption` other than `None` would.
 - **It is not a `*_consistency` job on purpose.** `ConsistencyBatch` enrols
   every job whose name ends that way, and the batch is for the live pair on a
   weekly cadence; enrolling a full-corpus read would quietly turn the weekly
@@ -1868,14 +1870,92 @@ kind.
 4. **Should `expected.json` be generated for the DR profile too?** It costs
    little and would make every operator backup self-verifying on restore, not
    just the CI ones.
-5. **Does the manifest carry a digest of each blob's STORED form?** New, from
-   the § Three properties correction. Plaintext verification needs the key
-   (decided), so a backup host that holds only ciphertext can prove nothing
-   about content — but a stored-form digest would still let it detect bit-rot
-   without any key at all, for 32 bytes per blob (~320 MB on a 10M-blob
-   instance, which is why it is a question and not an obvious yes). A Merkle
-   root over the sorted blob list is the cheap middle: one digest proves the set
-   is intact, at the cost of not naming *which* blob rotted.
+5. ~~**Does the manifest carry a digest of each blob's STORED form?**~~
+   **CLOSED 2026-12-18 — no per-blob digest; one ADDITIVE checksum over the
+   referenced hashes.** `blob_hash_sum`: the 256-bit sum of every referenced
+   blob hash, modulo 2^256.
+
+   The question's original motivation was keyless bit-rot detection on a
+   ciphertext-only backup host. That motivation turned out to be **weak**: a
+   bundle's objects are PLAINTEXT even when the source backend is encrypted at
+   rest, because `EncryptedBlobBackend::local_blob_path` returns `None` and
+   `copy_blobs` therefore reads through `get_blob_stream`, which decrypts. The
+   scrub needs no key today; only a future `BundleEncryption` other than `None`
+   would change that.
+
+   What answered it instead was a different gap, found while writing §6: the
+   scrub verifies the **count** of referenced blobs (`blob_count >=
+   blob_referenced_count`), not the **set**. A bundle where one chunk is
+   referenced twice while another is absent has matching totals and a broken
+   reference graph, and nothing at rest notices.
+
+   **It has a name.** This is *MSet-Add-Hash* (Clarke et al., 2003) with the
+   identity as the inner hash — the elements are already BLAKE3 digests, so
+   hashing them again buys nothing. Worth knowing so nobody re-derives the
+   analysis, and so the one real weakness below is read as "known trade-off"
+   rather than "oversight".
+
+   | | order-invariant | keeps duplicates | streaming | size | adversary-resistant |
+   |---|---|---|---|---|---|
+   | **sum mod 2^256** | yes | yes | yes, O(1) | 32 B | **no** |
+   | XOR | yes | **no — cancels** | yes | 32 B | no |
+   | Merkle root over the sorted list | yes, after sorting | yes | **no** | 32 B | yes |
+   | keyed `sum BLAKE3(key \|\| h)` | yes | yes | yes | 32 B | yes, with a secret |
+
+   Order-invariance is the property that decides it, and it is not a
+   convenience: `copy_blobs` pages by hash and a verifier walks 256 shard
+   directories, so NEITHER side produces a sorted sequence. A Merkle root would
+   mean buffering every hash or holding a tree, to buy resistance against an
+   attacker who can rewrite the manifest beside the objects anyway.
+
+   An UNKEYED inner hash would not add resistance either — an attacker able to
+   choose content can compute that hash too. Only a secret or a signature
+   would, and signing the archive is the operator's job, deliberately not ours.
+
+   **Addition, not XOR, and not a Merkle root.**
+
+   - XOR is the obvious order-independent aggregate and is wrong here: it
+     CANCELS duplicates, so the same hash twice vanishes — blinding exactly the
+     double-reference case this is for.
+   - Modular addition keeps multiplicity (`2 x h`), needs no ordering, and is
+     **incremental**: `copy_blobs` accumulates as it streams. A Merkle root
+     would need the hashes sorted — millions of them — or a tree held in
+     memory.
+   - 32 bytes in the manifest, against ~320 MB for per-blob digests at 10M
+     blobs.
+
+   **It is a checksum, not a commitment.** An additive aggregate is not
+   collision-resistant against a deliberate attacker: a different multiset with
+   the same sum can be constructed. That is acceptable because the threat model
+   here is bit-rot and an interrupted copy, and anyone able to rewrite the
+   objects can rewrite the manifest beside them. Stated so nobody later mistakes
+   it for tamper-evidence — that is what signing the manifest would be for, and
+   it is not this.
+
+   **It names nothing.** A mismatch says the set differs, not which element —
+   which costs little, because the scrub reads the directory and can diff it
+   against the dump's references once it knows they disagree.
+
+   The field is **optional**: a bundle written before this lands has no sum, and
+   absent means "set not verifiable" rather than "set broken". That keeps older
+   bundles restorable, which is the property `playbook1` exists to test.
+
+   **The rejected alternative: parse the dump.** A plain dump contains
+   `COPY storage.chunk_manifests (file_hash, chunk_hashes, …)`, so the
+   referenced hashes could be read straight out of it with no new field at all.
+   Rejected 2026-12-18, for three reasons in increasing order of weight:
+
+   - it is pg_dump's text format, not ours — array quoting, `\N`, escaping —
+     and the column ORDER comes from the table definition, so any migration
+     that adds a column shifts every field index;
+   - it works only for the CI fixture. A DR dump is `pg_dump -F c`, binary with
+     no `COPY` text to read, so the check would exist exactly where it matters
+     least;
+   - it couples the scrub to the database schema at parse level, which is the
+     coupling the manifest exists to remove. § The manifest is what makes it a
+     bundle: without it you have two artifacts and a hope — and a reader that
+     has to understand `storage.chunk_manifests` to check a bundle has the hope
+     back.
 6. **Does selective recovery (Mode B) ship as a tool, or as a runbook?** The
    blob half is trivial and the temp-schema pivot is mechanical, but ref-count
    accounting, grant context, path collisions and chunk manifests all have to

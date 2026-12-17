@@ -45,6 +45,20 @@ fixture wants the opposite: the version is already in the manifest, git holds
 the history, and a path that changes on every re-record breaks every reference
 to it and makes the diff read as a full rewrite. `record.sh` flattens it.
 
+## It has no `blob_hash_sum`, and that is worth keeping
+
+This bundle was recorded before the manifest carried
+`blob_hash_sum` (the additive checksum over the referenced blob hashes), so it
+has none. `backup check` says so — *"this bundle predates `blob_hash_sum`, so
+the object SET cannot be checked"* — and the scrub treats absent as **not
+verifiable**, never as broken.
+
+That makes it the only thing in the repo exercising the older-bundle path, and
+it exercises it on every CI run. A re-record would silently take that away. If
+you re-record for another reason, consider adding `playbook2` WITH a sum and
+keeping this one, so both paths stay covered — the whole point of this
+directory is that old bundles keep restoring.
+
 ## Re-recording
 
 ```bash

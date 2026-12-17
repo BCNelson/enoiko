@@ -159,6 +159,7 @@ impl BackupService {
             blob_bytes_measured: copied.stored_measured,
             blob_logical_bytes: copied.logical_bytes,
             blob_referenced_count: copied.referenced,
+            blob_hash_sum: Some(copied.hash_sum.to_hex()),
             blob_format_max: BLOB_FORMAT_MAX,
             dump_sha256,
             window_start: started_at,
@@ -288,6 +289,11 @@ impl BackupService {
 
             for (hash, size, stored) in rows {
                 tally.referenced += 1;
+                // Accumulate here — over what the DUMP references, not over
+                // what was copied. The two differ exactly when a copy falls
+                // short, and the point of the checksum is that a verifier can
+                // tell.
+                tally.hash_sum.add_hex(&hash);
                 tally.logical_bytes += size.max(0) as u64;
                 if let Some(s) = stored {
                     tally.stored_bytes += s.max(0) as u64;
@@ -446,6 +452,11 @@ impl BackupService {
 struct CopyTally {
     /// Blob rows the dump references.
     referenced: u64,
+    /// Additive checksum over those rows' hashes — the SET, where
+    /// `referenced` is only its size. Accumulated as the copy streams: one
+    /// `add_hex` per row, no buffering and no sort, which is why this is a sum
+    /// and not a Merkle root.
+    hash_sum: crate::infrastructure::services::hash_sum::HashSum,
     /// Objects actually present in `blobs/`.
     copied: u64,
     /// Sum of `stored_bytes` over rows that had one.
