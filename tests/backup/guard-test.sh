@@ -23,16 +23,23 @@ rm() { ASKED="$ASKED|$*"; }
 source tests/backup/guard.sh
 
 fail=0
+# Buffered, not printed: `run.sh` already says `✅ guard`, and a passing test
+# that narrates every case is noise in a four-scenario run. The detail is kept
+# so a FAILING run can show all of it — including the cases that passed, which
+# is what tells you whether the guard got stricter or looser.
+LOG=""
+note() { LOG="$LOG  $1"$'\n'; }
+
 check_refused() {
   ASKED=""
   if backup_rm_scratch "$1" 2>/dev/null; then
-    echo "  ACCEPTED (BAD): '$1'"
+    note "ACCEPTED (BAD): '$1'"
     fail=1
   elif [ -n "$ASKED" ]; then
-    echo "  REFUSED BUT STILL CALLED rm (BAD): '$1' -> $ASKED"
+    note "REFUSED BUT STILL CALLED rm (BAD): '$1' -> $ASKED"
     fail=1
   else
-    echo "  refused: '$1'"
+    note "refused: '$1'"
   fi
 }
 
@@ -41,27 +48,27 @@ check_refused() {
 check_noop() {
   ASKED=""
   if ! backup_rm_scratch "$1" 2>/dev/null; then
-    echo "  FAILED (BAD, cleanup would fail a passing scenario): '$1'"
+    note "FAILED (BAD, cleanup would fail a passing scenario): '$1'"
     fail=1
   elif [ -n "$ASKED" ]; then
-    echo "  CALLED rm (BAD): '$1' -> $ASKED"
+    note "CALLED rm (BAD): '$1' -> $ASKED"
     fail=1
   else
-    echo "  no-op:   '$1'"
+    note "no-op: '$1'"
   fi
 }
 
 check_accepted() {
   ASKED=""
   if backup_rm_scratch "$1" 2>/dev/null; then
-    echo "  accepted: '$1' -> rm$ASKED"
+    note "accepted: '$1' -> rm$ASKED"
   else
-    echo "  REFUSED (BAD): '$1'"
+    note "REFUSED (BAD): '$1'"
     fail=1
   fi
 }
 
-echo "=== must refuse (the first two are the ones that actually bit) =="
+note "— must refuse (the first is the one that actually bit) —"
 check_refused "/tmp"
 check_refused "/"
 check_refused "$HOME"
@@ -70,12 +77,10 @@ check_refused "relative/path"
 check_refused "/tmp/enoiko-x/../../etc"
 check_refused "/tmp/something-else"
 
-echo
-echo "=== must be a no-op, without reaching rm ======================="
+note "— must be a no-op, without reaching rm —"
 check_noop ""
 
-echo
-echo "=== must accept ================================================"
+note "— must accept —"
 # A real existing scratch dir, so the `-e` branch is exercised; `rm` is the
 # stub, so it is not actually removed.
 scratch="$(mktemp -d /tmp/enoiko-guardtest.XXXXXX)"
@@ -83,6 +88,12 @@ check_accepted "$scratch"
 check_accepted "$BACKUP_SUITE_DIR/.some-pointer"
 rmdir "$scratch" 2>/dev/null
 
-echo
-if [ "$fail" -eq 0 ]; then echo "GUARD OK"; else echo "GUARD HAS HOLES"; fi
-exit "$fail"
+if [ "$fail" -ne 0 ]; then
+  echo "GUARD HAS HOLES — every case, so the direction of the drift is visible:"
+  printf '%s' "$LOG"
+  exit 1
+fi
+# Silence is the pass. `VERBOSE=1` prints the cases anyway, for when the guard
+# itself is what changed.
+[ "${VERBOSE:-0}" = "1" ] && printf '%s' "$LOG"
+exit 0
