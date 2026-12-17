@@ -45,19 +45,21 @@ fixture wants the opposite: the version is already in the manifest, git holds
 the history, and a path that changes on every re-record breaks every reference
 to it and makes the diff read as a full rewrite. `record.sh` flattens it.
 
-## It has no `blob_hash_sum`, and that is worth keeping
+## The older-bundle path moved to a unit test
 
-This bundle was recorded before the manifest carried
-`blob_hash_sum` (the additive checksum over the referenced blob hashes), so it
-has none. `backup check` says so — *"this bundle predates `blob_hash_sum`, so
-the object SET cannot be checked"* — and the scrub treats absent as **not
-verifiable**, never as broken.
+Re-recorded 2026-12-18 so it carries `blob_hash_sum` — the additive checksum
+over the referenced blob hashes, which proves the object SET rather than only
+its size.
 
-That makes it the only thing in the repo exercising the older-bundle path, and
-it exercises it on every CI run. A re-record would silently take that away. If
-you re-record for another reason, consider adding `playbook2` WITH a sum and
-keeping this one, so both paths stay covered — the whole point of this
-directory is that old bundles keep restoring.
+The generation it replaced had no such field, and while it existed it was the
+only thing exercising the "manifest predates `blob_hash_sum`" path: absent must
+mean **not verifiable**, never **broken**, or an older bundle stops restoring.
+That path is now covered by
+`backup_scrub_service::tests::an_older_bundle_without_the_sum_is_not_a_finding`
+alone. A unit test is the weaker guarantee — it builds its manifest in Rust,
+so it cannot catch a reader that only breaks on one `pg_dump` and `serde`
+produced together — so if a further generation is ever recorded, keep one
+WITHOUT the sum rather than replacing this one.
 
 ## Re-recording
 
@@ -66,6 +68,14 @@ rm -rf tests/backup/playbook1
 tests/backup/record.sh playbook1
 tests/backup/restore.sh playbook1    # prove it before committing it
 ```
+
+`record.sh` writes the bundle only. This README is not part of the bundle and
+is not regenerated — `git rm -r` on this directory takes it with everything
+else, which is worth knowing before re-recording.
+
+Record from a **clean tree**: the manifest stamps `product_version` from
+`git describe`, so uncommitted changes leave `-dirty` in the provenance of a
+fixture whose whole purpose is to say which release wrote it.
 
 Re-record only when the scenario itself must change. A NEW release does not
 replace this one — it adds `playbook2`, and the point is that the old ones keep

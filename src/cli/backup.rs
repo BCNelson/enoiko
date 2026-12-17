@@ -368,37 +368,16 @@ async fn run_check(bundle: &std::path::Path, deep: bool) -> u8 {
         }
     }
 
-    // The reference SET, from filenames alone — the check a COUNT cannot make.
-    // Here as well as in `backup_scrub` because this is the hand-audit face of
-    // the same questions, and an operator comparing two generations by eye
-    // should not have to trigger a job to get the answer the job would give.
+    // The reference set is checked by `preflight` above, which refuses with
+    // `BlobSetMismatch` — so there is nothing to repeat here. What is still
+    // worth saying is the case preflight stays SILENT about: a bundle written
+    // before `blob_hash_sum` existed, where the set is not verifiable at all.
+    // "Checks passed" would overstate what was checked.
     match reader.verify_hash_sum() {
-        Ok(Some(v)) if v.matches => println!(
-            "✅ the {} objects present are exactly the set the dump references",
+        Ok(Some(v)) => println!(
+            "✅ the {} object(s) present are exactly the set the dump references",
             v.counted
         ),
-        Ok(Some(v)) => {
-            eprintln!(
-                "\n❌ the objects present are NOT the set the dump references.\n\
-                 \x20  manifest: {}\n\x20  present:  {}\n\x20  counted {} object(s){}\n\
-                 This is the failure a count cannot see — one object substituted, or \
-                 one referenced twice while another is absent. Compare both sums \
-                 against another generation to tell which bundle is the odd one out.",
-                v.expected,
-                v.actual,
-                v.counted,
-                if v.unnamed > 0 {
-                    format!(
-                        ", and {} file(s) in blobs/ whose names are not hashes",
-                        v.unnamed
-                    )
-                } else {
-                    String::new()
-                }
-            );
-            return 1;
-        }
-        // Written before `blob_hash_sum` existed. Not verifiable is not broken.
         Ok(None) => println!(
             "ℹ this bundle predates `blob_hash_sum`, so the object SET cannot be \
              checked — only its size, which agreed above"

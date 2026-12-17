@@ -46,6 +46,19 @@ pub enum BundleError {
     DumpChecksumMismatch { expected: String, found: String },
     /// `blobs/` holds a different number of objects than the manifest claims.
     BlobCountMismatch { manifest: u64, found: u64 },
+    /// The objects present are not the SET the dump references: the manifest's
+    /// `blob_hash_sum` and the sum of the names on disk disagree.
+    ///
+    /// Distinct from `BlobCountMismatch` because the count can agree while
+    /// this does not — one object substituted, or one referenced twice while
+    /// another is absent. Both sums travel with the error so an operator can
+    /// compare against a sibling generation and tell which bundle is the odd
+    /// one out.
+    BlobSetMismatch {
+        manifest: String,
+        found: String,
+        counted: u64,
+    },
     /// A required member of the bundle is missing.
     MemberMissing { path: PathBuf },
     /// This binary cannot restore this bundle — the gates in
@@ -64,6 +77,7 @@ impl BundleError {
             Self::ManifestUnreadable { .. } => "manifest_unreadable",
             Self::DumpChecksumMismatch { .. } => "dump_checksum_mismatch",
             Self::BlobCountMismatch { .. } => "blob_count_mismatch",
+            Self::BlobSetMismatch { .. } => "blob_set_mismatch",
             Self::MemberMissing { .. } => "bundle_member_missing",
             Self::Refused(r) => r.reason(),
             Self::Io { .. } => "bundle_io_error",
@@ -95,6 +109,17 @@ impl std::fmt::Display for BundleError {
                 f,
                 "manifest claims {manifest} blobs, {BLOBS_DIR}/ holds {found} \
                  — the copy did not finish"
+            ),
+            Self::BlobSetMismatch {
+                manifest,
+                found,
+                counted,
+            } => write!(
+                f,
+                "the {counted} object(s) in {BLOBS_DIR}/ are not the set the dump \
+                 references — manifest sum {manifest}, found {found}. The COUNT \
+                 agrees, so this is a substitution or a double reference, not a \
+                 short copy"
             ),
             Self::MemberMissing { path } => {
                 write!(f, "bundle member missing: {}", path.display())
@@ -493,6 +518,24 @@ impl BundleReader {
         let blobs = self.layout.blobs();
         if !blobs.is_dir() {
             return Err(BundleError::MemberMissing { path: blobs });
+        }
+
+        // The SET, before the count — a mismatch here is the more specific
+        // answer, and reporting "wrong number of blobs" when the number is
+        // right would send an operator looking for a short copy that did not
+        // happen.
+        //
+        // Cheap enough to belong in the structural pass: it reads FILENAMES,
+        // each of which is already the object's hash. No bytes are opened,
+        // which is what separates this from `--deep`.
+        if let Some(verdict) = self.verify_hash_sum()?
+            && !verdict.matches
+        {
+            return Err(BundleError::BlobSetMismatch {
+                manifest: verdict.expected,
+                found: verdict.actual,
+                counted: verdict.counted,
+            });
         }
 
         let found = self.count_blobs()?;

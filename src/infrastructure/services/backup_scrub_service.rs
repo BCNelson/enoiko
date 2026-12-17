@@ -170,46 +170,42 @@ impl BackupScrubService {
                 BundleError::BlobCountMismatch { .. } => {
                     ("bundle_blob_count_mismatch", "inconsistent")
                 }
+                // `data_loss`, unlike the count: a short copy is a bundle that
+                // did not finish, while a set mismatch is a bundle that claims
+                // to be whole and is not.
+                BundleError::BlobSetMismatch { .. } => ("bundle_blob_set_mismatch", "data_loss"),
                 _ => ("bundle_unreadable", "data_loss"),
+            };
+            // Both sums as FIELDS, not only inside the message. An operator
+            // comparing this bundle against a sibling generation needs to read
+            // them, and a finding whose diagnostics live in prose is a finding
+            // nobody can query. De-duplicating the check cost this once
+            // already — the test caught it.
+            let detail = match &e {
+                BundleError::BlobSetMismatch {
+                    manifest,
+                    found,
+                    counted,
+                } => json!({
+                    "bundle": name,
+                    "expected": manifest,
+                    "actual": found,
+                    "objects_counted": counted,
+                    "error": e.to_string(),
+                }),
+                _ => json!({ "bundle": name, "error": e.to_string() }),
             };
             out.push(ScrubFinding {
                 kind,
                 severity,
-                detail: json!({ "bundle": name, "error": e.to_string() }),
+                detail,
             });
         }
 
-        // The reference SET, from filenames alone — cheap enough to belong in
-        // the structural pass, and the only check that sees one chunk
-        // referenced twice while another is absent.
-        match reader.verify_hash_sum() {
-            Ok(Some(verdict)) if !verdict.matches => {
-                out.push(ScrubFinding {
-                    kind: "bundle_blob_set_mismatch",
-                    severity: "data_loss",
-                    detail: json!({
-                        "bundle": name,
-                        "expected": verdict.expected,
-                        "actual": verdict.actual,
-                        "objects_counted": verdict.counted,
-                        "objects_unnamed": verdict.unnamed,
-                    }),
-                });
-            }
-            // `None` is a bundle written before the field existed: the set is
-            // not verifiable, which is not the same as broken.
-            Ok(_) => {}
-            Err(e) => {
-                out.push(ScrubFinding {
-                    kind: "bundle_unreadable",
-                    severity: "data_loss",
-                    detail: json!({
-                        "bundle": name,
-                        "error": format!("checking the blob set: {e}"),
-                    }),
-                });
-            }
-        }
+        // The reference-set check is NOT repeated here: `preflight` above
+        // raises `BlobSetMismatch`, which the mapping already turns into
+        // `bundle_blob_set_mismatch`. Two code paths producing the same
+        // finding is how one of them quietly stops matching the other.
 
         if !deep {
             return out;
@@ -607,16 +603,28 @@ mod tests {
             Some(expected.to_hex()),
         );
 
-        // Both of the older checks pass, which is the point.
         let reader =
             crate::infrastructure::services::backup_bundle::BundleReader::open(&bundle).unwrap();
-        reader
-            .preflight(&crate::application::dtos::backup_dto::RestoreCapabilities::current())
-            .expect("the COUNT agrees — one object, one referenced");
+
+        // The two checks that existed BEFORE the sum are both satisfied, which
+        // is the whole point: the count agrees (one object, one referenced),
+        // and the object present hashes to its own name so `--deep` is quiet.
+        assert_eq!(
+            reader.manifest().blob_count,
+            reader.manifest().blob_referenced_count,
+            "the count agrees"
+        );
         assert!(
             reader.audit_objects().await.unwrap().is_sound(),
-            "and the object present hashes to its own name, so deep is quiet"
+            "and every object present hashes to its own name, so deep is quiet"
         );
+
+        // `preflight` is what refuses now, because the set check lives there —
+        // so a RESTORE stops before it creates a database, not only a scrub.
+        let refusal = reader
+            .preflight(&crate::application::dtos::backup_dto::RestoreCapabilities::current())
+            .expect_err("the SET does not agree");
+        assert_eq!(refusal.reason(), "blob_set_mismatch", "{refusal}");
 
         // The sum is what notices.
         let found = BackupScrubService::inspect(&bundle, true).await;
