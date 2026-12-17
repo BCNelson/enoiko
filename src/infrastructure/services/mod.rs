@@ -8,6 +8,7 @@ pub mod backend_rechunk_service;
 pub mod backend_reclaim_service;
 pub mod backend_rotate_service;
 pub mod backup_bundle;
+pub mod backup_scrub_service;
 pub mod backup_service;
 pub mod blob_diagnostics;
 pub mod blob_handler;

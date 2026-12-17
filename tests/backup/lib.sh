@@ -14,6 +14,15 @@
 # shellcheck source=tests/backup/guard.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/guard.sh"
 
+# Derive what the helpers need, rather than requiring the caller to have set
+# it. `backup_boot` reads `$REPO`, `$COMMON` and `$HERE`, and a caller that
+# forgot one got `REPO: unbound variable` from inside a function it did not
+# write — which is a trap for the next script, not a mistake by this one.
+# Defined only if absent, so a caller with its own values keeps them.
+: "${HERE:=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+: "${REPO:=$(cd "$HERE/../.." && pwd)}"
+: "${COMMON:=$REPO/tests/common}"
+
 # Boot a server: $1 = storage root, $2 = DATABASE_URL, $3 = log file.
 #
 # Sets SRV to its pid. The port comes from `backup_guard_server_env`, which

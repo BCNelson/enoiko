@@ -1378,7 +1378,81 @@ CI fixtures are exempt: they are retained indefinitely and deliberately small.
 
 ---
 
-## §6 — Scrub at rest **NOT STARTED**
+## §6 — Scrub at rest **SHIPPED**
+
+`backup_scrub`, a recoverable job over the bundles at the configured
+destination. Registered only when `OXICLOUD_BACKUP_DESTINATION` is set, and
+with **no default interval** — see § Cadence below, which is the one decision
+this phase could not make alone.
+
+Findings, named so a rotted BACKUP reads like a rotted live store:
+
+| kind | severity |
+|---|---|
+| `bundle_blob_corrupted` | `data_loss` |
+| `bundle_dump_corrupted` | `data_loss` |
+| `bundle_unreadable` | `data_loss` |
+| `bundle_incomplete` | `inconsistent` |
+| `bundle_blob_count_mismatch` | `inconsistent` |
+
+Verified against a live instance: a sound bundle reports `findings=0`; three
+bytes appended to one object reports `findings=1`,
+`severities={"data_loss": 1}`, and the finding names the bundle, the name the
+object is filed under and what its bytes hash to NOW — which tells a one-bit
+flip from a truncated read.
+
+### What it reuses, and the one thing it does not reuse
+
+The design said "`backend_consistency`, with the bundle's manifest standing in
+for `storage.blobs`". What shipped reuses `BundleReader` — `preflight` for the
+cheap half and `audit_objects` for the bytes — which is the same hasher
+`enoiko backup check --deep` uses, so a bundle that fails the job fails the CLI
+identically. It does NOT reuse `backend_consistency`'s walk: that one is built
+around a merge-join of two live key sets, and a bundle has no second side to
+join against. Sharing the HASHER was the part that mattered; sharing the walk
+would have meant a registry adapter whose only job is to pretend a directory
+is a backend.
+
+`inspect()` returns findings as DATA, and the job records them. The decision
+is the part worth testing — which kind, which severity, what detail — and
+`JobStore` is a fifteen-method trait whose only role here is to be written to.
+A double for it would be more code than the function and would test the double.
+
+### Cadence — unresolved, and deliberately not defaulted
+
+§6's rule stands: **the scrub interval must be shorter than the retention
+window**, or rot outlives every clean generation. With 30 daily bundles and a
+60-day scrub, a blob that rots on day 1 is found after the last good copy has
+been deleted.
+
+That number depends on a retention policy §5 has not built. A default here
+would look like a decision rather than a guess, so the job is admin-triggered
+until §5 lands; an operator can set a cadence through `OXICLOUD_JOBS_SCHEDULED`
+meanwhile. **This is the coupling that makes §5 and §6 one decision**, and it
+is now the main reason to do §5 next.
+
+### Follow-ups
+
+- **The cursor is a bundle name, not an offset within one.** A paused run
+  resumes at the next un-scrubbed bundle. Finer would mean trusting a partial
+  audit, and a bundle is the unit an operator acts on — but a single bundle
+  larger than one run's patience has no answer yet.
+- **`pg_restore --list` is not wired.** The dump's SHA-256 is checked; proving
+  a custom-format archive PARSES is a second signal and still open.
+  `backup_scrub_service::dump_parse_checkable` records which formats could
+  carry it, so the gap is greppable.
+- **It needs the key.** A scrub runs where plaintext can be read, so a backup
+  host holding only ciphertext cannot participate unless the manifest carries
+  stored-form digests — [open question 5](#open-questions), now with a second
+  reason to answer yes.
+- **It is not a `*_consistency` job on purpose.** `ConsistencyBatch` enrols
+  every job whose name ends that way, and the batch is for the live pair on a
+  weekly cadence; enrolling a full-corpus read would quietly turn the weekly
+  batch into one.
+
+---
+
+## §6 (original design, kept for the reasoning) — Scrub at rest
 
 The check nobody builds, and the one that decides whether a backup is real:
 re-verify a bundle *without restoring it*, so rot is found while an earlier

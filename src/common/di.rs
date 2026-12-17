@@ -4122,6 +4122,40 @@ impl AppServiceFactory {
                 .await;
         }
 
+        // §6 — scrub bundles at rest.
+        //
+        // Registered only when a destination is configured, for the same
+        // reason the backup job is: a scrub with nothing to scrub would
+        // manufacture a failing job and train operators to ignore the alert.
+        //
+        // NO default interval. §6's rule is that the scrub interval must be
+        // SHORTER than the retention window, or rot outlives every clean
+        // generation — with 30 daily bundles and a 60-day scrub, a blob that
+        // rots on day 1 is found after the last good copy was deleted. That
+        // number depends on a retention policy §5 has not built yet, so
+        // guessing one here would be the wrong kind of default: it would look
+        // like a decision. On-demand until §5 lands, and the operator can set
+        // a cadence through `OXICLOUD_JOBS_SCHEDULED` meanwhile.
+        if let Some(destination) = self.config.backup.destination.clone() {
+            let job_store_provider_dyn: Arc<
+                dyn crate::infrastructure::scheduler::JobStoreProvider,
+            > = app_state.core.job_store_provider.clone();
+            app_state
+                .core
+                .job_registry
+                .register_recoverable_job(
+                    Arc::new(
+                        crate::infrastructure::services::backup_scrub_service::BackupScrubService::new(
+                            destination,
+                        ),
+                    ),
+                    job_store_provider_dyn,
+                    // `None` — admin-triggered only, per the comment above.
+                    None,
+                )
+                .await;
+        }
+
         // Start the periodic-job scheduler AFTER every native service has
         // finished registering its jobs on `core.job_registry`. Starting
         // it earlier would race the first tick against late registrations.
