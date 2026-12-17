@@ -814,9 +814,17 @@ test-bundle:
 # connect until something spawns the database again.
 
 # Included in `pre-pull-request`.
-# Backup → restore → validate, end to end. WIPES the test DB on 5433.
-test-backup:
-    ./tests/backup/chain.sh
+# Scenarios: `chain` (bundle as a directory), `chain-zip` (the same round trip
+# but the restore reads a bundle UNPACKED FROM THE ARCHIVE — the written
+# directory is deleted first, so an empty or incomplete archive fails here
+# instead of passing quietly), and `playbook1` (the committed fixture from an
+# earlier release, restored by this build).
+#
+# `just test-backup` runs them all; `just test-backup chain-zip` runs one.
+
+# Every backup scenario. WIPES the test DB on 5433.
+test-backup scenario='':
+    ./tests/backup/run.sh {{scenario}}
 
 # Audit a bundle where it lies — no database, no backend, no server.
 backup-check bundle:

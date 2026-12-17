@@ -69,7 +69,13 @@ COMMON="$REPO/tests/common"
 echo "[backup] database:    $DATABASE_URL"
 echo "[backup] destination: $DEST"
 # shellcheck disable=SC2086
-run_cli "$BIN" backup create --destination "$DEST" $PROFILE_FLAG
+# `BACKUP_ARCHIVE=zip` also packs the bundle into a single file beside it.
+# The directory stays the bundle — the archive is what would leave the box.
+ARCHIVE_FLAG=""
+[ -n "${BACKUP_ARCHIVE:-}" ] && ARCHIVE_FLAG="--archive ${BACKUP_ARCHIVE}"
+
+# shellcheck disable=SC2086  # both flags are deliberately word-split or empty
+run_cli "$BIN" backup create --destination "$DEST" $PROFILE_FLAG $ARCHIVE_FLAG
 
 BUNDLE="$(find "$DEST" -maxdepth 1 -type d -name 'backup-*' | head -1)"
 [ -n "$BUNDLE" ] || { echo "[backup] no bundle was produced" >&2; exit 1; }

@@ -20,7 +20,7 @@
 
 use std::path::Path;
 
-use crate::application::dtos::backup_dto::RestoreCapabilities;
+use crate::application::dtos::backup_dto::{DumpFormat, RestoreCapabilities};
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
 use crate::common::errors::DomainError;
 use crate::infrastructure::services::backup_bundle::{BundleError, BundleReader};
@@ -69,28 +69,64 @@ impl RestoreService {
         // ── 2. The green database ────────────────────────────────────
         self.create_database(target_database).await?;
 
-        // ── 3. pg_restore, WITHOUT --create ──────────────────────────
+        // ── 3. Replay the dump, WITHOUT --create ─────────────────────
         //
         // `--create` would take the database name from the DUMP, so an old
         // bundle would resurrect the old name — the fork-rename trap in §1
         // § Naming. The target is named by the caller and created above.
+        //
+        // The TOOL comes from the manifest's profile, because the format does:
+        // `pg_restore` reads archive formats only and rejects a plain dump
+        // outright ("input file appears to be a text format dump"). A fixture
+        // bundle is plain SQL on purpose — reviewable in a diff, greppable by
+        // the recorder's credential sweep — so it has to go through `psql`,
+        // and deciding that here from `DumpFormat` is what keeps the two sides
+        // from disagreeing again.
         let target_url = self.database_url(target_database);
-        let status = tokio::process::Command::new("pg_restore")
-            .args(["--no-owner", "--no-privileges", "--dbname", &target_url])
-            .arg(reader.layout().dump())
-            .status()
-            .await
-            .map_err(|e| {
-                DomainError::internal_error(
-                    "Restore",
-                    format!("pg_restore could not be started ({e}) — is it on PATH?"),
-                )
-            })?;
+        let dump = reader.layout().dump();
+        let (tool, status) = match manifest.profile.dump_format() {
+            DumpFormat::Custom => (
+                "pg_restore",
+                tokio::process::Command::new("pg_restore")
+                    .args(["--no-owner", "--no-privileges", "--dbname", &target_url])
+                    .arg(&dump)
+                    .status()
+                    .await,
+            ),
+            DumpFormat::PlainSql => (
+                "psql",
+                tokio::process::Command::new("psql")
+                    .args([
+                        // ON_ERROR_STOP, because psql's DEFAULT is to carry on
+                        // past a failed statement and exit 0 — a half-restored
+                        // database reported as a success, which is the one
+                        // outcome a restore must never produce.
+                        "--set",
+                        "ON_ERROR_STOP=1",
+                        // All or nothing: a dump that fails halfway leaves the
+                        // green database empty rather than partially filled.
+                        "--single-transaction",
+                        "--quiet",
+                        "--dbname",
+                        &target_url,
+                        "--file",
+                    ])
+                    .arg(&dump)
+                    .status()
+                    .await,
+            ),
+        };
+        let status = status.map_err(|e| {
+            DomainError::internal_error(
+                "Restore",
+                format!("{tool} could not be started ({e}) — is it on PATH?"),
+            )
+        })?;
         if !status.success() {
             return Err(DomainError::internal_error(
                 "Restore",
                 format!(
-                    "pg_restore exited with {status} restoring into `{target_database}`. The \
+                    "{tool} exited with {status} restoring into `{target_database}`. The \
                      green database is left in place for inspection; nothing was promoted."
                 ),
             ));
@@ -628,6 +664,87 @@ mod tests {
             "THE POINT: the content-addressed name must still be free. Storing \
              the bytes and reporting an error would poison every future upload \
              of the real content."
+        );
+    }
+
+    /// Ed asked whether a restore into encryption-at-rest works. It does, and
+    /// this is why rather than an assurance.
+    ///
+    /// The two halves have to be symmetric, and they are symmetric by
+    /// accident of a decision made elsewhere:
+    ///
+    ///   * ON THE WAY OUT, `EncryptedBlobBackend::local_blob_path` returns
+    ///     `None` ("encrypted blobs cannot be served directly from disk"), so
+    ///     the backup's `copy_one` falls through to `get_blob_stream`, which
+    ///     DECRYPTS. A bundle therefore holds plaintext — which is also what
+    ///     makes `import_blobs`' re-hash correct instead of rejecting every
+    ///     object, since the name is the hash of the plaintext.
+    ///   * ON THE WAY IN, `put_blob` reads that plaintext, frames and
+    ///     encrypts it, and stores it under the PLAINTEXT hash, so dedup and
+    ///     `blob_exists` keep working.
+    ///
+    /// The last assertion is the one that keeps this test honest: it reads the
+    /// bytes OFF DISK and insists they are not the plaintext. Without it the
+    /// test would pass just as happily against a backend that had quietly
+    /// stopped encrypting, which is the failure that matters here — a bundle
+    /// restored into what an operator believes is encrypted storage.
+    #[tokio::test]
+    async fn an_import_into_an_encrypted_backend_round_trips() {
+        use crate::infrastructure::services::encrypted_blob_backend::EncryptedBlobBackend;
+        use futures::StreamExt;
+        use std::sync::Arc;
+
+        let tmp = TempDir::new().unwrap();
+        let content = b"plaintext that must come back out".as_slice();
+        let name = blake3_of(content);
+        let bundle = bundle_with(tmp.path(), &[(name.as_str(), content)]);
+
+        let inner = Arc::new(LocalBlobBackend::new(&tmp.path().join("store")));
+        inner.initialize().await.expect("init inner");
+        let key = EncryptedBlobBackend::generate_key();
+        let backend = EncryptedBlobBackend::new_single_aes(inner.clone(), &key);
+
+        let svc = RestoreService::new("postgres://u:p@localhost:5432/postgres".to_string());
+        let report = svc
+            .import_blobs(&bundle, &backend)
+            .await
+            .expect("import into an encrypted backend");
+        assert_eq!(report.imported, 1);
+
+        // It is addressable by the PLAINTEXT hash — encryption operates on the
+        // payload, never on the key, or dedup would break.
+        assert!(backend.blob_exists(&name).await.expect("exists"));
+
+        // And it reads back as what went in.
+        let mut stream = backend.get_blob_stream(&name).await.expect("stream");
+        let mut got = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(
+            got.as_slice(),
+            content,
+            "the plaintext must survive the trip"
+        );
+
+        // THE POINT: what landed on disk is not the plaintext. `stored_bytes`
+        // is larger than the content for the same reason — the OXCPT header,
+        // nonce and tag.
+        let on_disk = std::fs::read(inner.blob_path(&name)).expect("read the stored object");
+        assert_ne!(
+            on_disk.as_slice(),
+            content,
+            "the object on disk must be ENCRYPTED; a backend that silently \
+             stopped encrypting would satisfy every assertion above"
+        );
+        assert!(
+            on_disk.starts_with(b"OXCPT"),
+            "and framed, so a later read knows how to undo it: {:?}",
+            &on_disk[..on_disk.len().min(8)]
+        );
+        assert!(
+            report.stored_bytes > content.len() as u64,
+            "stored_bytes counts the framed size, not the logical one"
         );
     }
 

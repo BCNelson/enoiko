@@ -159,6 +159,7 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("auth", "OXICLOUD_SHARE_SESSION_EXPIRY_SECS"),
     // ── [storage] ─────────────────────────────────────────────────────────
     ("storage", "OXICLOUD_BACKUP_DESTINATION"),
+    ("storage", "OXICLOUD_BACKUP_RESTORE_STORAGE"),
     ("storage", "OXICLOUD_AZURE_ACCOUNT_KEY"),
     ("storage", "OXICLOUD_AZURE_ACCOUNT_NAME"),
     ("storage", "OXICLOUD_AZURE_CONTAINER"),

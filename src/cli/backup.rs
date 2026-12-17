@@ -12,7 +12,7 @@
 //! command adds over the script — the blob copy, the manifest, the
 //! completion marker, the write-lock hold — exists because of that.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Subcommand;
@@ -27,6 +27,18 @@ pub enum Action {
         /// `<storage path>/backups`.
         #[arg(long)]
         destination: Option<PathBuf>,
+        /// Also pack the finished bundle into a single file beside it.
+        ///
+        /// `zip` is the only value, and deliberately: a `.tar.gz` has no index,
+        /// so reading ONE object means decompressing the whole stream — which
+        /// takes `check --deep`, idempotent import and a future ranged read
+        /// from S3 off the table. See the plan's § Packaging.
+        ///
+        /// Inferred when the destination itself ends in `.zip`, and said out
+        /// loud when it is: packaging chosen silently is packaging nobody can
+        /// audit later.
+        #[arg(long, value_parser = ["zip"])]
+        archive: Option<String>,
         /// Produce the CI-fixture profile: plain-format dump so a
         /// regenerated fixture is reviewable in a diff. Default is the DR
         /// profile.
@@ -47,6 +59,19 @@ pub enum Action {
         /// disambiguate.
         #[arg(long)]
         database: String,
+        /// Which declared storage entry to import the blobs into.
+        ///
+        /// Default: the entry the RESTORED database itself names in
+        /// `auth.admin_settings`, matched against what this host declares.
+        /// That is right for putting an instance back as it was, and wrong for
+        /// the cases an operator actually has on a bad day — restoring onto
+        /// new hardware whose storage is called something else, or into a
+        /// staging backend to look at the data before promoting it.
+        ///
+        /// Spelled like `backend_migration`'s `?storage=` parameter, which
+        /// names an entry from `OXICLOUD_STORAGE_ENTRIES` the same way.
+        #[arg(long)]
+        storage: Option<String>,
         /// Restore the database only, leaving the backend untouched.
         ///
         /// For rehearsing the schema half, or when the objects are already
@@ -95,10 +120,12 @@ pub async fn run(action: Action) -> u8 {
     match action {
         Action::Create {
             destination,
+            archive,
             fixture,
         } => {
             run_create(
                 destination,
+                archive.as_deref(),
                 if fixture {
                     BundleProfile::CiFixture
                 } else {
@@ -110,8 +137,9 @@ pub async fn run(action: Action) -> u8 {
         Action::Restore {
             bundle,
             database,
+            storage,
             skip_blobs,
-        } => run_restore(&bundle, &database, skip_blobs).await,
+        } => run_restore(&bundle, &database, storage.as_deref(), skip_blobs).await,
         Action::Check { bundle, deep } => run_check(&bundle, deep).await,
         Action::Verify { bundle, database } => run_verify(&bundle, &database).await,
     }
@@ -132,7 +160,12 @@ fn database_url() -> String {
         .unwrap_or_else(|_| AppConfig::from_env().database.connection_string.clone())
 }
 
-async fn run_restore(bundle: &std::path::Path, database: &str, skip_blobs: bool) -> u8 {
+async fn run_restore(
+    bundle: &std::path::Path,
+    database: &str,
+    storage: Option<&str>,
+    skip_blobs: bool,
+) -> u8 {
     use crate::application::dtos::backup_dto::RestoreCapabilities;
     use crate::infrastructure::services::restore_service::RestoreService;
 
@@ -160,7 +193,7 @@ async fn run_restore(bundle: &std::path::Path, database: &str, skip_blobs: bool)
             // idempotent, and objects nothing references are collectable.
             // That is why the pivot belongs to the database half alone.
             if !skip_blobs {
-                match import_bundle_blobs(bundle, &report.target_database).await {
+                match import_bundle_blobs(bundle, &report.target_database, storage).await {
                     Ok(imported) => println!("  blobs: {imported}"),
                     Err(e) => {
                         eprintln!("blob import failed: {e}");
@@ -200,7 +233,11 @@ async fn run_restore(bundle: &std::path::Path, database: &str, skip_blobs: bool)
 /// deployment expects to read them, and an unmatched name is an error rather
 /// than a guess — filling the wrong backend leaves the right one empty and
 /// says nothing.
-async fn import_bundle_blobs(bundle: &std::path::Path, database: &str) -> Result<String, String> {
+async fn import_bundle_blobs(
+    bundle: &std::path::Path,
+    database: &str,
+    storage: Option<&str>,
+) -> Result<String, String> {
     use crate::common::config::AppConfig;
     use crate::infrastructure::services::entry_backend::{
         ActiveEntry, build_entry_backend, resolve_active_entry,
@@ -213,17 +250,55 @@ async fn import_bundle_blobs(bundle: &std::path::Path, database: &str) -> Result
         .await
         .map_err(|e| format!("connecting to the restored database: {e}"))?;
 
-    let entry = match resolve_active_entry(&green, &config.storage_entries).await {
-        Ok(ActiveEntry::Explicit(e)) => e,
-        Ok(ActiveEntry::Unset) => config.storage_entries.first().ok_or_else(|| {
-            "no storage entries declared — set OXICLOUD_STORAGE_ENTRIES".to_string()
-        })?,
-        Err(e) => {
-            return Err(format!(
-                "resolving the restored instance's storage entry: {e}"
-            ));
-        }
+    // The flag wins; `.env` (or the config file) answers when it is absent.
+    // An operator restoring onto new hardware says it once there rather than
+    // remembering a flag under pressure, which is the only time a restore
+    // actually happens.
+    let storage = storage.map(|s| s.to_string()).or_else(|| {
+        config.backup.restore_storage.clone().inspect(|name| {
+            println!("  storage entry from OXICLOUD_BACKUP_RESTORE_STORAGE: {name}");
+        })
+    });
+    let entry = match storage.as_deref() {
+        // Named explicitly: never fall back. An operator who asked for
+        // `s3_prod` and silently got `local_main` because the name was
+        // misspelled would have a restore that succeeded into the wrong place,
+        // so an unknown name is an error that lists what this host declares.
+        Some(name) => config
+            .storage_entries
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| {
+                let declared: Vec<&str> = config
+                    .storage_entries
+                    .iter()
+                    .map(|e| e.name.as_str())
+                    .collect();
+                format!(
+                    "no storage entry named `{name}`. This host declares: {} \
+                     (OXICLOUD_STORAGE_ENTRIES).",
+                    if declared.is_empty() {
+                        "none".to_string()
+                    } else {
+                        declared.join(", ")
+                    }
+                )
+            })?,
+        None => match resolve_active_entry(&green, &config.storage_entries).await {
+            Ok(ActiveEntry::Explicit(e)) => e,
+            Ok(ActiveEntry::Unset) => config.storage_entries.first().ok_or_else(|| {
+                "no storage entries declared — set OXICLOUD_STORAGE_ENTRIES".to_string()
+            })?,
+            Err(e) => {
+                return Err(format!(
+                    "resolving the restored instance's storage entry: {e}. Name one \
+                     explicitly with `--storage <entry>` if this host spells its entries \
+                     differently from the instance the bundle came from."
+                ));
+            }
+        },
     };
+    println!("  storage entry: {}", entry.name);
     let backend = build_entry_backend(entry, std::path::Path::new(&config.storage.root_dir));
     backend
         .initialize()
@@ -370,9 +445,87 @@ async fn run_verify(bundle: &std::path::Path, database: &str) -> u8 {
     }
 }
 
-async fn run_create(destination: Option<PathBuf>, profile: BundleProfile) -> u8 {
+/// Resolve `--destination` into a local path, or refuse it with the reason.
+///
+/// The plan's § Where the destination lives specifies a **backend locator**,
+/// not a path: `file:///srv/backup`, `s3://bucket/prefix`,
+/// `azure://container/prefix`, reusing the same abstraction drives use. §2
+/// shipped the LOCAL subset — a bundle is written with `std::fs` — so this
+/// accepts the local spellings and refuses the remote ones by name rather
+/// than pretending.
+///
+/// It matters because of what a bare `PathBuf` does with the refused ones:
+/// `Path::new("s3://bucket/backups")` is a RELATIVE path whose first
+/// component is `s3:`, so `create_dir_all` would quietly make
+/// `./s3:/bucket/backups` and the backup would report success. An operator who
+/// believed their bundle was in S3 would find out when they needed it.
+///
+///   * a plain path and `file:///<path>` mean the same local directory,
+///     `file://` being the canonical URL form (RFC 8089). `local:<path>`
+///     appeared in the plan's prose and was never implemented anywhere, so it
+///     is not accepted — inventing an alias would invent a compatibility
+///     burden;
+///   * `s3://` and `azure://` are refused as NOT YET IMPLEMENTED, pointing at
+///     the plan, because they are designed and a reader deserves to know the
+///     difference between "never" and "not yet". A single-file bundle is
+///     planned the same way — `--archive zip`, decided 2026-12-17, zip rather
+///     than tar.gz because a content-addressed bundle has to stay addressable
+///     one object at a time;
+///   * any other scheme is refused as unknown.
+fn resolve_destination(dest: &Path) -> Result<PathBuf, String> {
+    let as_str = dest.to_string_lossy().to_string();
+
+    if let Some(rest) = as_str.strip_prefix("file://") {
+        // `file:///tmp/x` → `/tmp/x`. `file://host/x` names another machine's
+        // filesystem, which this cannot reach.
+        if !rest.starts_with('/') {
+            return Err(format!(
+                "`{as_str}` names a host (`file://<host>/<path>`), which this cannot write to. \
+                 For a local path use three slashes: `file:///<path>`."
+            ));
+        }
+        return Ok(PathBuf::from(rest));
+    }
+
+    // A scheme is `<alpha><alphanum|+|-|.>*://`. Checked rather than guessed
+    // at, so a Windows `C:\path` or a directory legitimately containing a
+    // colon is not mistaken for one.
+    if let Some(colon) = as_str.find("://") {
+        let scheme = &as_str[..colon];
+        let looks_like_a_scheme = !scheme.is_empty()
+            && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if looks_like_a_scheme {
+            return Err(match scheme {
+                "s3" | "azure" => format!(
+                    "`{scheme}://` destinations are designed but NOT YET IMPLEMENTED — \
+                     `docs/plan/backup-and-restore.md` § Where the destination lives. A bundle \
+                     is written with the filesystem today, so write it locally and sync it from \
+                     there; that also keeps a local copy for `backup check --deep` to audit.\n\
+                     Local forms: `file:///srv/backup`, or a plain `/srv/backup`."
+                ),
+                other => format!(
+                    "`{other}://` is not a destination this understands. Local forms: \
+                     `file:///srv/backup`, or a plain `/srv/backup`. `s3://` and \
+                     `azure://` are planned — see `docs/plan/backup-and-restore.md`."
+                ),
+            });
+        }
+    }
+
+    Ok(dest.to_path_buf())
+}
+
+async fn run_create(
+    destination: Option<PathBuf>,
+    archive: Option<&str>,
+    profile: BundleProfile,
+) -> u8 {
     use crate::application::services::backend_write_gate::BackendWriteGate;
     use crate::common::config::AppConfig;
+    use crate::infrastructure::services::backup_bundle::ArchiveFormat;
     use crate::infrastructure::services::backup_service::{BackupService, default_destination};
 
     let config = AppConfig::from_env();
@@ -426,8 +579,41 @@ async fn run_create(destination: Option<PathBuf>, profile: BundleProfile) -> u8 
     // other jobs.
     let gate = Arc::new(BackendWriteGate::new());
 
-    let dest = destination
-        .unwrap_or_else(|| default_destination(std::path::Path::new(&config.storage.root_dir)));
+    let (dest, archive_format) = match destination {
+        Some(given) => match resolve_destination(&given) {
+            Ok(path) => {
+                // A destination ending in `.zip` names the ARCHIVE, so the
+                // bundle directory is its stem and the packaging is implied.
+                // Said out loud, never assumed in silence.
+                match ArchiveFormat::from_extension(&path) {
+                    Some(inferred) => {
+                        println!(
+                            "  inferred --archive {} from the destination's suffix",
+                            inferred.extension()
+                        );
+                        let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                        (parent, Some(inferred))
+                    }
+                    None => (path, None),
+                }
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                return 2;
+            }
+        },
+        None => (
+            default_destination(std::path::Path::new(&config.storage.root_dir)),
+            None,
+        ),
+    };
+    // An explicit flag wins over the inference, and `value_parser` has already
+    // rejected anything but `zip`.
+    let archive_format = match archive {
+        Some("zip") => Some(ArchiveFormat::Zip),
+        Some(_) => None,
+        None => archive_format,
+    };
     if let Err(e) = std::fs::create_dir_all(&dest) {
         eprintln!("cannot create {}: {e}", dest.display());
         return 1;
@@ -447,11 +633,115 @@ async fn run_create(destination: Option<PathBuf>, profile: BundleProfile) -> u8 
                 "  dump: {} bytes, blobs: {} objects, {} bytes stored",
                 summary.dump_bytes, summary.blob_count, summary.blob_bytes
             );
+            // Packaging happens AFTER a whole bundle, never instead of one:
+            // `check`, `import_blobs` and retention all keep working on the
+            // directory, and the archive is what leaves the box.
+            if let Some(format) = archive_format {
+                match crate::infrastructure::services::backup_bundle::pack(&summary.layout, format)
+                {
+                    Ok((path, size)) => {
+                        println!("  archive: {} ({size} bytes)", path.display());
+                        println!(
+                            "  the DIRECTORY is still the bundle — `backup check` and \
+                             `backup restore` read that, not the archive"
+                        );
+                    }
+                    Err(e) => {
+                        // The bundle itself is sound; only the convenience copy
+                        // failed. Say so precisely rather than implying the
+                        // backup did not happen.
+                        eprintln!("the bundle was written, but packing it failed: {e}");
+                        return 1;
+                    }
+                }
+            }
             0
         }
         Err(e) => {
             eprintln!("backup failed: {e}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The local spellings, all three meaning one directory.
+    #[test]
+    fn every_local_form_resolves_to_the_same_path() {
+        for given in ["/srv/backup", "file:///srv/backup"] {
+            assert_eq!(
+                resolve_destination(Path::new(given)).unwrap(),
+                PathBuf::from("/srv/backup"),
+                "{given}"
+            );
+        }
+        // Relative stays relative — resolved by the OS, not here.
+        assert_eq!(
+            resolve_destination(Path::new("backups")).unwrap(),
+            PathBuf::from("backups")
+        );
+    }
+
+    /// A planned-but-unbuilt destination says so, and does not become a
+    /// directory named after its scheme.
+    #[test]
+    fn a_remote_locator_is_refused_as_not_yet_implemented() {
+        for given in ["s3://bucket/prefix", "azure://container/prefix"] {
+            let err = resolve_destination(Path::new(given)).unwrap_err();
+            assert!(err.contains("NOT YET IMPLEMENTED"), "{given}: {err}");
+            assert!(
+                err.contains("backup-and-restore.md"),
+                "{given}: a refusal for something DESIGNED must point at the design: {err}"
+            );
+        }
+
+        // THE POINT. Without the refusal that string is a relative path whose
+        // first component is the scheme, so the bundle lands in
+        // `./s3:/bucket/prefix` and the run reports success — discovered when
+        // the bundle is needed, which is the worst moment.
+        assert_eq!(
+            Path::new("s3://bucket/prefix")
+                .components()
+                .next()
+                .unwrap()
+                .as_os_str(),
+            "s3:"
+        );
+        assert!(Path::new("s3://bucket/prefix").is_relative());
+    }
+
+    /// An unknown scheme is refused too, and names the forms that work.
+    #[test]
+    fn an_unknown_scheme_names_the_working_forms() {
+        let err = resolve_destination(Path::new("ftp://host/x")).unwrap_err();
+        assert!(err.contains("not a destination this understands"), "{err}");
+        assert!(err.contains("file:///srv/backup"), "{err}");
+    }
+
+    /// `file://host/path` names another machine. Refused, not silently taken
+    /// as `./host/path`.
+    #[test]
+    fn a_file_url_with_a_host_is_refused() {
+        let err = resolve_destination(Path::new("file://nas/backups")).unwrap_err();
+        assert!(err.contains("names a host"), "{err}");
+        assert!(
+            err.contains("three slashes"),
+            "and says how to fix it: {err}"
+        );
+    }
+
+    /// A colon in a path is not a scheme.
+    #[test]
+    fn a_colon_in_a_path_is_not_a_scheme() {
+        for given in ["/srv/odd:name", "://weird"] {
+            assert_eq!(
+                resolve_destination(Path::new(given)).unwrap(),
+                PathBuf::from(given),
+                "{given}"
+            );
         }
     }
 }

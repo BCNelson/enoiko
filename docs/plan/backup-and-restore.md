@@ -259,6 +259,70 @@ Two consequences beyond the manifest:
   (`config.rs:3820-3840`). Ambiguity as an error rather than a precedence rule
   is the part worth copying.
 
+### Packaging: a directory by default, **zip** to ship — decided 2026-12-17
+
+Asked: should an archived bundle be `tgz:///backup/x.tgz` or
+`file+tgz://backup/x.tgz`? Neither, and the container is **zip**, not tar.gz.
+
+**The spelling first.** A URI scheme names WHERE something is; packaging is a
+separate axis. `tgz://` drops the transport (is `tgz:///x` local? then what is
+`tgz://bucket/x`?) and `file+tgz://` multiplies — you immediately need
+`s3+tgz://` and `azure+tgz://` and a rule for which half parses first.
+Compound schemes in the wild (`git+https://`, `jar:file:…`) compose
+PROTOCOLS, not containers. So the destination stays a location and packaging
+is a flag:
+
+```
+enoiko backup create --destination file:///backup --archive zip
+enoiko backup create --destination file:///backup/my-backup.zip   # inferred, and SAID
+```
+
+Suffix inference is worth having because an operator reads `.zip` without
+thinking, but it must print what it inferred — a packaging choice made
+silently is one nobody can audit later.
+
+**Why zip and not tar.gz.** Everything this format is built on is per-object,
+and a `.tar.gz` is a single compressed stream with no index:
+
+| operation | zip | tgz |
+|---|---|---|
+| `check --deep` one object | read that entry | decompress the whole archive |
+| `import_blobs` skipping objects already present | per entry | all or nothing |
+| count the objects | central directory | full pass |
+| future `s3://`: audit without downloading | **ranged GET per entry** | impossible |
+
+The last row decides it. §6's scrub exists to read bundles AT REST, and a zip
+on S3 can be audited with ranged reads while a tgz has to be pulled in full
+first. A container that forbids addressing one object by name is the wrong
+container for a content-addressed bundle.
+
+**Entry compression, per member:**
+
+- `blobs/**` → **STORED**. They are content-addressed chunks, frequently
+  already compressed or encrypted, so deflating them spends CPU for roughly
+  nothing — and STORED keeps each one byte-addressable, which is what makes
+  the ranged read above work at all.
+- `dump.sql` → **DEFLATE** for the CI fixture (plain SQL, compresses hard),
+  **STORED** for DR (`pg_dump -F c` is already compressed; double-compressing
+  costs time and gains nothing).
+- `manifest.json` → DEFLATE, irrelevant either way.
+
+**zip64**, because a real instance's bundle passes 4 GB and the 32-bit header
+limit is silent until it is not.
+
+**The archive is a packaging step AFTER a normal bundle**, not a different
+write path. `check`, `import_blobs` and §5's retention keep operating on the
+directory form; the archive is what leaves the box. This is also what keeps
+the interrupted-backup signal intact: the manifest is still written last
+inside the directory, and a truncated zip is separately detectable from its
+own central directory.
+
+**Honest cost:** on a Linux server `tar xzf` is the reflex and `.zip` is not.
+That is a real ergonomic tax, paid for a structural property — and the
+property is the reason bundles can be trusted months later.
+
+**Not implemented.** Today a bundle is a directory, full stop.
+
 ### Two profiles, one format
 
 | | DR profile | CI-fixture profile |
@@ -451,8 +515,16 @@ server stopped or pointed elsewhere.
 
 ### Where the destination lives
 
-A **backend locator**, not a path: `local:/srv/backup`, `s3://bucket/prefix`,
-`azure://container/prefix` — the same abstraction drives already use. That is
+A **backend locator**, not a path: `file:///srv/backup`, `s3://bucket/prefix`,
+`azure://container/prefix` — the same abstraction drives already use.
+
+> **Shipped:** the local half. `file:///path` and a plain `/path` both work;
+> `local:/path` is still accepted as the alias this section first used, since a
+> config written against it should not break. `s3://` and `azure://` are
+> REFUSED by name as not yet implemented — a bundle is written with `std::fs`
+> today, so accepting one would have written `./s3:/bucket/prefix` and reported
+> success. `--storage <entry>` picks which declared backend a RESTORE imports
+> into, defaulting to the one the restored database itself names. That is
 what makes same-provider server-side copy and the existing
 `backend_migration` walk available instead of a bespoke uploader. Config file
 with an `OXICLOUD_BACKUP_DESTINATION` override, like every other storage knob.

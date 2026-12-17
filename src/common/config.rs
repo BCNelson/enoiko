@@ -3919,6 +3919,15 @@ impl Default for PluginConfig {
 /// the opt-in.
 #[derive(Debug, Clone, Default)]
 pub struct BackupConfig {
+    /// Which declared storage entry a RESTORE imports blobs into, when
+    /// `--storage` is not given.
+    ///
+    /// Set in `.env` or the config file so an operator restoring onto new
+    /// hardware says it once rather than remembering a flag under pressure —
+    /// which is the moment a restore actually happens. The flag still wins, and
+    /// with neither the entry comes from the restored database's own
+    /// `auth.admin_settings`.
+    pub restore_storage: Option<String>,
     /// Where bundle directories are created —
     /// `OXICLOUD_BACKUP_DESTINATION`. `None` leaves scheduled backups off;
     /// `enoiko backup create --destination` still works without it.
@@ -3933,6 +3942,9 @@ impl BackupConfig {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .map(PathBuf::from),
+            restore_storage: env::var("OXICLOUD_BACKUP_RESTORE_STORAGE")
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
         }
     }
 

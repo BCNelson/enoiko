@@ -37,8 +37,16 @@ cd "$REPO"
 # when it was created, because its destination is a `mktemp -d` name.
 case "$BOOK" in
   playbook*)
-    BUNDLE="$(find "$HERE/$BOOK" -maxdepth 1 -type d -name 'backup-*' 2>/dev/null | head -1)"
-    [ -n "$BUNDLE" ] || { echo "[restore] no committed bundle under $HERE/$BOOK" >&2; exit 1; }
+    # The committed fixture IS the book directory — `manifest.json` sitting in
+    # it is what says so. The nested `backup-<version>-<timestamp>/` form is
+    # still accepted, because that is what `backup create` produces for an
+    # operator and a bundle copied in by hand will have that shape.
+    if [ -f "$HERE/$BOOK/manifest.json" ]; then
+      BUNDLE="$HERE/$BOOK"
+    else
+      BUNDLE="$(find "$HERE/$BOOK" -maxdepth 1 -type d -name 'backup-*' 2>/dev/null | head -1)"
+      [ -n "$BUNDLE" ] || { echo "[restore] no committed bundle under $HERE/$BOOK" >&2; exit 1; }
+    fi
     ;;
   tempbook*)
     POINTER="$HERE/.$BOOK-bundle"
@@ -65,7 +73,22 @@ source "$REPO/tests/common/cargo_build.sh"
 cargo_build_logged "Enoiko (debug)" --bin enoiko || { echo "[restore] build failed" >&2; exit 1; }
 BIN="$REPO/target/debug/enoiko"
 
+# A storage root for the imported objects.
+#
+# Without one the CLI falls back to the configured `storage.root_dir`, which in
+# a bare checkout is the repo's own `./storage` — so `tests/backup/restore.sh
+# playbook1` would quietly import a fixture's blobs into the working tree. The
+# caller may name one (the chain does, to keep the restored instance's bytes
+# apart from the seeded instance's); otherwise it is a temp directory that goes
+# away with the run.
+if [ -z "${OXICLOUD_STORAGE_PATH:-}" ]; then
+  OWN_STORAGE="$(mktemp -d "/tmp/enoiko-restore-$BOOK.XXXXXX")"
+  export OXICLOUD_STORAGE_PATH="$OWN_STORAGE"
+fi
+
 cleanup() {
+  # A storage root this script created is this script's to remove.
+  backup_rm_scratch "${OWN_STORAGE:-}"
   # The green database is a test artifact. Dropped unless the caller asked to
   # keep it for inspection, which is what a failing CI run wants.
   if [ "${BACKUP_KEEP_GREEN:-0}" = "1" ]; then
@@ -107,4 +130,9 @@ run_cli_env "OXICLOUD_CONFIG=$COMMON/server.env" \
 
 echo "[restore] ✅ $BOOK restores and verifies under this build"
 # Hand the name onward so a validate step can point a server at it.
-echo "$TARGET" > "$SEARCH/.last-restore"
+#
+# In the suite directory, not beside the bundle: a bundle can be anywhere —
+# the unpacked copy of an archive lives directly in /tmp — and writing a
+# dotfile next to it means writing into /tmp, or worse into a committed
+# fixture. `.last-restore` is gitignored here.
+echo "$TARGET" > "$HERE/.last-restore"

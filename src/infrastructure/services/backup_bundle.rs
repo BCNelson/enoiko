@@ -217,6 +217,149 @@ impl BundleLayout {
     }
 }
 
+/// How a finished bundle is packaged to leave the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    /// A single `.zip`, zip64, blobs STORED and the dump deflated only when it
+    /// is not already compressed. Decided 2026-12-17 over tar.gz — see the
+    /// plan's § Packaging. In short: a zip's central directory lets ONE object
+    /// be read without touching the rest, which is what `check --deep`,
+    /// idempotent import and a future ranged read from S3 all need, and a
+    /// single gzip stream forbids all three.
+    Zip,
+}
+
+impl ArchiveFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ArchiveFormat::Zip => "zip",
+        }
+    }
+
+    /// Infer from a destination's suffix, for the convenience spelling
+    /// `--destination …/my-backup.zip`. The caller SAYS what it inferred:
+    /// packaging chosen silently is packaging nobody can audit later.
+    pub fn from_extension(path: &Path) -> Option<Self> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("zip") => Some(ArchiveFormat::Zip),
+            _ => None,
+        }
+    }
+}
+
+/// Pack a finished bundle directory into a single archive beside it.
+///
+/// A packaging step AFTER a whole bundle, never a second write path: `check`,
+/// `import_blobs` and §5's retention keep working on the directory, and the
+/// manifest-written-last signal that distinguishes an interrupted backup from
+/// a corrupt one stays where it is.
+///
+/// Returns the archive's path and its size.
+pub fn pack(layout: &BundleLayout, format: ArchiveFormat) -> Result<(PathBuf, u64)> {
+    use zip::write::SimpleFileOptions;
+
+    let ArchiveFormat::Zip = format;
+    // APPEND the extension; never `with_extension`, which replaces everything
+    // after the first dot. A bundle directory is
+    // `backup-0.10.2-test1-85-g0e8be61b4-20261217T000337Z`, so
+    // `with_extension("zip")` produced `backup-0.10.zip` — the version turned
+    // into a file extension and the name stopped identifying anything. Caught
+    // the first time the zip chain ran.
+    let target = PathBuf::from(format!("{}.{}", layout.dir.display(), format.extension()));
+    let file = fs::File::create(&target).map_err(|e| io_err(&target, &e))?;
+    let mut zip = zip::ZipWriter::new(file);
+
+    // `large_file(true)` is zip64: a real instance's bundle passes 4 GB and
+    // the 32-bit header limit is silent until it is not.
+    let stored = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+    let deflated = SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(true);
+
+    // The manifest first so a reader can find out what this is cheaply — and
+    // because it is what a truncated archive is missing when it is missing
+    // anything.
+    let manifest = layout.manifest();
+    add_file(&mut zip, &manifest, MANIFEST_FILE, deflated)?;
+
+    // The dump: deflate only when it is not already compressed. `-F c` output
+    // re-deflates to nothing for real CPU, and plain SQL compresses hard.
+    let dump = layout.dump();
+    let dump_opts = if is_already_compressed(&dump)? {
+        stored
+    } else {
+        deflated
+    };
+    add_file(&mut zip, &dump, DUMP_FILE, dump_opts)?;
+
+    // Blobs STORED, always: content-addressed chunks are frequently already
+    // compressed or encrypted, and STORED keeps every one byte-addressable —
+    // which is the whole reason this is a zip.
+    let blobs = layout.blobs();
+    for shard in fs::read_dir(&blobs).map_err(|e| io_err(&blobs, &e))? {
+        let shard = shard.map_err(|e| io_err(&blobs, &e))?.path();
+        if !shard.is_dir() {
+            continue;
+        }
+        let shard_name = shard
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        for object in fs::read_dir(&shard).map_err(|e| io_err(&shard, &e))? {
+            let object = object.map_err(|e| io_err(&shard, &e))?.path();
+            if !object.is_file() {
+                continue;
+            }
+            let name = object
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            let entry = format!("{BLOBS_DIR}/{shard_name}/{name}");
+            add_file(&mut zip, &object, &entry, stored)?;
+        }
+    }
+
+    let finished = zip.finish().map_err(|e| BundleError::Io {
+        path: target.clone(),
+        detail: format!("finishing the archive: {e}"),
+    })?;
+    let size = finished.metadata().map(|m| m.len()).unwrap_or(0);
+    Ok((target, size))
+}
+
+fn add_file<W: std::io::Write + std::io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    source: &Path,
+    entry: &str,
+    options: zip::write::SimpleFileOptions,
+) -> Result<()> {
+    use std::io::Write as _;
+    zip.start_file(entry, options)
+        .map_err(|e| BundleError::Io {
+            path: source.to_path_buf(),
+            detail: format!("starting zip entry {entry}: {e}"),
+        })?;
+    let bytes = fs::read(source).map_err(|e| io_err(source, &e))?;
+    zip.write_all(&bytes).map_err(|e| io_err(source, &e))?;
+    Ok(())
+}
+
+/// Is this dump already a compressed container? `pg_dump -F c` writes a
+/// `PGDMP` header and compresses internally; plain SQL does not.
+fn is_already_compressed(dump: &Path) -> Result<bool> {
+    use std::io::Read as _;
+    let mut head = [0u8; 5];
+    let mut f = fs::File::open(dump).map_err(|e| io_err(dump, &e))?;
+    match f.read_exact(&mut head) {
+        Ok(()) => Ok(&head == b"PGDMP"),
+        // Shorter than five bytes cannot be a custom dump.
+        Err(_) => Ok(false),
+    }
+}
+
 /// What `audit_objects` found.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ObjectAudit {

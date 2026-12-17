@@ -180,10 +180,10 @@ impl BackupService {
     /// for a CI fixture (a regenerated fixture should be reviewable in a
     /// diff).
     async fn write_dump(&self, path: &Path, profile: BundleProfile) -> Result<u64, DomainError> {
-        let format = match profile {
-            BundleProfile::Dr => "c",
-            BundleProfile::CiFixture => "p",
-        };
+        // From `BundleProfile::dump_format`, not decided here: the RESTORE has
+        // to pick its tool from the same answer, and when the two decided
+        // separately a fixture bundle came out unrestorable.
+        let format = profile.dump_format().pg_dump_flag();
         let file = std::fs::File::create(path).map_err(|e| {
             DomainError::internal_error("Backup", format!("create {}: {e}", path.display()))
         })?;

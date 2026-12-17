@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "product": "enoiko",
+  "product_version": "0.10.2-test1-85-g0e8be61b4",
+  "migration_head": "20261215120000",
+  "profile": "ci_fixture",
+  "backend_kind": "v1-plaintext",
+  "backend_locator": "/tmp/enoiko-record.4BUHDS",
+  "blob_count": 6,
+  "blob_bytes": 6925,
+  "blob_bytes_measured": 6,
+  "blob_logical_bytes": 6835,
+  "blob_referenced_count": 6,
+  "blob_format_max": 1,
+  "dump_sha256": "4bc6b96539e2ade0af6c1a6e2cc35c4cb8a85ca210b5c878105d834ccd718c42",
+  "window_start": "2026-12-17T00:09:05.857151Z",
+  "window_end": "2026-12-17T00:09:06.037412Z",
+  "source": "live",
+  "encryption": {
+    "kind": "none"
+  }
+}

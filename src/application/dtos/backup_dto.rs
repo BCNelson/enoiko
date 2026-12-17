@@ -44,6 +44,34 @@ pub const PRODUCT_VERSION: &str = env!("OXICLOUD_VERSION");
 /// `docs/plan/chunk-compression.md` ships.
 pub const BLOB_FORMAT_MAX: u16 = 1;
 
+/// How a profile's dump is written, and therefore how it must be read back.
+///
+/// Declared ONCE because the two sides used to decide separately, and a plain
+/// dump handed to `pg_restore` fails with "input file appears to be a text
+/// format dump" — which is how a `CiFixture` bundle turned out to be
+/// unrestorable the first time one was recorded. The backup picks the
+/// `pg_dump` flag from this; the restore picks the TOOL from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpFormat {
+    /// `pg_dump -F p`, replayed with `psql`. Reviewable in a diff, which is
+    /// what a committed fixture wants — and greppable, which is how the
+    /// recorder proves no credential table carries data.
+    PlainSql,
+    /// `pg_dump -F c`, replayed with `pg_restore`. Compact, and the only
+    /// format that supports selective restore.
+    Custom,
+}
+
+impl DumpFormat {
+    /// The `-F` value `pg_dump` wants.
+    pub fn pg_dump_flag(self) -> &'static str {
+        match self {
+            DumpFormat::PlainSql => "p",
+            DumpFormat::Custom => "c",
+        }
+    }
+}
+
 /// Which of the two profiles a bundle was taken under. They share one format;
 /// what differs is size, lifetime, dump encoding and whether `expected.json`
 /// is present.
@@ -54,6 +82,16 @@ pub enum BundleProfile {
     Dr,
     /// A few KB, committed, kept forever, restored by every later version.
     CiFixture,
+}
+
+impl BundleProfile {
+    /// Which dump format this profile produces.
+    pub fn dump_format(self) -> DumpFormat {
+        match self {
+            BundleProfile::Dr => DumpFormat::Custom,
+            BundleProfile::CiFixture => DumpFormat::PlainSql,
+        }
+    }
 }
 
 /// How the bundle was captured. Recorded now although only `Live` is
