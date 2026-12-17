@@ -847,6 +847,29 @@ getting populated on the way in.
 So the answer to "`.incoming-blobs` then move?" is: that is exactly the right
 shape, and it is already built, one layer down, for the normal write path.
 
+### A full restore is a PIVOT, and everything newer becomes reclaimable
+
+Stated because it reads as data loss to anyone who was not told. Confirmed as
+intended 2026-12-17.
+
+A mode A restore takes the instance back to the bundle's moment. Rows written
+after it are not in the restored database, so the blobs they referenced are
+referenced by nothing — ordinary orphans, which `dedup_gc` queues and
+`backend_reclaim` unlinks on its own cadence. Nothing is lost AT restore time:
+the import only adds, so between promote and the next reclaim the backend holds
+the union of both generations and a mistaken promote is still recoverable. The
+reclaim is the point of no return.
+
+That is correct for disaster recovery — the RPO was accepted when the bundle
+was chosen — and it is the wrong tool for "a user purged their trash, give me
+yesterday's folder back": that recovers one folder and discards every upload
+since. Which is the case mode B exists for, and the reason open question 6
+(tool or runbook) matters: a runbook whose critical step is "and do not run
+`backend_reclaim`" is a step someone will skip.
+
+The one-hour orphan grace does NOT soften this. It protects objects created
+recently, not objects orphaned by moving the database backwards in time.
+
 ### The pivot belongs to the database half
 
 Because rows cannot be half-merged. Two shapes, one per mode:
