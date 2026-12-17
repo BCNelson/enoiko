@@ -244,7 +244,7 @@ POST {{base_url}}/api/files/upload
 Authorization: Bearer {{bob_token}}
 [MultipartFormData]
 folder_id: {{folder_id}}
-file: file,fixtures/{{pb_bob_wrote_name}}; image/png
+file: file,fixtures/{{pb_bob_wrote_name}}; text/plain
 
 HTTP 201
 

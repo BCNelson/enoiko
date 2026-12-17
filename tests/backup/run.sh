@@ -7,21 +7,26 @@
 #
 #   tests/backup/run.sh                  # all of them, in order
 #   tests/backup/run.sh guard            # the deletion guard refuses what it must
+#   tests/backup/run.sh fixtures         # audit the committed bundles — NO database
 #   tests/backup/run.sh chain            # the round trip, bundle as a directory
 #   tests/backup/run.sh chain-zip        # the same, through a single-file archive
 #   tests/backup/run.sh playbook1        # the committed fixture, restored by THIS build
 #
-# Each scenario provisions its own database (`spawn-db.sh` does `down -v`
-# first), so they are independent and the order below is for reading, not for
-# correctness. They all WIPE the test database on 5433 — nothing else may be
-# using it.
+# `guard` and `fixtures` need NO database — they are pure checks over the repo,
+# which is why they run first: a broken guard or a damaged committed bundle
+# should be named as such, not discovered later as a restore regression.
+#
+# The rest each provision their own (`spawn-db.sh` does `down -v` first), so
+# they are independent and the order among them is for reading rather than
+# correctness. Those WIPE the test database on 5433 — nothing else may be using
+# it while they run.
 # =============================================================
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$(cd "$HERE/../.." && pwd)"
 
-ALL=(guard chain chain-zip playbook1)
+ALL=(guard fixtures chain chain-zip playbook1)
 SELECTED=("$@")
 [ ${#SELECTED[@]} -eq 0 ] && SELECTED=("${ALL[@]}")
 
@@ -41,6 +46,10 @@ run_scenario() {
     # First, because everything after it deletes scratch directories and this
     # suite has already demonstrated what a computed `rm -rf` does.
     guard)     bash "$HERE/guard-test.sh" ;;
+    # Second, and before anything that needs a database: it audits the
+    # COMMITTED bundles where they lie, so a fixture damaged in the repo is
+    # named as such instead of surfacing later as a restore regression.
+    fixtures)  bash "$HERE/check-fixtures.sh" ;;
     chain)     bash "$HERE/chain.sh" ;;
     chain-zip) bash "$HERE/chain.sh" --archive zip ;;
     # The upgrade check: a bundle recorded by an earlier release, restored and
