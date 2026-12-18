@@ -1,7 +1,12 @@
 # Plan — Backup and restore: one bundle format, two profiles
 
-**Status:** design captured 2026-10-15, **not started**. Triggered by the state
-of the tooling this replaced: `scripts/backup.sh` (deleted) was five
+**Status:** design captured 2026-10-15, **§0 through §7 shipped** as of
+2026-12-18 (`feat/backup-and-restore`). What remains is listed in the table
+below and in each phase: selective recovery (§3 mode B) is an open case, §7's
+sample reads and deep mode are not built, and `pg_restore --list` for
+dump-parse validation is unwired.
+
+Triggered by the state of the tooling this replaced: `scripts/backup.sh` (deleted) was five
 lines of hardcoded sandbox `pg_dump` with no error handling, and
 [`scripts/restore.sh`](../../scripts/restore.sh) — which is careful and
 well-reasoned — covers the database only, and says so:
@@ -33,13 +38,13 @@ Progress, kept current as work lands:
 |---|---|
 | §0 delete `backup.sh` | **SHIPPED** — `enoiko backup create` + `BackupService`; the script is gone, its defects were the acceptance criteria |
 | §0b `storage.blobs.stored_bytes` | **SHIPPED** — `20261215120000_blobs_stored_bytes.sql`; new writes populate it from `put_blob*`'s return, pre-existing rows stay NULL |
-| §1 bundle format + manifest | **NOT STARTED** — the foundation everything composes on |
+| §1 bundle format + manifest | **SHIPPED** — `manifest.json` + `dump.sql` + `blobs/<aa>/<hash>.blob`, the backend's own layout; `blob_hash_sum` proves the object SET, not just its size |
 | §2 backup as a registry job | **SHIPPED** — plain `JobHandler` (no pause state by construction), registered only when a destination is configured — DB dump + blob copy, ordering, reclaim interlock |
-| §3 restore + verification gate | **NOT STARTED** — asymmetric version rule, consistency pass, two modes (full / selective) |
-| §4 CI fixture profile | **NOT STARTED** — `expected.json` and the harness |
-| §5 retention by reachability | **NOT STARTED** — N dumps over one blob set |
-| §6 scrub at rest | **NOT STARTED** — `backend_consistency ?deep=true` with the manifest as its registry side; interval coupled to §5's window |
-| §7 restore exercise | **NOT STARTED** — scheduled unpromoted restore of a real bundle; `restore` minus the promote, plus teardown |
+| §3 restore + verification gate | **SHIPPED (mode A)** — `prepare`/`verify`/`promote`, blob import re-hashing every object, `psql` or `pg_restore` chosen from the profile. Mode B (selective) is an OPEN CASE |
+| §4 CI fixture profile | **SHIPPED bar `expected.json`** — `tests/backup/playbook1/` is committed and restored by `just test-backup`; the generated expectations manifest is still open |
+| §5 retention | **SHIPPED** — hard links share bytes between generations, so retention is whole generations by count AND age with no ref-counting; read-only until `repair=true` |
+| §6 scrub at rest | **SHIPPED** — `backup check --deep` is the path (operator's cron, no server-side cadence); `backup_scrub` is the same checks with findings and alert sinks |
+| §7 restore exercise | **SHIPPED without sample reads** — `backup_exercise` restores a real bundle, verifies it, tears it down; reading files back through the API needs a booted server and is not built |
 
 ---
 
@@ -321,7 +326,15 @@ own central directory.
 That is a real ergonomic tax, paid for a structural property — and the
 property is the reason bundles can be trusted months later.
 
-**Not implemented.** Today a bundle is a directory, full stop.
+**SHIPPED** as `--archive zip`, inferred from a `.zip` destination and said out
+loud when inferred. The bundle is still the DIRECTORY — `check`, `restore` and
+retention all read that — and the archive is the copy that leaves the box.
+`tests/backup/run.sh chain-zip` proves it round-trips: the written directory is
+DELETED and the restore reads a bundle unpacked from the archive, so an empty
+or incomplete archive fails there instead of passing quietly.
+
+Reading a `.zip` directly is NOT implemented: `check` and `restore` want an
+unpacked directory, which is the asymmetry someone will trip on.
 
 ### Two profiles, one format
 
@@ -1970,8 +1983,11 @@ What it covers, in the order an operator meets it:
    to pass `--revoke-sessions`.
 6. **Set up the exercise (§7)** — cadence, what a failed run looks like, and
    that a run which did not happen alerts too.
-7. **Recover one deleted thing** — Mode B in runbook form, since that is the
-   request an operator actually gets.
+7. **Recover one deleted thing** — today the honest answer is the PIVOT:
+   restore, verify, switch `DATABASE_URL`, restart, and accept losing writes
+   since the bundle. Say that cost plainly. Mode B (recovering one document
+   without the pivot) is an open case, so the runbook must not imply a path
+   that does not exist.
 
 One testable property to keep it honest: **every operator-visible refusal in
 the code appears here with what to do about it.** The version refusal, the
