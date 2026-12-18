@@ -1425,14 +1425,23 @@ filesystem frees them only when the last generation holding them goes — an
 upper bound on what `df` will show, said in the field name rather than left for
 someone to discover from a number that did not move.
 
-### The scrub can now have a cadence
+### What this means for the scrub — decided 2026-12-18: nothing scheduled
 
-§6 shipped without one because the interval must be shorter than the retention
-window and that window did not exist. It does now: with the defaults — 7 by
-count, 30 days by age — the oldest generation an operator can rely on is 30
-days old, so a scrub interval of **a week** leaves four chances to notice rot
-before the last clean copy ages out. That is a decision for whoever sets
-`OXICLOUD_JOBS_SCHEDULED`, and it is now a decision they can make.
+§6 shipped without a cadence because the interval must be shorter than the
+retention window and that window did not exist. It exists now — but the answer
+is **still no server-side cadence**: operators run `enoiko backup check --deep`
+themselves, from cron, like `geoip update`.
+
+The window is what tells them how often. With the defaults — 7 by count, 30
+days by age — the oldest generation they can rely on is 30 days old, so a
+**weekly** check leaves four chances to notice rot before the last clean copy
+ages out. That number is now derivable, which is what §5 actually unblocked.
+
+The cost of this choice is honest: a scrub nobody schedules is a scrub that
+does not run, and the `backup_scrub` job's alert sinks only fire when something
+triggers it. The operator guide therefore has to say "put this in cron" in the
+same breath as "configure a destination" — a backup nobody verifies is a
+hypothesis, and that is now explicitly the operator's hypothesis to test.
 
 ### Superseded design notes (kept for the reasoning)
 
@@ -1637,7 +1646,23 @@ is the part worth testing — which kind, which severity, what detail — and
 `JobStore` is a fifteen-method trait whose only role here is to be written to.
 A double for it would be more code than the function and would test the double.
 
-### Cadence — unresolved, and deliberately not defaulted
+### Cadence — the operator's cron, not the scheduler
+
+**Decided 2026-12-18: no server-side cadence.** `enoiko backup check --deep` is
+the path, run from cron by whoever owns the destination — the same shape as
+`geoip update`, which this codebase already refuses to do on its own.
+
+`backup_scrub` stays registered and admin-triggerable: it is the same checks
+with findings, severities and alert sinks attached, which a CLI run prints to
+a terminal nobody is watching. Trigger it when something looks wrong, or
+schedule it deliberately through `OXICLOUD_JOBS_SCHEDULED` — but nothing here
+decides that for an operator.
+
+Interval guidance, since §5 now makes it derivable: shorter than the retention
+window. With the defaults (7 by count, 30 days by age) a weekly check gives
+four chances to catch rot before the last clean generation ages out.
+
+### Earlier framing (kept for the reasoning)
 
 §6's rule stands: **the scrub interval must be shorter than the retention
 window**, or rot outlives every clean generation. With 30 daily bundles and a
@@ -1924,6 +1949,15 @@ What it covers, in the order an operator meets it:
    landfill. § Not in the bundle is correct but reads as reference; here it
    needs to read as a warning.
 4. **Verify one** — `verify`, what it proves, and that it needs the key.
+4b. **Put `enoiko backup check --deep` in cron**, in the same breath as step 1.
+   Decided 2026-12-18: Enoiko schedules no scrub of its own, so this step IS
+   the scrub — and a destination configured without it is a backup nobody
+   verifies, which is a hypothesis rather than a backup. How often: more often
+   than the retention window (§5), which with the default policy means weekly.
+   Say what a failure looks like — non-zero exit, the object named and both
+   hashes printed — and that `backup_scrub` is the same checks with the alert
+   sinks attached, for operators who would rather be paged than read cron
+   mail.
 5. **Restore** — the four steps, where it stops, what `promote` does, and when
    to pass `--revoke-sessions`.
 6. **Set up the exercise (§7)** — cadence, what a failed run looks like, and

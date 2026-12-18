@@ -101,6 +101,13 @@ pub enum Action {
         /// members, object count, dump checksum) catch a truncated or
         /// interrupted bundle on their own. On for anything that has sat at
         /// rest, which is where bit-rot lives.
+        ///
+        /// RUN THIS FROM CRON. Enoiko schedules no scrub of its own, for the
+        /// same reason it never downloads a GeoIP database on its own. How
+        /// often: more often than your retention window, or rot outlives every
+        /// clean generation — with the default policy (keep 7, keep 30 days)
+        /// weekly gives four chances to notice before the last good copy ages
+        /// out.
         #[arg(long)]
         deep: bool,
     },
