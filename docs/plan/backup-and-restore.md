@@ -1368,13 +1368,107 @@ generation is data, not code.
 
 ---
 
-## §5 — Retention by reachability **NOT STARTED**
+## §5 — Retention **NOT STARTED — design for review, 2026-12-18**
 
-Keep N dumps against one shared blob store. A blob in the backup store is
-reclaimable only once **no retained dump references it** — the same ref-count
-shape as production, with far simpler inputs.
+### The premise this phase was written on is not true yet
 
-CI fixtures are exempt: they are retained indefinitely and deliberately small.
+"Keep N dumps against one shared blob store" assumes the generations share
+their blobs. They do not. `copy_blobs` writes into the bundle's OWN
+`blobs/<aa>/<hash>.blob`, so **every generation is a full copy** — measured, not
+assumed: two bundles of one unchanged 344K instance occupy 688K at the
+destination, with separate inodes for every object.
+
+At the 10k-user target that is the whole problem. A 1 TB instance kept for 30
+daily generations is 30 TB of destination, for one terabyte of distinct bytes.
+So §5 is not "delete the old ones"; the storage question comes first and
+retention follows from however it is answered.
+
+### Three shapes, and what each costs
+
+**A — a shared pool at the destination.** `<dest>/blobs/<aa>/<hash>.blob`
+beside `<dest>/backup-<v>-<ts>/{manifest.json,dump.sql}`. A generation stops
+being self-contained: restoring one needs the pool as well.
+
+Reachability then needs the hash SET per generation, and the manifest has a
+count and a sum — neither does set arithmetic. So it also needs a
+`blobs.list` per generation (one hash per line: 6.4 MB at 100k blobs, 640 MB at
+10M). Retention becomes union-of-retained-lists, then delete what is outside it
+— production's ref-count shape, as the phase intended, with production's
+failure modes too.
+
+**B — hard links into a destination-level pool.** Each generation keeps its own
+`blobs/` tree, but every object is a LINK to one inode. One copy of each
+distinct object however many generations reference it; retention is `rm -rf`
+on a generation and the filesystem reclaims when the last link goes.
+
+No ref-count bookkeeping at all — the filesystem already does it, atomically,
+and has for fifty years. A change inside `copy_one` (try `hard_link`, fall back
+to a copy across filesystems), not a format change: no manifest field, no
+layout change, no fixture change, and a generation stays restorable on its own.
+
+**C — keep full copies, retain by deleting whole generations.** What exists
+today plus a policy. Simplest; defensible for a small instance; indefensible at
+the target.
+
+### Recommendation: B, and A only when a remote destination needs it
+
+B deletes the hardest part of this phase rather than implementing it. The
+reachability question — which objects may go — is exactly what link counts
+answer, and delegating it avoids the class of bug that `dual refcount
+divergence` and `manifest_refcount_mismatch` are already in the repo to record.
+
+**The honest cost, stated because it reads like a feature.** Full copies look
+like redundancy: 30 generations, 30 independent sets of bytes, one rots and 29
+remain. Hard links give that up — a corrupted object is corrupted for every
+generation that links it.
+
+That trade is right, because the redundancy was never real: **all 30 copies are
+on one filesystem.** The disk that loses one loses them all, and the bit-rot
+case is what §6's scrub exists to catch while an earlier clean generation
+survives. Genuine redundancy is a SECOND DESTINATION — another disk, another
+host, offsite — not thirty copies behind one controller. An operator who wants
+independent copies should be told to add a destination, not to keep more
+generations.
+
+Where B does not reach: S3 and Azure have no hard link. Their analogue is a
+shared prefix with server-side copy, which is A's shape — so A is not
+discarded, it is deferred until a remote destination exists (§ Where the
+destination lives: still local-only).
+
+### Retention policy itself, once storage is answered
+
+Whole generations, by age and count, never by blob. With B the policy is the
+entire feature:
+
+- keep the last N (count), and/or everything newer than D (age) — both, with
+  the UNION retained, so a long quiet period cannot leave zero generations;
+- never delete the only generation, whatever the policy says;
+- never delete a generation a scrub has reported `data_loss` against without
+  the operator saying so — the broken one is evidence;
+- delete oldest-first, and verify the NEWER one before removing the older, so a
+  failed verification stops the deletion rather than following it.
+
+**CI fixtures are exempt**: retained indefinitely, deliberately small, and
+committed to git rather than living at a destination.
+
+### The coupling to §6, which is why this is next
+
+`backup_scrub` ships with no default cadence, because §6's rule is that the
+scrub interval must be shorter than the retention window or rot outlives every
+clean generation. That window is this phase's output. Once a policy exists the
+scrub can default to something defensible instead of staying admin-triggered.
+
+### Open, pending review
+
+- **Shape A, B or C** — recommendation above, not yet decided.
+- **Does `backup create` take the policy, or a separate job?** A separate job
+  can run on its own cadence and refuse to delete what a scrub flagged; folding
+  it into the backup makes "the backup also deleted something" one operation an
+  operator cannot stage.
+- **Does retention need the write-but-not-delete credential split?** §2 argues
+  the backup credential should not be able to delete, which means retention
+  runs as a different principal. With B that principal needs `rm` on the
+  destination, which is the same power. Unresolved.
 
 ---
 
