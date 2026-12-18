@@ -1368,7 +1368,75 @@ generation is data, not code.
 
 ---
 
-## §5 — Retention **NOT STARTED — design for review, 2026-12-18**
+## §5 — Retention **SHIPPED**
+
+`backup_retention`, a recoverable job over the generations at the destination.
+Registered only when `OXICLOUD_BACKUP_DESTINATION` is set, admin-triggered, and
+READ-ONLY until asked: `Mutates::OnRepairOnly`, with the opt-in spelled
+`repair` like every other job here rather than a bespoke `apply`.
+
+| parameter | default | |
+|---|---|---|
+| `keep_count` | 7 | newest N, whatever their age |
+| `keep_days` | 30 | everything newer than D, whatever the count |
+| `repair` | false | actually delete |
+
+`keep_count` and `keep_days` are a **union**, which is the whole policy in one
+word. With age alone a quiet period empties the destination — three months
+without a backup and nothing is left, when the last good generation is exactly
+what three months of inattention calls for. With count alone, a burst of hourly
+backups throws away last week. Each covers the other's failure mode.
+
+### Three refusals, each of which outranks the policy
+
+- **never the only generation.** A policy that empties the destination is a
+  policy misconfigured, and the cost of obeying it is total.
+- **never one a scrub flagged `data_loss`.** The broken generation is evidence:
+  deleting the proof is how "we think it was corrupt" ends an incident review.
+  Reported as `kept_as_evidence` so an operator sees the policy WOULD have
+  taken it.
+- **nothing at all, if the newest RETAINED generation does not verify.**
+  Removing older copies while the newest is broken is the worst available order
+  of operations, and the entire reason to keep N is that one of them is good.
+  Verification is cheap — structure, set, dump checksum, no bytes — and a
+  failure stops the deletion rather than following it.
+
+A generation whose name will not parse as a date is also kept. Conservative on
+purpose: deleting something nobody can date is worse than keeping clutter.
+
+### No default cadence, for a sharper reason than the scrub's
+
+This one DELETES. A cadence shipped by default would mean an operator who
+merely configured a destination finds generations disappearing on a policy they
+never chose. `repair=false` already makes a plain run read-only — but scheduled
+AND read-only would train them to ignore its output, which is worse than asking
+them to schedule it deliberately.
+
+### Verified through the API, on three real generations
+
+| run | stats | on disk |
+|---|---|---|
+| `keep_count=1` | `retained=1 removable=2 deleted=0 repair=false` | 3 — untouched |
+| `keep_count=1&repair=true` | `deleted=2 logical_bytes=650202` | 1 (976K → 344K) |
+| `keep_count=0&repair=true` on the last | `retained=1 removable=0` | 1 |
+
+`logical_bytes` is named so because linked objects are counted whole while the
+filesystem frees them only when the last generation holding them goes — an
+upper bound on what `df` will show, said in the field name rather than left for
+someone to discover from a number that did not move.
+
+### The scrub can now have a cadence
+
+§6 shipped without one because the interval must be shorter than the retention
+window and that window did not exist. It does now: with the defaults — 7 by
+count, 30 days by age — the oldest generation an operator can rely on is 30
+days old, so a scrub interval of **a week** leaves four chances to notice rot
+before the last clean copy ages out. That is a decision for whoever sets
+`OXICLOUD_JOBS_SCHEDULED`, and it is now a decision they can make.
+
+### Superseded design notes (kept for the reasoning)
+
+## §5 — Retention (design, 2026-12-18)
 
 ### The premise this phase was written on is not true yet
 

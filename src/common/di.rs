@@ -4156,6 +4156,38 @@ impl AppServiceFactory {
                 .await;
         }
 
+        // §5 — retention. Beside the scrub, and registered on the same
+        // condition: no destination, no job.
+        //
+        // Also NO default interval, and for a sharper reason than the scrub's.
+        // This one DELETES. A cadence shipped by default would mean an
+        // operator who merely configured a destination finds generations
+        // disappearing on a policy they never chose. `repair=false` already
+        // makes a plain run read-only, but the pairing — scheduled AND
+        // read-only — would train them to ignore its output, which is worse
+        // than asking them to schedule it deliberately.
+        if let Some(destination) = self.config.backup.destination.clone()
+            && let Some(db) = app_state.db_pool.clone()
+        {
+            let job_store_provider_dyn: Arc<
+                dyn crate::infrastructure::scheduler::JobStoreProvider,
+            > = app_state.core.job_store_provider.clone();
+            app_state
+                .core
+                .job_registry
+                .register_recoverable_job(
+                    Arc::new(
+                        crate::infrastructure::services::backup_retention_service::BackupRetentionService::new(
+                            destination,
+                            db,
+                        ),
+                    ),
+                    job_store_provider_dyn,
+                    None,
+                )
+                .await;
+        }
+
         // Start the periodic-job scheduler AFTER every native service has
         // finished registering its jobs on `core.job_registry`. Starting
         // it earlier would race the first tick against late registrations.
