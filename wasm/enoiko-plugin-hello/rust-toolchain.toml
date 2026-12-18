@@ -1,0 +1,25 @@
+# Pins the toolchain that builds the COMMITTED .wasm fixtures in
+# `tests/fixtures/plugins/`.
+#
+# Their reproducibility depends on both sides using the same rustc, and even a
+# patch bump shifts codegen. `.github/workflows/ci.yml`'s `plugins` job pins
+# the same version via `dtolnay/rust-toolchain@1.96.1`. **Bump both together.**
+#
+# Until this file existed, `scripts/build-plugin-hello.sh` and that workflow
+# both claimed the pin lived here while it did not, so every local build used
+# whatever rustc the contributor happened to have. On 1.100.1 that produced
+# fixtures 1–3 KB larger than the committed ones — six modified binaries with
+# no source change, which is indistinguishable from a real diff until someone
+# checks `rustc --version`.
+#
+# Deliberately NOT tracking a newer release: moving forward means regenerating
+# all six fixtures and bumping the CI pin in the same commit, which is a change
+# worth reviewing on its own rather than riding along with unrelated work.
+[toolchain]
+channel = "1.96.1"
+targets = ["wasm32-unknown-unknown"]
+# `just plugin-check` runs `cargo fmt` and `cargo clippy` in this directory, so
+# the pinned toolchain needs both. Without them the recipe fails with
+# "'cargo-fmt' is not installed for the toolchain '1.96.1-...'" — rustup
+# installs a component on demand only when the toolchain file asks for it.
+components = ["rustfmt", "clippy"]

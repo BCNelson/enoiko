@@ -23,18 +23,37 @@ OUT=tests/fixtures/plugins
 export CARGO_TARGET_DIR="$PWD/$CRATE/target"
 ARTIFACT="$CRATE/target/wasm32-unknown-unknown/release/oxicloud_plugin_hello.wasm"
 
-# Reproducibility: the CI plugins job runs `git diff --exit-code` against
-# the committed fixtures, so any environment drift (absolute paths in
-# debug info, incremental caches, host-specific codegen) breaks the check.
-#   * `--remap-path-prefix` strips the source directory from any residual
-#     path strings (panic message file paths mostly).
-#   * `CARGO_INCREMENTAL=0` forces a from-scratch compilation — incremental
-#     artifacts are not bit-reproducible across cache states.
-# The Rust version itself is pinned via
-# `wasm/enoiko-plugin-hello/rust-toolchain.toml`; keep it in sync with
-# the CI action tag in `.github/workflows/ci.yml` (`plugins` job).
+# Reproducibility: rebuilding these fixtures on any machine, on the pinned
+# toolchain, must produce byte-identical output. Nothing enforces that yet —
+# the `plugins` job in `.github/workflows/ci.yml` rebuilds them and says so
+# explicitly ("no `git diff --exit-code` staleness check"). It CAN now, which
+# it could not before 2026-12-18, because three things were wrong:
+#
+#   * only the crate directory was remapped, so `~/.cargo/registry` and the
+#     rustup sysroot leaked into panic-location strings. The committed
+#     fixtures carried `/Users/<name>/.cargo/...` — unreproducible anywhere
+#     else by construction;
+#   * the pin below was referenced by this comment and by ci.yml while the
+#     file did not exist, so every local build used whatever rustc happened
+#     to be default;
+#   * cargo ran from the repo root, where rustup resolves the toolchain, so
+#     even once the file existed it was ignored (see `build()`).
+#
+# The three remaps together leave zero machine-specific strings in the output
+# — verify with `strings … | grep -cE '/Users/|/home/|\.rustup|\.cargo'`,
+# which must print 0.
+#
+#   * `--remap-path-prefix` ×3 — crate dir, cargo registry, rustup sysroot.
+#   * `CARGO_INCREMENTAL=0` — incremental artifacts are not bit-reproducible
+#     across cache states.
+#
+# The Rust version is pinned in `wasm/enoiko-plugin-hello/rust-toolchain.toml`;
+# keep it in sync with the action tag in ci.yml's `plugins` job. Bump both
+# together, and regenerate the fixtures in the same commit — a toolchain bump
+# changes every byte.
 export CARGO_INCREMENTAL=0
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD/$CRATE=."
+SYSROOT="$(cd "$CRATE" && rustc --print sysroot)"
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD/$CRATE=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/registry --remap-path-prefix=$SYSROOT=/sysroot"
 
 # Needs the wasm32-unknown-unknown target's std. In the devenv this comes from
 # `languages.rust.targets` in devenv.nix; otherwise run
@@ -46,10 +65,16 @@ mkdir -p "$OUT"
 build() {
     local variant="$1"; shift
     echo "building $variant.wasm ${*:+(features: ${*#--features })}"
-    cargo build \
-        --manifest-path "$CRATE/Cargo.toml" \
-        --target wasm32-unknown-unknown \
-        --release "$@"
+    # Run cargo FROM the crate directory, in a subshell. Rustup picks the
+    # toolchain from the CURRENT DIRECTORY, not from `--manifest-path`, so
+    # building from the repo root silently used the root's rustc and ignored
+    # `$CRATE/rust-toolchain.toml` — which is the pin these fixtures'
+    # reproducibility depends on. That cost six "modified" binaries with no
+    # source change (1.96.1 → 1.100.1 grew each by 1–3 KB).
+    #
+    # Nothing moves: CARGO_TARGET_DIR is absolute, and $ARTIFACT / $OUT stay
+    # repo-root-relative because the cd is scoped to the subshell.
+    ( cd "$CRATE" && cargo build --target wasm32-unknown-unknown --release "$@" )
     cp "$ARTIFACT" "$OUT/$variant.wasm"
 }
 
