@@ -51,6 +51,7 @@ Every regression that reaches a reviewer or a user comes back as a new test in t
 ### Storage & Files
 - [Drives](/guide/drives) — Personal + Shared spaces with per-drive quota, members, and policies
 - [Backend Storage](/guide/backend-storage) — Local disk, S3, Azure; multiple backends side-by-side; live migration between them
+- [Backup and restore](/guide/backup) — Take one, test it without restoring, rehearse a restore, restore for real; retention
 - Drag-and-drop upload, multi-file, grid & list views
 - Chunked uploads (TUS-like, parallel, resumable, MD5 integrity)
 - BLAKE3 content-addressable file deduplication with ref-counting
