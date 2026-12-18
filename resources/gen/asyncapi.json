@@ -1266,7 +1266,7 @@
       "url": "https://opensource.org/licenses/MIT"
     },
     "title": "Enoiko message bus",
-    "version": "0.10.1"
+    "version": "0.10.2-test1"
   },
   "operations": {
     "collabFlush": {
