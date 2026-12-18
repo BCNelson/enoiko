@@ -874,13 +874,21 @@ recently, not objects orphaned by moving the database backwards in time.
 
 Because rows cannot be half-merged. Two shapes, one per mode:
 
-**Mode B — a temp schema inside the LIVE database.** `pg_restore` the bundle's
-dump into `restore_<timestampZ>` rather than a separate database: one
-connection, one transaction, FK checks against live rows, and no `postgres_fdw`.
-Then query it to find what to recover, `INSERT … SELECT` into the live tables
-in a single transaction, and `DROP SCHEMA … CASCADE`. The temp schema is the
-"temp entry" you described, and keeping it inside the same database is what
-makes the final step atomic.
+**Mode B — selective recovery. OPEN CASE, deferred 2026-12-18.** The purpose
+of this work is recoverable data, and the pivot delivers it; getting one
+document back from the window between a backup and now waits for someone who
+needs it.
+
+Two facts for whoever picks it up:
+
+- **The original design does not work as written.** It proposed `pg_restore`
+  into a schema inside the LIVE database, but `pg_dump` qualifies every table
+  as `storage.*` and `pg_restore` cannot remap a schema. Start from a separate
+  database and a `COPY` pipe.
+- **Make it a tool, not a runbook.** Two steps fail silently — a missed
+  `chunk_manifests.ref_count` (which `dedup_gc` later turns into data loss) and
+  a wrong `ltree` parent path. Selective blob import does not exist either:
+  `import_blobs` is all-or-nothing.
 
 **Mode A — blue/green, which is where your prefix/bucket instinct is exactly
 right.** Restore into a *second* database and a *second* blob location, verify
@@ -2282,7 +2290,11 @@ kind.
      bundle: without it you have two artifacts and a hope — and a reader that
      has to understand `storage.chunk_manifests` to check a bundle has the hope
      back.
-6. **Does selective recovery (Mode B) ship as a tool, or as a runbook?** The
+6. ~~**Does selective recovery (Mode B) ship as a tool, or as a runbook?**~~
+   **A tool, if built — DEFERRED 2026-12-18.** Mode B is an open case; the
+   pivot delivers recoverable data. Original wording follows.
+
+   The
    blob half is trivial and the temp-schema pivot is mechanical, but ref-count
    accounting, grant context, path collisions and chunk manifests all have to
    be right or the recovery quietly corrupts something. A documented runbook
