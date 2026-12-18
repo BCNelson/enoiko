@@ -4188,6 +4188,41 @@ impl AppServiceFactory {
                 .await;
         }
 
+        // §7 — the restore exercise. Same condition as its siblings.
+        //
+        // No default interval either, though the design asks for nightly: a
+        // cadence shipped by default would have an instance restoring its
+        // backup every night on a host the operator never sized for it, and
+        // §7's own decision 1 is that it runs where the bundle and the key
+        // already are — a judgement nobody but the operator can make. The
+        // description says what to schedule; `OXICLOUD_JOBS_SCHEDULED` is how.
+        if let Some(destination) = self.config.backup.destination.clone() {
+            let admin_url = {
+                let db = &self.config.database.connection_string;
+                match db.rfind('/') {
+                    Some(i) => format!("{}/postgres", &db[..i]),
+                    None => db.clone(),
+                }
+            };
+            let job_store_provider_dyn: Arc<
+                dyn crate::infrastructure::scheduler::JobStoreProvider,
+            > = app_state.core.job_store_provider.clone();
+            app_state
+                .core
+                .job_registry
+                .register_recoverable_job(
+                    Arc::new(
+                        crate::infrastructure::services::backup_exercise_service::BackupExerciseService::new(
+                            destination,
+                            admin_url,
+                        ),
+                    ),
+                    job_store_provider_dyn,
+                    None,
+                )
+                .await;
+        }
+
         // Start the periodic-job scheduler AFTER every native service has
         // finished registering its jobs on `core.job_registry`. Starting
         // it earlier would race the first tick against late registrations.

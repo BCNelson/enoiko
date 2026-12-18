@@ -161,11 +161,52 @@ impl RestoreService {
     ///
     /// A restore into an existing database is how someone overwrites the live
     /// one by typo. The green side is always new.
+    /// Drop a database this service created.
+    ///
+    /// The other half of `create_database`, and public because §7's exercise
+    /// is the restore path MINUS the promote: it needs to tear down the green
+    /// side it just verified, and a job reaching for `DROP DATABASE` itself
+    /// would be a second implementation of the one operation here that is
+    /// irreversible.
+    ///
+    /// `WITH (FORCE)` because a pool may still hold an idle connection to it;
+    /// without it the drop fails with "database is being accessed by other
+    /// users" and leaves a scratch database behind on every run.
+    pub async fn drop_database(&self, name: &str) -> Result<(), DomainError> {
+        if !Self::is_safe_identifier(name) {
+            return Err(DomainError::validation_error(format!(
+                "`{name}` is not a valid database identifier"
+            )));
+        }
+        let admin = sqlx::PgPool::connect(&self.admin_url).await.map_err(|e| {
+            DomainError::internal_error("Restore", format!("connecting as admin: {e}"))
+        })?;
+        let result = sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"))
+            .execute(&admin)
+            .await;
+        admin.close().await;
+        result.map_err(|e| {
+            DomainError::internal_error("Restore", format!("dropping `{name}`: {e}"))
+        })?;
+        Ok(())
+    }
+
+    /// Is this safe to interpolate into `CREATE`/`DROP DATABASE`?
+    ///
+    /// Those take an IDENTIFIER, not a value, so there is no bind parameter to
+    /// use and the name is validated instead — which is why both call sites
+    /// check rather than warn. One function because both of them must agree:
+    /// a name `create` accepts and `drop` refuses is a database nobody can
+    /// remove.
+    fn is_safe_identifier(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    }
+
     async fn create_database(&self, name: &str) -> Result<(), DomainError> {
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if !Self::is_safe_identifier(name) {
             return Err(DomainError::validation_error(format!(
                 "`{name}` is not a usable database name — letters, digits, `_` and `-` only"
             )));

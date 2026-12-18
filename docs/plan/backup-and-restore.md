@@ -1730,7 +1730,80 @@ with a second reason to answer yes.
 
 ---
 
-## §7 — The restore exercise **NOT STARTED**
+## §7 — The restore exercise **SHIPPED (without sample reads)**
+
+`backup_exercise`: restore a real bundle into a throwaway database, verify it,
+tear it down. Registered when `OXICLOUD_BACKUP_DESTINATION` is set,
+admin-triggered, `Mutates::Never` — it creates and drops a database of its own
+and touches neither the live database nor the live backend.
+
+| parameter | default | |
+|---|---|---|
+| `generation` | `newest` | or `oldest`, per decision 4 |
+| `keep` | false | leave the restored database for inspection |
+
+It calls the same `RestoreService` an operator calls, which already stops before
+promotion, so an incident is the exercise plus one command — run by someone who
+has watched the first four steps succeed. Decision 1 (runs where the bundle and
+key already are) is satisfied by being a job on that host rather than CI.
+
+### Verified against real bundles
+
+| run | result |
+|---|---|
+| `generation=newest` | `ok`, `referenced_blobs=6`, `database_dropped=true` |
+| `generation=oldest` | `ok`, same |
+| oldest with its `dump.sql` tampered | `err`: "dump checksum mismatch", and a `exercise_restore_failed` / **`data_loss`** finding in `jobs.run_findings` |
+
+That finding is the point. A bundle that will not restore is a backup that does
+not exist, whatever the scrub says about its bytes — and because it is a
+finding, the alert sinks carry it without new code.
+
+Teardown drops the scratch database on success and KEEPS it on failure: the
+green side that would not verify is the evidence, and an operator cannot
+examine what the job already deleted. A failure at PRE-FLIGHT creates no
+database at all, which the message now says correctly — it claimed one was
+"left in place for inspection" at first, which was untrue for exactly the case
+the test exercised.
+
+### What it does NOT do: sample reads
+
+Decision 3 — read N files back through the real API and compare against the
+manifest — is **not implemented**. The gate proves every row points at a blob
+that exists and hashes correctly; it is silent on whether a migration mangled
+the metadata, and only reads through the API prove *correct* rather than merely
+*coherent*.
+
+It needs a server booted against the restored pair, which a job cannot do.
+`tests/backup/chain.sh` is that test for the synthetic scenario — seed, back
+up, wipe, restore, then 20 assertions through the API including content hashes
+— so the shape exists and the gap is the SUBJECT: it runs against a fixture,
+not against the operator's own bundle. Closing it means a harness that boots an
+instance, which is an operator-run exercise rather than a scheduled job.
+
+### Cadence: still the operator's
+
+§7 asks for shallow nightly and deep weekly or monthly. Shipped with NO default
+interval, like the scrub and retention: decision 1 says it runs where the
+bundle and the key are, and whether that host can afford a nightly
+`pg_restore` of the whole database is a judgement nobody but the operator can
+make. `OXICLOUD_JOBS_SCHEDULED` is how, and the description says what.
+
+### Still open from §7's own list
+
+- **Deep mode.** The table distinguishes shallow (`pg_restore`, migrations, key
+  comparison) from deep (`backend_consistency ?deep=true` re-reading every
+  blob). What shipped is shallow; deep against a restored pair needs the
+  bundle's blobs mounted read-only as a backend, which is the one piece of §7's
+  cost model not yet built.
+- **Run-stopped alerting** (decision 5: an exercise that did NOT run must page
+  as loudly as one that failed). The shape exists — `job_run_stalled` and the
+  sinks from `gap_unreachable_backend_sends_no_alert` — but nothing yet asserts
+  that a silent exercise is noticed.
+
+---
+
+## §7 — The restore exercise (original design)
 
 *Exercice de restauration*: a scheduled, unpromoted restore of a real bundle,
 so the first time anyone runs the recovery path is not during the incident it
