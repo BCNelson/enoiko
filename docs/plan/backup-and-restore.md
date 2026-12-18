@@ -1410,7 +1410,64 @@ layout change, no fixture change, and a generation stays restorable on its own.
 today plus a policy. Simplest; defensible for a small instance; indefensible at
 the target.
 
-### Recommendation: B, and A only when a remote destination needs it
+### DECIDED 2026-12-18: B. A is rejected, differential is the future
+
+Ed's call, and the reasoning is the one that matters: **A trades a problem the
+filesystem already solves for a garbage collector we would have to write.** A
+shared pool means orphan chunks, which means reachability bookkeeping, which is
+the exact machinery `dual refcount divergence` and `manifest_refcount_mismatch`
+exist in this repo to record going wrong. Energy is better spent on
+differential backups than on a second GC.
+
+**Shipped.** `copy_one` hard-links an unchanged object from the newest FINISHED
+sibling generation and falls back to a copy when that fails — a different
+filesystem, a destination without links, a racing writer, all answered the same
+way. Measured: two generations of one unchanged instance went from 688K with
+separate inodes to 660K sharing them, the second generation costing its dump
+and nothing else.
+
+Three properties worth stating because they are what the decision bought:
+
+- **retention needs no ref-counting.** `rm -rf` on a generation frees space
+  once the last link to an object is gone. The filesystem has counted links
+  correctly for fifty years, and it does it atomically.
+- **a generation stays independently restorable.** Nothing is centralised, so
+  `restore` and the scrub are unchanged and a bundle copied elsewhere takes its
+  bytes with it (`cp` follows links).
+- **the link source is the previous GENERATION, never the live backend.**
+  Linking a bundle to the live store would make them one inode, and damage to
+  it would take the instance and its backup together — removing the only
+  independence a local backup has. Sharing between generations is different:
+  they are copies of one backup, and §6's scrub finds rot while an earlier
+  generation survives.
+
+**What it gives up:** a linked object inherits the previous generation's bytes.
+If those rotted, the new generation rots with them, and the scrub reports both.
+Copying afresh each time would catch it, at N times the space — the trade taken
+deliberately, because thirty copies on one filesystem were never redundancy.
+Real redundancy is a second DESTINATION.
+
+**S3 — and a correction.** The thought that S3 might dedup
+`backupX/blobs/aa/HASH` against `backupY/blobs/aa/HASH` does not hold: S3, GCS
+and Azure Blob bill per key and none of them content-address, so identical
+bytes under two keys are two billed objects. A remote destination therefore
+keeps the N-times cost unless generations share ONE key, which is A's shape —
+rejected above for its GC. When a remote destination lands, that trade gets
+re-opened; it is not solved by the provider.
+
+**Differential, where the energy goes instead.** Worth separating the halves:
+
+- the BLOB half is already differential. Each generation is a full logical
+  snapshot and only changed objects cost space, with no replay needed to
+  restore one.
+- the DATABASE half is a full dump every time, and that is what a real
+  differential would address. `pg_dump` has no incremental mode; the Postgres
+  answer is `pg_basebackup` plus WAL archiving (PITR), which is a different
+  machine — continuous archiving, a replay target, an RPO in seconds rather
+  than a day. It would change what a bundle IS, so it is its own phase, not an
+  extension of this one.
+
+### Superseded recommendation (kept for the reasoning)
 
 B deletes the hardest part of this phase rather than implementing it. The
 reachability question — which objects may go — is exactly what link counts

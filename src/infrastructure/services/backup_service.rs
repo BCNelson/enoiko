@@ -25,7 +25,9 @@ use crate::application::dtos::backup_dto::{
 use crate::application::ports::blob_storage_ports::BlobStorageBackend;
 use crate::application::services::backend_write_gate::{BackendWriteGate, BackendWriteLockReason};
 use crate::common::errors::DomainError;
-use crate::infrastructure::services::backup_bundle::{BundleLayout, BundleWriter, sha256_file};
+use crate::infrastructure::services::backup_bundle::{
+    BundleLayout, BundleWriter, MANIFEST_FILE, sha256_file,
+};
 
 /// How many blob rows to read per page while copying.
 const BLOB_PAGE: i64 = 500;
@@ -142,7 +144,26 @@ impl BackupService {
         let dump_sha256 = sha256_file(&layout.dump()).map_err(bundle_err)?;
 
         // ── 2. The blobs ─────────────────────────────────────────────
-        let copied = self.copy_blobs(&layout.blobs()).await?;
+        // The newest generation already at this destination, if any. Its
+        // objects are candidates to HARD LINK rather than copy — see
+        // `copy_one`. Resolved before the new generation exists, so it cannot
+        // find itself.
+        // `dir` is THIS generation; its parent is the destination holding the
+        // siblings.
+        let previous = dir
+            .parent()
+            .and_then(|dest| Self::newest_generation(dest, &layout.dir));
+        if let Some(prev) = previous.as_deref() {
+            tracing::debug!(
+                target: "oxicloud::backup",
+                event = "backup.linking_from_previous",
+                previous = %prev.display(),
+                "unchanged objects will be linked from the previous generation"
+            );
+        }
+        let copied = self
+            .copy_blobs(&layout.blobs(), previous.as_deref())
+            .await?;
 
         // ── 3. The manifest, LAST ────────────────────────────────────
         let window_end = chrono::Utc::now();
@@ -263,7 +284,49 @@ impl BackupService {
     /// already present is already the right bytes, and the copy skips it.
     /// That is what makes the second backup of a mostly-unchanged instance
     /// nearly free, and it is why a restart mid-copy costs only a re-walk.
-    async fn copy_blobs(&self, into: &Path) -> Result<CopyTally, DomainError> {
+    /// The newest `backup-*` directory already at `dest`, excluding `exclude`.
+    ///
+    /// Lexicographic order is chronological here: the names end in a UTC
+    /// timestamp, which is why `bundle_dir_name` puts it there.
+    ///
+    /// Only the NEWEST is consulted, not every sibling. One `stat` per object
+    /// against the most recent generation finds essentially every unchanged
+    /// object — anything it misses was added or rewritten since, which is
+    /// exactly the set that has to be copied anyway. Walking all generations
+    /// would turn a linear backup into a quadratic one for the last few
+    /// percent.
+    fn newest_generation(dest: &Path, exclude: &Path) -> Option<PathBuf> {
+        let mut best: Option<PathBuf> = None;
+        for entry in std::fs::read_dir(dest).ok()? {
+            let path = entry.ok()?.path();
+            if !path.is_dir() || path == exclude {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("backup-") {
+                continue;
+            }
+            // A generation whose manifest is missing was interrupted; its
+            // objects are still content-addressed and sound, but trusting an
+            // unfinished write as a link source is a cost nobody asked for.
+            if !path.join(MANIFEST_FILE).is_file() {
+                continue;
+            }
+            match &best {
+                Some(current) if current.file_name() >= path.file_name() => {}
+                _ => best = Some(path),
+            }
+        }
+        best
+    }
+
+    async fn copy_blobs(
+        &self,
+        into: &Path,
+        previous: Option<&Path>,
+    ) -> Result<CopyTally, DomainError> {
         let mut tally = CopyTally::default();
         let mut after: Option<String> = None;
 
@@ -299,7 +362,7 @@ impl BackupService {
                     tally.stored_bytes += s.max(0) as u64;
                     tally.stored_measured += 1;
                 }
-                let written = self.copy_one(&hash, into).await?;
+                let written = self.copy_one(&hash, into, previous).await?;
                 if written {
                     tally.copied += 1;
                 }
@@ -313,7 +376,13 @@ impl BackupService {
     /// Prefers a filesystem copy when the backend can name a local path —
     /// the per-backend strategy §1 asks for, and on a local backend it is
     /// the difference between a stream through user space and a `copy_file_range`.
-    async fn copy_one(&self, hash: &str, into: &Path) -> Result<bool, DomainError> {
+    async fn copy_one(
+        &self,
+        hash: &str,
+        into: &Path,
+        // The previous generation's DIRECTORY, not its `blobs/`.
+        previous: Option<&Path>,
+    ) -> Result<bool, DomainError> {
         // `blobs/<aa>/<hash>.blob`, the same layout the backend uses — see
         // `BundleLayout::object_path`. `into` is the bundle's `blobs/`, so the
         // shard directory has to be created on the way.
@@ -338,6 +407,45 @@ impl BackupService {
             // one. Content-addressed: the name IS the content, so there is
             // nothing to verify and nothing to overwrite.
             return Ok(true);
+        }
+
+        // Try a HARD LINK from the previous generation first.
+        //
+        // N generations of an unchanged instance would otherwise cost N copies
+        // of every object — measured at the destination, not theorised: two
+        // bundles of one 344K instance occupied 688K with separate inodes. A
+        // link makes the second generation free, and `rm -rf` on a generation
+        // still frees space once the last link to an object is gone, so
+        // retention needs no ref-counting of its own: the filesystem has done
+        // that correctly for fifty years.
+        //
+        // From the PREVIOUS GENERATION, never from the live backend. Linking a
+        // bundle to the live store would make them one inode, and the moment
+        // that inode is damaged both the instance and its backup are damaged —
+        // which removes the only independence a local backup has. Sharing
+        // between generations is a different matter: they are copies of the
+        // same backup, and §6's scrub exists to find rot while an earlier
+        // generation survives.
+        //
+        // What this gives up, stated plainly: a linked object INHERITS the
+        // previous generation's bytes. If they had rotted, the new generation
+        // rots with them and the scrub reports both. Copying afresh every time
+        // would catch it — at N times the space, which is the trade Ed took.
+        if let Some(prev_generation) = previous {
+            // `previous` is the generation DIRECTORY, so its layout gives the
+            // object path directly. Taking `.parent()` here resolved to
+            // `<destination>/blobs/...` instead of
+            // `<generation>/blobs/...`, every link silently failed, and the
+            // measurement still showed two inodes — which is how this was
+            // caught rather than believed.
+            let source = BundleLayout::new(prev_generation.to_path_buf()).object_path(hash);
+            if source.is_file() && std::fs::hard_link(&source, &target).is_ok() {
+                // No error check beyond `is_ok`: a failure here is not a
+                // problem to report, it is a reason to copy instead. Crossing
+                // filesystems (EXDEV), a destination that does not support
+                // links, a racing writer — all answered the same way, below.
+                return Ok(true);
+            }
         }
 
         if let Some(local) = self.backend.local_blob_path(hash) {
@@ -903,6 +1011,53 @@ mod job_tests {
         Access, JobHandler, JobLock, JobRegistry, JobRunArgs, Mutates,
     };
     use std::time::Duration;
+
+    /// `newest_generation` picks the latest FINISHED sibling, and skips the
+    /// new generation itself.
+    ///
+    /// Names end in a UTC timestamp, which is why lexicographic order is
+    /// chronological — and why `bundle_dir_name` puts it there. A generation
+    /// without a manifest was interrupted and is not a link source: its
+    /// objects are content-addressed and probably fine, but trusting an
+    /// unfinished write costs more than copying.
+    #[test]
+    fn the_link_source_is_the_newest_finished_sibling() {
+        use std::fs;
+        use tempfile::TempDir;
+        // Only the test needs this one; importing it at the top of the file
+        // leaves it unused in the lib build, which `-D warnings` rejects.
+        use crate::infrastructure::services::backup_bundle::BLOBS_DIR;
+        let tmp = TempDir::new().unwrap();
+        let dest = tmp.path();
+
+        let make = |name: &str, finished: bool| {
+            let dir = dest.join(name);
+            fs::create_dir_all(dir.join(BLOBS_DIR)).unwrap();
+            if finished {
+                fs::write(dir.join(MANIFEST_FILE), b"{}").unwrap();
+            }
+            dir
+        };
+
+        let _old = make("backup-0.1.0-20260101T000000Z", true);
+        let newest = make("backup-0.1.0-20260301T000000Z", true);
+        let _interrupted = make("backup-0.1.0-20260401T000000Z", false);
+        let current = make("backup-0.1.0-20260501T000000Z", true);
+
+        assert_eq!(
+            BackupService::newest_generation(dest, &current).as_deref(),
+            Some(newest.as_path()),
+            "the interrupted one is newer and must be skipped; `current` is \
+             this run and must not find itself"
+        );
+
+        // Nothing to link from on a fresh destination.
+        let empty = TempDir::new().unwrap();
+        assert_eq!(
+            BackupService::newest_generation(empty.path(), &current),
+            None
+        );
+    }
 
     /// A service with no database or backend behind it — enough to ask the
     /// declaration questions, which is all these tests do.
