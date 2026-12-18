@@ -83,8 +83,13 @@ updates:
       # deliberately and together with the plugin crate. Dependabot cannot
       # know that, which is why this is `ignore` rather than a group.
       #
-      # Only the `plugins` job pins a version; ci.yml's nine other uses are
-      # `@stable`, which Dependabot never bumps — so this costs nothing else.
+      # As of 2026-12-19 ALL TEN uses in ci.yml are `@stable`, which Dependabot
+      # never bumps, so this rule is currently inert. It stays as a guard: the
+      # `plugins` job did pin `@1.96.1` to match the .wasm fixtures, and that
+      # conflation is what made the extism 1.42 security bump fail to compile
+      # (wasmtime 50 needs rustc >= 1.97). The fixture pin now lives in
+      # `wasm/enoiko-plugin-hello/rust-toolchain.toml`, where it belongs. If a
+      # version ever reappears in a workflow, this keeps Dependabot off it.
       #
       # Dependabot reads this file from the DEFAULT BRANCH, so it takes effect
       # only once this is on `main`. Reverting the bump inside a Dependabot PR
