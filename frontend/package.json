@@ -72,5 +72,21 @@
     "y-codemirror.next": "^0.3.6",
     "y-protocols": "^1.0.7",
     "yjs": "^13.6.33"
+  },
+  "//overrides": [
+    "cross-spawn: @hey-api/shared pins it to EXACTLY 7.0.6, which carries three",
+    "Windows advisories including GHSA-ghv9-86vm-4v8m (critical, command injection",
+    "when spawning batch files). An exact pin cannot be satisfied by npm update, and",
+    "Dependabot will not rewrite a transitive pin, so it would never propose this.",
+    "0.5.0 is the latest @hey-api/shared and still pins 7.0.6, so there is no",
+    "upstream fix to wait for. 7.0.6 -> 7.1.2 is a minor within the same major and",
+    "API-compatible; tests/e2e has run 7.1.2 without trouble.",
+    "REMOVE THIS once @hey-api/shared relaxes the pin: check with",
+    "`npm info @hey-api/shared dependencies`, then drop the override and `npm install`.",
+    "Overrides are invisible to Dependabot and silently pin transitive packages, so",
+    "every entry here needs a reason and a removal condition."
+  ],
+  "overrides": {
+    "cross-spawn": "^7.1.2"
   }
 }
