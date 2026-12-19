@@ -124,8 +124,29 @@ export default defineConfig({
     },
   },
 
+  // Icons are GENERATED into `docs/public/` by `just brand-assets`, never
+  // hand-placed — see `scripts/helpers/make-brand-assets.py`.
+  //
+  // These hrefs were `/enoiko/logo.svg` until 2026-12-19, the project-site
+  // path from when the docs lived at enoiko.github.io/enoiko. Moving to the
+  // apex made `base` a domain root, and the stale prefix meant the favicon
+  // 404'd on every page — the same class of breakage the `base` comment above
+  // warns about for assets, missed for the icon because nothing fails loudly
+  // when a favicon is absent.
   head: [
-    ["link", { rel: "icon", href: "/enoiko/logo.svg" }],
+    // SVG first: modern browsers prefer it, and ours carries a
+    // `prefers-color-scheme` rule so the outline follows the browser theme.
+    ["link", { rel: "icon", type: "image/svg+xml", href: "/favicon.svg" }],
+    // Fallback for browsers that ignore SVG icons. Also what a bare
+    // `GET /favicon.ico` finds, which some crawlers and feed readers use.
+    ["link", { rel: "icon", type: "image/x-icon", href: "/favicon.ico" }],
+    // iOS home screen; it ignores SVG and renders the PNG at 180×180.
+    ["link", { rel: "apple-touch-icon", href: "/apple-touch-icon.png" }],
+    // Social previews. Worth having before the project is announced: without
+    // these a shared link renders as a bare URL.
+    ["meta", { property: "og:image", content: "https://enoiko.org/og-image.png" }],
+    ["meta", { property: "og:type", content: "website" }],
+    ["meta", { name: "twitter:card", content: "summary_large_image" }],
   ],
 
   themeConfig: {

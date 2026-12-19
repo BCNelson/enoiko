@@ -54,7 +54,7 @@ volumes:
 
 ## From Source
 
-Requires **Rust 1.93+** and **PostgreSQL 13+**.
+Requires **Rust 1.96+** and **PostgreSQL 13+**.
 
 ```bash
 git clone https://github.com/Enoiko/enoiko.git

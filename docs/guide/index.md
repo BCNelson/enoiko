@@ -9,7 +9,7 @@ NextCloud was too slow on a home server. So Enoiko was built to run on minimal h
 | Metric | Enoiko | NextCloud |
 |--------|----------|-----------|
 | **Language** | Rust (compiled, zero-cost abstractions) | PHP (interpreted) |
-| **Docker image** | ~40 MB (Alpine, static binary) | ~1 GB+ (Apache + PHP + modules) |
+| **Docker image** | ~195 MB on disk, ~85 MB download (Alpine + static binary + ffmpeg) | ~1 GB+ (Apache + PHP + modules) |
 | **Idle RAM** | ~30–50 MB | ~250–512 MB |
 | **Cold start** | < 1 s | 5–15 s |
 | **CPU at idle** | ~0 % | 1–5 % (cron, background jobs) |
@@ -32,6 +32,18 @@ Each job inspects a different slice of your deployment — the files you've uplo
 When something goes wrong — a job hits an unexpected error, or a run surfaces inconsistencies worth your attention — Enoiko can **notify operators** through email or a webhook. You pick the channels and the severity threshold; the server routes alerts accordingly. You can be away from the dashboard for weeks at a time and still hear from the system the moment it needs you.
 
 The alternative — hoping nothing ever drifts and discovering a corrupted file months later — is not a hosting posture Enoiko is willing to take.
+
+### Getting your data back
+
+Consistency jobs guard against Enoiko damaging your data. They do nothing about a dead disk, a ransomware encryption, a deleted volume, or a mistaken `DROP` — correct code defends against none of those. So **backup and restore are part of the product**, not advice left to the reader: self-hosting to own your data means little if you cannot also recover it.
+
+A backup is one **bundle** covering the database *and* the blob store as a single unit. Either half alone is worthless — a database referencing a blob the backend does not have is precisely the failure that matters — so they are captured together, with a manifest recording what was taken and which schema version it belongs to. Backups run as a scheduled job like any other, with retention.
+
+More importantly, **a backup is not proven until it restores.** A dump that exits zero is not a backup; a restored instance that passes its consistency checks is. Enoiko restores into a *separate* database and blob store, verifies that pair — including that migrations actually applied, which an earlier version of the check missed — and then stops, because promoting a restore over your live data is an operator's decision rather than a script's. You can also rehearse the whole sequence, or test a bundle without restoring anything.
+
+Restoring an **older** backup into a **newer** Enoiko is a supported direction, not a degraded one: it is how you recover after an upgrade, and how we prove a migration did not quietly destroy old data.
+
+See [Backup and restore](/guide/backup) for the operator-facing detail.
 
 ## Testing
 
@@ -76,7 +88,7 @@ Every regression that reaches a reviewer or a user comes back as a new test in t
 - Shared links with optional password protection
 
 ### Infrastructure
-- Single binary, ~40 MB Docker image
+- Single binary (~64 MB on disk, ~26 MB download, SPA embedded); ~195 MB Docker image (~85 MB download, adds ffmpeg)
 - Dual DB pool (user queries never starved by background tasks)
 - Write-behind caching (moka) for sub-millisecond reads
 - LTO-optimised release builds
@@ -94,8 +106,12 @@ Every regression that reaches a reviewer or a user comes back as a new test in t
 | Trash / recycle bin | ✅ Working |
 | Full-text search | ✅ Working |
 | Shared links | ✅ Working |
+| Shared drives, grants & groups | ✅ Working |
+| Backup (database + blobs, scheduled) | ✅ Working |
+| Restore — whole instance | ✅ Working |
 | Music library & playlists | ✅ Working |
 | Photo gallery | ✅ Working |
+| Restore — selective (single file or user) | ❌ Planned |
 | Desktop sync client | ❌ Planned |
 | Android / iOS app | ❌ Planned |
 | E2E encryption | ❌ Planned |

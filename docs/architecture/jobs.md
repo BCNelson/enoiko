@@ -347,7 +347,7 @@ when its run ENDS or is CANCELLED.
 That is safe only because the one holder that could wedge the system
 indefinitely is forbidden from pausing: pausing a backup cancels it and
 discards the partial bundle. See
-[`backup-and-restore.md`](/plan/backup-and-restore) § Job locks.
+[`backup-and-restore.md`](../plan/backup-and-restore.md) § Job locks.
 
 ### Known gaps
 

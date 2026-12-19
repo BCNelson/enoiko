@@ -25,7 +25,7 @@
   <a href="https://github.com/Enoiko/enoiko/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/enoiko/enoiko/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI" /></a>
   <a href="https://github.com/Enoiko/enoiko/stargazers"><img src="https://img.shields.io/github/stars/enoiko/enoiko?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <a href="https://hub.docker.com/r/enoiko/enoiko"><img src="https://img.shields.io/docker/image-size/enoiko/enoiko?style=for-the-badge&logo=docker" alt="Docker image size" /></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.93%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.93+" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.96%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.93+" /></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT license" /></a>
 </p>
 
@@ -38,13 +38,15 @@
 
 ## Why People Try Enoiko
 
-Enoiko is aimed at self-hosters, home labs, and small teams who want the useful parts of a cloud suite without the operational drag of a traditional PHP stack.
+Enoiko is for anyone who wants to run their own cloud suite: a self-hoster with a single account, an association, a team, or a company with thousands of them. It is designed and measured against deployments of **up to roughly 10,000 users** — large enough to run an organisation, small enough that one operator can run it without an SRE team, and without the operational drag of a traditional PHP stack.
 
 What pulls people in:
 
 - Standard protocols first: WebDAV, CalDAV, and CardDAV are built in
+- Built for more than one person: shared drives, per-resource grants, share links, and live updates — multi-user is the primary case, not an add-on
 - Useful product surface already there: files, previews, sharing, trash, search, favorites, and recent items
 - Modern auth and admin basics: OIDC/SSO, quotas, roles, and shared links
+- Your data stays recoverable: backup bundles covering the database *and* the blob store together, with a restore that verifies before it promotes
 - Better interoperability: native desktop and mobile clients work without custom sync tooling for basic access
 - Lower deployment friction: Docker Compose, environment-based configuration, Helm chart, and Nix module
 
@@ -80,7 +82,7 @@ the download / verify / systemd walkthrough.
 
 ### Run from source
 
-Requires Rust 1.93+ and PostgreSQL.
+Requires Rust 1.96+ and PostgreSQL.
 
 ```bash
 git clone https://github.com/Enoiko/enoiko.git
@@ -100,10 +102,12 @@ Deployment details: [deployment guide](docs/config/deployment.md) · [example.en
 | Area | Included |
 | --- | --- |
 | Files | Multi-file upload, folders, inline previews, thumbnails, chunked uploads, deduplication, trash |
+| Collaboration | Shared drives, per-resource grants, share links, group membership, live updates over WebSocket |
 | Sync and clients | WebDAV, CalDAV, CardDAV, native OS clients, Thunderbird, DAVx5 |
-| Security | JWT auth, Argon2id, OIDC/SSO, shared links, quotas, admin/user roles |
+| Security | JWT auth, Argon2id (or OPAQUE), OIDC/SSO, shared links, quotas, admin/user roles |
 | Integrations | REST API and WOPI for Collabora or OnlyOffice |
-| Operations | Docker image, Docker Compose, env-driven config, PostgreSQL backend |
+| Operations | Docker image, Docker Compose, env-driven config, PostgreSQL backend, scheduled background jobs, consistency checks |
+| Backup and restore | Bundles covering the database and blob store as one unit, retention by reachability, and a restore that verifies before promoting |
 | Project tooling | Architecture docs, Helm chart, Nix module, CI |
 
 ## Supported Clients
@@ -138,10 +142,14 @@ Enoiko is actively developed and already covers the core self-hosted cloud workf
 | CalDAV and CardDAV | Ready | Working with Thunderbird, Apple clients, and others |
 | OIDC / SSO | Ready | Documentation and config examples included |
 | WOPI office editing | Ready | Works with Collabora or OnlyOffice |
+| Shared drives and grants | Ready | Per-resource roles, group membership, share links |
+| Backup | Ready | One bundle covering the database and blob store, run as a scheduled job, with retention |
+| Restore (whole instance) | Ready | Restores into a separate database and blob store, verifies the pair, then waits for the operator to promote; verification refuses a restore whose migrations did not apply |
+| Restore (selective) | Planned | Recovering individual files or users from a bundle |
 | DAVx5 Android support | Partial | File sync works well; calendar and contact behavior is still being refined |
 | Desktop sync client | Planned | Not yet available, you can use Nextcloud client |
 | Mobile apps | Planned | Not yet available, you can use Nextcloud client |
-| End-to-end encryption | Planned | Roadmap item |
+| End-to-end encryption | Planned | Roadmap item; see [cryptographic posture](docs/architecture/cryptographic-posture.md) |
 
 Roadmap: [TODO-LIST.md](TODO-LIST.md)
 

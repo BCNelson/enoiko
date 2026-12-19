@@ -51,6 +51,17 @@ exclude = [
 # pre-bump PR — the shipped binary reports the tag verbatim.
 version = "0.0.0"
 edition = "2024"
+# MINIMUM supported Rust, not the version we happen to build with. Declared
+# here so cargo ENFORCES it rather than the README claiming it — the badge said
+# 1.93 for months after that stopped being true, because nothing checked.
+#
+# 1.96 is the evidenced floor: the Docker image builds the default feature set
+# with `rust:1.96-alpine3.24`. The `plugins` feature needs **1.97**, because
+# wasmtime 50 declares that itself; cargo reports it when the feature is on, so
+# it does not need restating here. CI builds with stable, which is far ahead of
+# both — that is deliberate, since the floor is a promise to packagers rather
+# than a description of our toolchain.
+rust-version = "1.96"
 default-run = "enoiko"
 
 # `cargo binstall enoiko` — fetches the prebuilt release tarball for the

@@ -214,6 +214,27 @@ def build_svgs() -> None:
     shutil.copyfile(LOGO_DIR / "logo-plain.svg", ROOT / "docs" / "public" / "logo.svg")
     print("  docs/public/logo.svg  (copy of logo-plain.svg)")
 
+    # The docs site needs its OWN copies of the icons, because VitePress
+    # publishes `docs/public/` verbatim and the SPA's `frontend/static/` is a
+    # different deploy. Copies rather than symlinks for the same reason as
+    # logo.svg above — a symlink does not survive the static deploy.
+    #
+    # Until 2026-12-19 the site declared one icon at `/enoiko/logo.svg`, a path
+    # left over from the project-site layout, so it 404'd on every page. An
+    # absent favicon fails silently, which is why it outlived the move.
+    #
+    # og-image is here for the same reason the icons are: a link shared without
+    # it renders as a bare URL, and that is the first impression on whatever
+    # forum the project gets posted to.
+    for src, dest in (
+        (LOGO_DIR / "favicon.svg", "favicon.svg"),
+        (ROOT / "frontend" / "static" / "favicon.ico", "favicon.ico"),
+        (LOGO_DIR / "apple-touch-icon.png", "apple-touch-icon.png"),
+        (LOGO_DIR / "og-image.png", "og-image.png"),
+    ):
+        shutil.copyfile(src, ROOT / "docs" / "public" / dest)
+        print(f"  docs/public/{dest}  (copy of {src.relative_to(ROOT)})")
+
 
 CHROME_CANDIDATES = [
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",

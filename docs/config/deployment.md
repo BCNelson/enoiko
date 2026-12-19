@@ -2,12 +2,12 @@
 
 ## Docker Image
 
-Enoiko uses a multi-stage Alpine build producing a **~40 MB** image:
+Enoiko uses a multi-stage Alpine build producing an image of **~195 MB on disk (~85 MB to download)** — the Rust binary with the SPA embedded, plus ffmpeg for thumbnails and transcoding:
 
 1. **Base** — shared build dependencies (`musl-dev`, `pkgconfig`, `openssl-dev`, `libpq-dev`)
 2. **Cacher** — pre-builds the dependency layer for fast rebuilds
-3. **Builder** — compiles Enoiko (`rust:1.94.0-alpine3.23`)
-4. **Runtime** — minimal Alpine (`alpine:3.23.3`) with `libgcc`, `ca-certificates`, `libpq`, `tzdata`, `su-exec`
+3. **Builder** — compiles Enoiko (`rust:1.96-alpine3.24`); the SPA is built separately in a `node:26-alpine3.24` stage and embedded
+4. **Runtime** — minimal Alpine (`alpine:3.24.0`) with `libgcc`, `ca-certificates`, `tzdata`, `su-exec`, and `ffmpeg` for thumbnails and transcoding
 
 The final image runs as non-root user `enoiko` (UID/GID 1001 by default — overridable via `PUID`/`PGID`, see [Matching the storage volume's UID/GID](#matching-the-storage-volumes-uidgid) below). Exposed port: **8086**.
 

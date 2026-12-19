@@ -11,8 +11,8 @@ merged.
 
 ## The one-line version
 
-**A self-hosted workspace — files, calendar, contacts, collaboration — that an
-individual or a company can run themselves, at a scale up to roughly ten
+**A self-hosted workspace — files, calendar, contacts, collaboration, mail —
+that an individual or a company can run themselves, at a scale up to roughly ten
 thousand users, without an SRE team and without trusting anyone else's cloud.**
 
 ## What that commits us to
@@ -48,8 +48,8 @@ exist so people can migrate without changing clients. Breaking that surface
 costs adopters, so it is not broken casually.
 
 **Decentralised by intent.** Many instances federating beats one large
-instance. Prefer designs that survive "this is one of many" over ones assuming
-a single authoritative deployment.
+instance (Open Cloud Mesh). Prefer designs that survive "this is one of many"
+over ones assuming a single authoritative deployment.
 
 ## What decides a close call
 
