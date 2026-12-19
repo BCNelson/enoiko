@@ -223,6 +223,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         handlers::people_handler::faces_for_file,
         // Drive handler (free function)
         handlers::drive_handler::list_drives,
+        handlers::drive_handler::create_drive,
         handlers::drive_handler::delete_drive,
         handlers::drive_handler::list_drive_members,
         handlers::drive_handler::add_drive_member,

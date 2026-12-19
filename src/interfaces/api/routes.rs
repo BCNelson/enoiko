@@ -672,6 +672,22 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
 
         let drives_router = GatedRouter::new()
             .route("/", get(drive_handler::list_drives))
+            // NO role condition here, deliberately — do not "fix" this.
+            //
+            // The admin requirement for `create_drive` depends on the request
+            // BODY, not on the operation: `kind: shared` is admin-only, while
+            // `kind: personal` is reserved for ordinary users creating further
+            // drives of their own (501 today, by design — see
+            // `CreateDriveDto`). A route policy cannot see the body, so
+            // declaring `MinRole::Admin` would both misstate the contract and
+            // have to be removed when the personal path ships.
+            //
+            // So the check stays where it can see `kind`, and the published
+            // `x-enoiko-policy` says `role: null` — correct for an operation
+            // whose requirement is conditional rather than uniform. The
+            // refusal is audited as `drive_create.rejected` / `not_admin` from
+            // `create_shared_drive`, and is pinned in
+            // `tests/api/drives_foundation.hurl`.
             .route("/", post(drive_handler::create_drive))
             .route("/{id}", axum::routing::delete(drive_handler::delete_drive))
             .route(

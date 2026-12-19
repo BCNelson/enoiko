@@ -9828,6 +9828,78 @@
             "files:ro"
           ]
         }
+      },
+      "post": {
+        "tags": [
+          "drives"
+        ],
+        "summary": "Create a drive (D3a — shared today; personal kind reserved).",
+        "description": "**AuthZ**: Enoiko-`admin` role only. The plan (`drive.md §6`) reads\n\"admin OR group owner triggers\" — D3a starts with admin-only and later\niterations can broaden the gate without changing the wire shape.\n\nBody:\n```json\n{\n  \"kind\": \"shared\",\n  \"name\": \"Engineering\",\n  \"owner\": { \"type\": \"group\", \"id\": \"<group-uuid>\" },\n  \"quota_bytes\": 53687091200\n}\n```\n\nReturns the new `DriveDto`. If `owner.type == \"group\"`, the group must\nhave ≥1 direct member or the request is refused with 400 — otherwise\nthe drive would be created with no effective Owner-user.\n\n`kind: \"personal\"` is recognised on the wire but returns 501 — the\nauthz model (self-service vs admin-only) and quota source for\nsecondary personal drives are still open product questions.",
+        "operationId": "create_drive",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDriveDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Drive created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DriveDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty name, empty owner group, or invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Caller is not an Enoiko admin",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "kind=personal not yet implemented",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-enoiko-policy": {
+          "principal": "user",
+          "role": null,
+          "scope": [
+            "files:rw"
+          ]
+        }
       }
     },
     "/api/drives/{id}": {
@@ -19749,6 +19821,37 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "CreateDriveDto": {
+        "type": "object",
+        "description": "Body for `POST /api/drives` (D3a — create drive).\n\n`kind` discriminates the drive flavour. D3a wires the `shared` branch\nend-to-end; the `personal` branch (secondary personal drives, distinct\nfrom the lifecycle-created default) is a recognised wire shape but\nreturns 501 today — its authz model (self-service vs admin-only) and\nquota source (borrowed from per-user pool? separate cap?) are still\nopen product questions. The body shape stays stable so future PRs only\nneed to flip the service's `kind=personal` arm from rejecting to\ndispatching `create_personal_drive_atomic` with `default_for_user=NULL`.",
+        "required": [
+          "kind",
+          "name",
+          "owner"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/DriveKindDto",
+            "description": "Drive flavour. `\"shared\"` is implemented; `\"personal\"` is reserved."
+          },
+          "name": {
+            "type": "string",
+            "description": "Drive name (becomes the root folder's name). Trimmed; must be\nnon-empty after trim."
+          },
+          "owner": {
+            "$ref": "#/components/schemas/SubjectDto",
+            "description": "Initial Owner subject. For `kind=\"shared\"`: either a `user` (sole\ndrive Owner) or a `group` (transitive user members all gain Owner\nvia subject expansion). `token` is refused at the service edge.\nFor `kind=\"personal\"` (when implemented): MUST be a `user`."
+          },
+          "quota_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional storage cap in bytes. Omitted → the configured default\n(`OXICLOUD_DEFAULT_SHARED_DRIVE_QUOTA_BYTES`, 10 GiB), NOT \"no\nquota\" — that changed when the default stopped being 0. Send `0`\nexplicitly for an unlimited drive; the service normalises ≤ 0 to\n`None`, which the DB stores as NULL and the quota gate reads as no\ncap. Quota mutation post-creation is Enoiko-admin-only (D4)."
           }
         }
       },

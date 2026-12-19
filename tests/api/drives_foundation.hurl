@@ -217,3 +217,74 @@ DELETE {{base_url}}/api/trash/empty
 Authorization: Bearer {{alice_token}}
 
 HTTP 200
+
+
+# =============================================================
+# Creating a SHARED drive requires Admin — enforced where `kind` is visible
+# =============================================================
+# The requirement depends on the request BODY, not the operation: `shared` is
+# admin-only, while `kind: personal` is reserved for ordinary users creating
+# further drives of their own (501 today, by design). A route policy cannot
+# see the body, so this is deliberately NOT declared as
+# `Condition::role(MinRole::Admin)` on the route, and `x-enoiko-policy`
+# publishes `role: null` — correct for a conditional requirement. See the
+# comment on the route in `routes.rs`, which asks the next reader not to
+# "fix" it.
+#
+# That makes this pin the only thing standing between the conditional rule and
+# a silent regression: there is no declaration for the generator to police, so
+# nothing else can notice if `create_shared_drive`'s `caller_is_admin` branch
+# is dropped or inverted.
+#
+# What prompted it: the operation carried a complete `#[utoipa::path]` and was
+# wired into the router, but was never registered in `mod.rs`'s `paths(...)`,
+# so it was absent from `resources/gen/openapi.json` altogether — no SDK
+# method, no projection, and no pin. It is now registered.
+#
+# BOTH halves are pinned deliberately. A gate that refused *everyone* would
+# satisfy the refusal on its own — the failure a refusal-only pin cannot see —
+# so the admin's 201 is as load-bearing as alice's 403.
+#
+# The refusal is audited as `drive_create.rejected` / `not_admin` from the
+# service, not as `authz.denied`: no router gate runs, which is the point.
+
+# Alice is a plain user: refused.
+POST {{base_url}}/api/drives
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "kind":  "shared",
+  "name":  "foundation-gate-denied",
+  "owner": { "type": "user", "id": "{{alice_user_id}}" }
+}
+
+HTTP 403
+[Asserts]
+# `AccessDenied`, not `Forbidden`: this refusal comes from
+# `create_shared_drive`, where `kind` is visible. A router-level role gate
+# would answer `Forbidden` instead — so this value is also the evidence that
+# the check is still where the conditional rule needs it to be, and switching
+# on `error_type` rather than the message is the standing contract.
+jsonpath "$.error_type" == "AccessDenied"
+
+
+# The admin is not: the gate tightens by role, it does not close the door.
+POST {{base_url}}/api/drives
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "kind":  "shared",
+  "name":  "foundation-gate-allowed",
+  "owner": { "type": "user", "id": "{{admin_user_id}}" }
+}
+
+HTTP 201
+[Captures]
+gate_drive_id: jsonpath "$.id"
+
+
+# Teardown — this suite shares the database, so the drive must not outlive it.
+DELETE {{base_url}}/api/drives/{{gate_drive_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204

@@ -977,6 +977,46 @@ export type CreateContactRequest = {
 };
 
 /**
+ * Body for `POST /api/drives` (D3a — create drive).
+ *
+ * `kind` discriminates the drive flavour. D3a wires the `shared` branch
+ * end-to-end; the `personal` branch (secondary personal drives, distinct
+ * from the lifecycle-created default) is a recognised wire shape but
+ * returns 501 today — its authz model (self-service vs admin-only) and
+ * quota source (borrowed from per-user pool? separate cap?) are still
+ * open product questions. The body shape stays stable so future PRs only
+ * need to flip the service's `kind=personal` arm from rejecting to
+ * dispatching `create_personal_drive_atomic` with `default_for_user=NULL`.
+ */
+export type CreateDriveDto = {
+    /**
+     * Drive flavour. `"shared"` is implemented; `"personal"` is reserved.
+     */
+    kind: DriveKindDto;
+    /**
+     * Drive name (becomes the root folder's name). Trimmed; must be
+     * non-empty after trim.
+     */
+    name: string;
+    /**
+     * Initial Owner subject. For `kind="shared"`: either a `user` (sole
+     * drive Owner) or a `group` (transitive user members all gain Owner
+     * via subject expansion). `token` is refused at the service edge.
+     * For `kind="personal"` (when implemented): MUST be a `user`.
+     */
+    owner: SubjectDto;
+    /**
+     * Optional storage cap in bytes. Omitted → the configured default
+     * (`OXICLOUD_DEFAULT_SHARED_DRIVE_QUOTA_BYTES`, 10 GiB), NOT "no
+     * quota" — that changed when the default stopped being 0. Send `0`
+     * explicitly for an unlimited drive; the service normalises ≤ 0 to
+     * `None`, which the DB stores as NULL and the quota gate reads as no
+     * cap. Quota mutation post-creation is Enoiko-admin-only (D4).
+     */
+    quota_bytes?: number | null;
+};
+
+/**
  * Request body for the instant-upload / instant-replace endpoint (`POST /api/files/by-hash`).
  *
  * Provide either `(name, folder_id)` to create a new file (`201 Created`) or
@@ -12278,6 +12318,39 @@ export type ListDrivesResponses = {
 };
 
 export type ListDrivesResponse = ListDrivesResponses[keyof ListDrivesResponses];
+
+export type CreateDriveData = {
+    body: CreateDriveDto;
+    path?: never;
+    query?: never;
+    url: '/api/drives';
+};
+
+export type CreateDriveErrors = {
+    /**
+     * Empty name, empty owner group, or invalid input
+     */
+    400: ApiErrorBody;
+    /**
+     * Caller is not an Enoiko admin
+     */
+    403: ApiErrorBody;
+    /**
+     * kind=personal not yet implemented
+     */
+    501: ApiErrorBody;
+};
+
+export type CreateDriveError = CreateDriveErrors[keyof CreateDriveErrors];
+
+export type CreateDriveResponses = {
+    /**
+     * Drive created
+     */
+    201: DriveDto;
+};
+
+export type CreateDriveResponse = CreateDriveResponses[keyof CreateDriveResponses];
 
 export type DeleteDriveData = {
     body?: never;
