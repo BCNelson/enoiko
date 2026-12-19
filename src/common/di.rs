@@ -2066,6 +2066,32 @@ impl AppServiceFactory {
         .register_recoverable_job(&core.job_registry, &job_store_provider_dyn)
         .await;
 
+        // The cheap third tier between the two above and `?deep=true`: reads
+        // only each object's 15-byte header and reports any encrypted under a
+        // key fingerprint this server does not hold.
+        //
+        // Registered beside `backend_consistency` because it answers a
+        // neighbouring question about the same objects, and separately because
+        // it is independently schedulable — key coverage is cheap enough to
+        // run often, where a deep re-hash of every byte is not.
+        //
+        // `storage_key_probe` samples the oldest few at boot and catches a key
+        // removed outright; it cannot catch a rotation whose old pair was
+        // dropped at 95% done. This is the exhaustive answer.
+        let _ = Arc::new(
+            crate::infrastructure::services::encryption_consistency_service::EncryptionConsistencyCheck::new(
+                maintenance_pool.clone(),
+                core.config.storage_entries.clone(),
+                self.storage_path.clone(),
+                core.active_backend_name
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+            ),
+        )
+        .register_recoverable_job(&core.job_registry, &job_store_provider_dyn)
+        .await;
+
         // Retention sweep over the scheduler's OWN tables. Registered
         // here, after the tenants, because it is about their output
         // rather than about storage.

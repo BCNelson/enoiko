@@ -361,7 +361,11 @@ jsonpath "$.outcome.extra.err" == 0
 # `.*` to get a NODESET out of an object — `count` cannot take the object.
 # A tenth entry means a detector was added and this file has not been taught
 # to check it, which is the intended forcing function.
-jsonpath "$.outcome.extra.per_check.*" count == 9
+# 10 since encryption_consistency joined: the key-coverage sweep that reads
+# each object's 15-byte header. This number is a forcing function — a new
+# detector fails here until somebody decides what it should say about a
+# restored instance.
+jsonpath "$.outcome.extra.per_check.*" count == 10
 # Each child both RAN and found nothing. `outcome == "ok"` alone is not
 # enough: a detector that records findings still reports ok — see
 # `bug_admin_jobs_ok_despite_findings` — so `finding_count` is the assertion

@@ -115,8 +115,12 @@ HEAD="$(upgrade_migration_head)"
 # construction at this moment and every fixture would be stamped `-dirty`
 # however clean the code is. What the warning is actually for is uncommitted
 # CODE, which is what this asks about.
+# Excludes EVERY fixture directory, not just this one. Re-recording both in
+# sequence means the other's outputs are missing while this one is captured,
+# and a sibling fixture's state cannot affect what is recorded here — the
+# suite's SCRIPTS can, so they stay in scope.
 VERSION="$(git describe --tags --always 2>/dev/null || echo unknown)"
-if [ -n "$(git status --porcelain -- . ":(exclude)tests/upgrade/$FIXTURE" 2>/dev/null)" ]; then
+if [ -n "$(git status --porcelain -- . ":(exclude)tests/upgrade/fixture*" 2>/dev/null)" ]; then
   VERSION="$VERSION-dirty"
   echo "[upgrade] ⚠ recording with UNCOMMITTED CHANGES outside $FIXTURE —" >&2
   echo "[upgrade]   provenance will say '-dirty', which defeats a fixture whose" >&2

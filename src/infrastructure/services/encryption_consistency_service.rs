@@ -75,7 +75,7 @@ const BATCH_SIZE: i64 = 500;
 pub struct EncryptionConsistencyCheck {
     pool: Arc<PgPool>,
     storage_entries: Vec<NamedStorageEntry>,
-    storage_path_fallback: String,
+    storage_path_fallback: std::path::PathBuf,
     /// The entry to audit when the caller names none — the active one at boot.
     default_entry: String,
 }
@@ -84,7 +84,7 @@ impl EncryptionConsistencyCheck {
     pub fn new(
         pool: Arc<PgPool>,
         storage_entries: Vec<NamedStorageEntry>,
-        storage_path_fallback: String,
+        storage_path_fallback: std::path::PathBuf,
         default_entry: String,
     ) -> Self {
         Self {
@@ -190,8 +190,7 @@ impl RecoverableJobHandler for EncryptionConsistencyCheck {
         // lives on `EncryptedBlobBackend`, and the decorated trait object does
         // not expose it. Reading raw headers through the cache decorator would
         // also be wrong, since the cache stores decrypted bytes.
-        let backend =
-            build_entry_backend_typed(entry, std::path::Path::new(&self.storage_path_fallback));
+        let backend = build_entry_backend_typed(entry, &self.storage_path_fallback);
 
         // Resume where a previous run stopped. The cursor is the last hash
         // examined; ordering by hash is stable under concurrent inserts in a
