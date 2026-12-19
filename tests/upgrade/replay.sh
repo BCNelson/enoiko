@@ -14,6 +14,19 @@
 # its storage root and a run against the committed tree would edit its own
 # fixture.
 #
+# Exit codes, and the distinction is load-bearing:
+#
+#   0  ran, nothing changed
+#   1  ran, and the checker found a difference
+#   2  COULD NOT RUN — no database, no binary, a damaged fixture, a Postgres
+#      version refusal
+#
+# `tamper.sh` reads 1 as "the damage was caught" and anything else as "proves
+# nothing". While every setup failure also exited 1, a `spawn-db failed` would
+# have marked all six damage cases as caught having tested nothing — a false
+# green in the script written to rule those out. That is not hypothetical: a
+# real spawn-db failure is what exposed it.
+#
 # Env:
 #   UPGRADE_KEEP=1                  keep the scratch database and storage
 #   UPGRADE_ALLOW_PG_MISMATCH=1     replay onto a different Postgres major
@@ -38,7 +51,7 @@ FIXTURE="${1:-}"
 DIR="$(upgrade_fixture_dir "$FIXTURE")"
 [ -d "$DIR" ] || { echo "[upgrade] no such fixture: $FIXTURE" >&2; exit 2; }
 
-srv_guard_db || exit 1
+srv_guard_db || exit 2
 
 SCRATCH_DB=""
 SCRATCH_STORAGE=""
@@ -60,10 +73,10 @@ trap cleanup EXIT
 echo "══ $FIXTURE ══"
 
 # ── 1. the fixture itself, before anything is booted from it ──
-upgrade_check_fixture_shape "$DIR" || exit 1
-upgrade_build_server || exit 1
-upgrade_build_checker || exit 1
-bash "$COMMON/spawn-db.sh" >/dev/null 2>&1 || { echo "[upgrade] spawn-db failed" >&2; exit 1; }
+upgrade_check_fixture_shape "$DIR" || exit 2
+upgrade_build_server || exit 2
+upgrade_build_checker || exit 2
+bash "$COMMON/spawn-db.sh" >/dev/null 2>&1 || { echo "[upgrade] spawn-db failed" >&2; exit 2; }
 
 # ── 2. the Postgres version the dump came from ──
 #
@@ -88,7 +101,7 @@ if [ -n "$WANT_PG" ] && [ -n "$HAVE_PG" ] && [ "$WANT_PG" != "$HAVE_PG" ]; then
   To test that deliberately:
       UPGRADE_ALLOW_PG_MISMATCH=1 tests/upgrade/replay.sh $FIXTURE
 EOF
-    exit 1
+    exit 2
   fi
 fi
 # Absent means NOT VERIFIABLE, never broken: a fixture captured before this
@@ -98,13 +111,13 @@ fi
 # ── 3. load the dump into a fresh database ──
 SCRATCH_DB="enoiko_upgrade_${FIXTURE//-/_}_$(date +%s)_$$"
 echo "[upgrade] loading $FIXTURE/db.sql → $SCRATCH_DB"
-upgrade_load_fixture_db "$DIR" "$SCRATCH_DB" || exit 1
+upgrade_load_fixture_db "$DIR" "$SCRATCH_DB" || exit 2
 TARGET_URL="$UPGRADE_TARGET_URL"
 
 # ── 4. stage a copy of the storage tree ──
 SCRATCH_STORAGE="$(upgrade_mktemp_dir storage)"
 echo "[upgrade] staging storage → $SCRATCH_STORAGE"
-upgrade_stage_storage "$DIR" "$SCRATCH_STORAGE" || exit 1
+upgrade_stage_storage "$DIR" "$SCRATCH_STORAGE" || exit 2
 
 # ── 4b. optional damage, for the red half ──
 #
@@ -126,7 +139,7 @@ fi
 # Migrations run here, and so do the startup jobs: for this suite those jobs
 # are the upgrade path, not noise to be silenced.
 echo "[upgrade] booting $(git describe --tags --always 2>/dev/null || echo 'this build')"
-upgrade_boot "$SCRATCH_STORAGE" "$TARGET_URL" "$LOG" || exit 1
+upgrade_boot "$SCRATCH_STORAGE" "$TARGET_URL" "$LOG" || exit 2
 
 ADMIN_USER="$(upgrade_var "$DIR" up_admin_user)"
 ADMIN_PASS="$(upgrade_var "$DIR" up_admin_pass)"
@@ -139,7 +152,7 @@ if [ -z "$TOKEN" ]; then
 fi
 
 echo "[upgrade] waiting for startup jobs"
-upgrade_wait_for_jobs "$TOKEN" || exit 1
+upgrade_wait_for_jobs "$TOKEN" || exit 2
 
 # ── 6. the checker ──
 #

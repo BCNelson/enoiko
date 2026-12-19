@@ -175,6 +175,25 @@ if [ ${#CASES[@]} -eq 0 ]; then
   CASES=($ALL_CASES)
 fi
 
+# Before damaging anything: prove `replay.sh` still reports a setup failure as
+# "could not run" rather than as a finding.
+#
+# This whole script reads exit 1 as "the damage was caught". While every setup
+# failure in `replay.sh` also exited 1, a `spawn-db failed` marked all six
+# cases caught having tested nothing — and that is exactly how it was found,
+# by a real spawn-db failure. If the contract ever slips back, every case here
+# goes green for the wrong reason, so it is checked rather than trusted.
+printf '\033[1m── contract: a setup failure is 2, not 1 ──\033[0m\n'
+DATABASE_URL="postgres://u@localhost:5433/not-a-test-db" \
+  bash "$HERE/replay.sh" "$FIXTURE" >/dev/null 2>&1
+contract_rc=$?
+if [ "$contract_rc" -eq 2 ]; then
+  printf '  \033[1;32m✅ a refused setup exits 2\033[0m\n'
+else
+  printf '  \033[1;31m❌ a refused setup exited %s — every case below would lie\033[0m\n' "$contract_rc"
+  exit 1
+fi
+
 PASS=0
 FAIL=0
 # Through the guard, not a raw `rm -rf` on a computed path — that is the exact
