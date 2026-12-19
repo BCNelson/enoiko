@@ -16,8 +16,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    AuthzCase, CollectionFact, ConsistencyFact, DriveFact, FileFact, FolderFact, GrantFact,
-    GroupFact, Observation, Postgres,
+    AuthzCase, BehaviouralFact, CollectionFact, ConsistencyFact, DriveFact, FileFact, FolderFact,
+    GrantFact, GroupFact, Observation, Postgres,
 };
 
 pub type Fallible<T> = Result<T, String>;
@@ -322,6 +322,50 @@ fn first_getetag(xml: &str) -> Option<String> {
         }
         buf.clear();
     }
+}
+
+/// Mechanisms that must still work, without pinning their exact output.
+///
+/// Currently one: a simple search still finds a known file. That is
+/// deliberately weaker than the strict tier — ranking, scoring and paging may
+/// all change across a release, and pinning them would make the suite cry wolf
+/// — but "search stopped finding things" is a real regression and nothing else
+/// here would notice it.
+///
+/// It is also what makes the committed `.search-index/` earn its place. Those
+/// bytes are a Tantivy index written by the RECORDING binary; without a query
+/// against them, the only thing the fixture proved about search was that an
+/// existing index does not prevent boot.
+fn collect_behavioural(inst: &Instance, files: &[FileFact]) -> Vec<BehaviouralFact> {
+    let mut out = Vec::new();
+
+    // Self-configuring rather than hardcoding this fixture's filenames: take
+    // the first file whose stem is a plain word, and look for it by name.
+    // Files are sorted by id, so the choice is deterministic across runs.
+    let probe_file = files.iter().find(|f| {
+        let stem = f.name.split('.').next().unwrap_or("");
+        stem.len() >= 4 && stem.chars().all(|ch| ch.is_ascii_alphanumeric())
+    });
+
+    if let Some(f) = probe_file {
+        let stem = f.name.split('.').next().unwrap_or("").to_string();
+        // The response envelope has been spelled both `items` and `files`, so
+        // the id is looked for ANYWHERE in the body. The question is "did
+        // search find it", not "what shape did the answer arrive in" — that
+        // belongs to the API suite.
+        let found = inst
+            .get_json(&format!("/api/search?query={stem}&limit=100"))
+            .map(|v| v.to_string().contains(&f.id))
+            .unwrap_or(false);
+
+        out.push(BehaviouralFact {
+            check: "search_hit".to_string(),
+            detail: format!("query={stem} finds {}", f.name),
+            ok: found,
+        });
+    }
+
+    out
 }
 
 /// Enumerate subject groups and expand each one's membership.
@@ -772,6 +816,8 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
     let grants = collect_grants(inst, &drives, &folders, &files, &collections)?;
     let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files, &collections)?;
 
+    let behavioural = collect_behavioural(inst, &files);
+
     let consistency = inst.consistency()?;
 
     Ok(Observation {
@@ -788,7 +834,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
         collections,
         grants,
         authz,
-        behavioural: Vec::new(),
+        behavioural,
         informational: Vec::new(),
     })
 }

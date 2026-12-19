@@ -51,7 +51,7 @@ pub struct Observation {
     #[serde(default)]
     pub authz: Vec<AuthzCase>,
     #[serde(default)]
-    pub behavioural: Vec<serde_json::Value>,
+    pub behavioural: Vec<BehaviouralFact>,
     #[serde(default)]
     pub informational: Vec<serde_json::Value>,
 }
@@ -123,6 +123,22 @@ pub struct ConsistencyFact {
     pub detector_count: usize,
     pub deep: bool,
     pub errors: i64,
+}
+
+/// A mechanism that must still work, whose exact output may legitimately
+/// move.
+///
+/// The difference from the strict tier is the point: `search_hit` asserts that
+/// a known query still finds a known file, NOT that the result set is
+/// identical. Ranking, scoring and paging are all free to change across a
+/// release; "search stopped finding things" is not.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BehaviouralFact {
+    /// `search_hit`, and more to come.
+    pub check: String,
+    /// What was asked, in a form a human can re-run.
+    pub detail: String,
+    pub ok: bool,
 }
 
 /// A subject group, with its membership already expanded.
@@ -313,6 +329,18 @@ impl Keyed for DriveFact {
     }
 }
 
+impl Keyed for BehaviouralFact {
+    fn key(&self) -> String {
+        format!("{}|{}", self.check, self.detail)
+    }
+    fn subject(&self) -> String {
+        format!("{} ({})", self.check, self.detail)
+    }
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![("ok", self.ok.to_string())]
+    }
+}
+
 impl Keyed for GroupFact {
     fn key(&self) -> String {
         self.id.clone()
@@ -476,6 +504,11 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
         Tier::Strict,
     ));
     out.extend(diff_keyed(&before.grants, &after.grants, Tier::Authz));
+    out.extend(diff_keyed(
+        &before.behavioural,
+        &after.behavioural,
+        Tier::Behavioural,
+    ));
     out.extend(diff_authz(&before.authz, &after.authz));
     out.extend(diff_consistency(&after.consistency));
     out.extend(diff_postgres(before, after));
