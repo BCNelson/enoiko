@@ -80,6 +80,18 @@ storage/
 # `git add -A` would sweep it in as a 1-line blob.
 /storage
 
+# …EXCEPT an upgrade fixture's storage tree, which is the committed half of a
+# test fixture rather than anybody's data. `tests/upgrade/<fixture>/storage/`
+# IS the instance: the whole point is that a new binary reads the bytes an old
+# one wrote, and a dump without its objects proves nothing.
+#
+# The directory itself must be re-included, not just its contents: git cannot
+# re-include a file whose parent directory is excluded, so `storage/` above
+# would otherwise swallow the tree and a commit would carry only `db.sql` —
+# silently, leaving `check-fixtures.sh` to report a fixture "missing storage"
+# long after the commit that lost it.
+!tests/upgrade/*/storage/
+
 # TLS certificates and private keys — NEVER commit
 *.pem
 *.key

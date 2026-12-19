@@ -1,0 +1,740 @@
+//! The one walk. `record` and `verify` both call `collect`, which is what
+//! stops a recorded expectation from describing something the checker no
+//! longer looks at.
+//!
+//! Everything here goes through the public API, deliberately. A blob can be
+//! byte-perfect on disk while a migration broke the row pointing at it, so
+//! verifying the store directly would pass while the product is broken.
+
+use std::collections::BTreeMap;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use reqwest::blocking::Client;
+use reqwest::{Method, StatusCode};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::model::{
+    AuthzCase, ConsistencyFact, DriveFact, FileFact, FolderFact, Observation, Postgres,
+};
+
+pub type Fallible<T> = Result<T, String>;
+
+/// A booted instance, and the credentials to read it with.
+pub struct Instance {
+    client: Client,
+    base: String,
+    token: String,
+}
+
+/// How a DAV surface wants to be authenticated.
+///
+/// The two are NOT interchangeable, which cost a debugging cycle: native
+/// `/webdav` takes the ordinary session token (`webdav_etag_cross_check.hurl`
+/// drives it with `Authorization: Bearer`), while every NextCloud test uses
+/// hurl's `[BasicAuth]`. Getting it wrong yields a refusal that
+/// `propfind_etag` reports as "cannot address this path" — indistinguishable
+/// from the legitimate shared-drive case, so the check silently passes.
+///
+/// Named rather than a bool so neither call site can read as the other.
+#[derive(Debug, Clone, Copy)]
+enum DavAuth<'a> {
+    Bearer,
+    /// NextCloud wants Basic with an APP PASSWORD — the account password is
+    /// refused with a 401 — and a COMPOSITE username, `<user>~<drive-root-id>`.
+    /// Both are required: the account password alone, or the bare username,
+    /// each yield 401, which `propfind_etag` reports as an unaddressable path.
+    Basic {
+        user: &'a str,
+        pass: &'a str,
+    },
+}
+
+/// What the DAV surfaces need in order to address a file.
+///
+/// `None` for a shared drive: `/webdav/<path>` and
+/// `/remote.php/dav/files/<user>/<path>` are both rooted at the caller's
+/// personal drive, and mounting other drives at the DAV root is deferred.
+struct DavContext {
+    /// Stripped from the REST path to make it drive-relative.
+    drive_name: String,
+    /// The composite Basic username NextCloud expects, already assembled.
+    nc_user: String,
+    nc_pass: String,
+}
+
+impl Instance {
+    pub fn login(base: &str, user: &str, pass: &str) -> Fallible<Self> {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .map_err(|e| format!("building http client: {e}"))?;
+
+        let body = serde_json::json!({ "username": user, "password": pass });
+        let res = client
+            .post(format!("{base}/api/auth/login"))
+            .json(&body)
+            .send()
+            .map_err(|e| format!("login request: {e}"))?;
+
+        let status = res.status();
+        let text = res.text().unwrap_or_default();
+        if status != StatusCode::OK {
+            return Err(format!("login as {user} failed: HTTP {status} — {text}"));
+        }
+        let parsed: Value =
+            serde_json::from_str(&text).map_err(|e| format!("login response not JSON: {e}"))?;
+        let token = parsed
+            .get("access_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("login response has no access_token: {text}"))?
+            .to_string();
+
+        Ok(Self {
+            client,
+            base: base.trim_end_matches('/').to_string(),
+            token,
+        })
+    }
+
+    fn get_json(&self, path: &str) -> Fallible<Value> {
+        let res = self
+            .client
+            .get(format!("{}{}", self.base, path))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| format!("GET {path}: {e}"))?;
+        let status = res.status();
+        let text = res.text().unwrap_or_default();
+        if status != StatusCode::OK {
+            return Err(format!("GET {path}: HTTP {status} — {text}"));
+        }
+        serde_json::from_str(&text).map_err(|e| format!("GET {path}: not JSON: {e}"))
+    }
+
+    /// Download a file through the REST surface and return its bytes plus the
+    /// `ETag` header, which is the value the other two surfaces must match.
+    fn download(&self, file_id: &str) -> Fallible<(Vec<u8>, Option<String>)> {
+        let res = self
+            .client
+            .get(format!("{}/api/files/{}", self.base, file_id))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| format!("download {file_id}: {e}"))?;
+        if res.status() != StatusCode::OK {
+            return Err(format!("download {file_id}: HTTP {}", res.status()));
+        }
+        let etag = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(unquote);
+        let bytes = res
+            .bytes()
+            .map_err(|e| format!("reading {file_id}: {e}"))?
+            .to_vec();
+        Ok((bytes, etag))
+    }
+
+    /// `d:getetag` from a PROPFIND, or `None` when the surface cannot serve
+    /// that path at all.
+    ///
+    /// `None` is a legitimate answer rather than an error: `/webdav/<path>` is
+    /// rooted at the caller's personal drive, so a file living in a SHARED
+    /// drive is not addressable there — mounting drives at the DAV root is
+    /// deferred (`docs/plan/` records it). Recording the absence keeps that
+    /// honest, and a surface that STOPS answering still shows up as a change.
+    /// Mint an app password, which is the only credential the NextCloud DAV
+    /// surface accepts over Basic.
+    ///
+    /// This writes a row, and does so on BOTH record and verify so the two
+    /// stay symmetric. It is the one deliberate mutation in the walk: it
+    /// touches no file, folder, drive or grant, so nothing the inventory
+    /// observes can move because of it.
+    fn mint_app_password(&self) -> Fallible<(String, String)> {
+        let res = self
+            .client
+            .post(format!("{}/api/auth/app-passwords", self.base))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "label": "upgrade-check (ephemeral)" }))
+            .send()
+            .map_err(|e| format!("minting an app password: {e}"))?;
+
+        let status = res.status();
+        let text = res.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("minting an app password: HTTP {status} — {text}"));
+        }
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("app-password response not JSON: {e}"))?;
+        let user = v
+            .get("username")
+            .and_then(Value::as_str)
+            .ok_or("app-password response has no username")?;
+        let pass = v
+            .get("password")
+            .and_then(Value::as_str)
+            .ok_or("app-password response has no password — it is shown once")?;
+        Ok((user.to_string(), pass.to_string()))
+    }
+
+    fn propfind_etag(&self, path: &str, auth: DavAuth<'_>) -> Option<String> {
+        let body = r#"<?xml version="1.0"?>
+<d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>"#;
+
+        let req = self
+            .client
+            .request(
+                Method::from_bytes(b"PROPFIND").expect("PROPFIND is a valid method name"),
+                format!("{}{}", self.base, path),
+            )
+            .header("Depth", "0")
+            .header(reqwest::header::CONTENT_TYPE, "application/xml")
+            .body(body);
+
+        let req = match auth {
+            DavAuth::Bearer => req.bearer_auth(&self.token),
+            DavAuth::Basic { user, pass } => req.basic_auth(user, Some(pass)),
+        };
+
+        let res = req.send().ok()?;
+
+        if !res.status().is_success() {
+            return None;
+        }
+        first_getetag(&res.text().ok()?)
+    }
+
+    /// Just the status of a GET — for authorization probing, where the body is
+    /// irrelevant and the code is the whole answer.
+    fn status_of(&self, path: &str) -> u16 {
+        match self
+            .client
+            .get(format!("{}{}", self.base, path))
+            .bearer_auth(&self.token)
+            .send()
+        {
+            Ok(r) => r.status().as_u16(),
+            // A transport failure is not a refusal, and must not be recorded
+            // as one — 0 is reserved for "the probe itself did not complete"
+            // so it can never be mistaken for a policy decision.
+            Err(_) => 0,
+        }
+    }
+
+    /// The product auditing itself. Worth more than every per-file assertion:
+    /// `deep=true` re-streams every object and recomputes BLAKE3 against the
+    /// hash its row is keyed by, which catches right-bytes-under-the-wrong-name
+    /// — something a download's sha256 cannot see.
+    fn consistency(&self) -> Fallible<ConsistencyFact> {
+        let res = self
+            .client
+            .post(format!(
+                "{}/api/admin/jobs/consistency_batch/trigger?deep=true",
+                self.base
+            ))
+            .bearer_auth(&self.token)
+            .send()
+            .map_err(|e| format!("consistency trigger: {e}"))?;
+        let status = res.status();
+        let text = res.text().unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!("consistency trigger: HTTP {status} — {text}"));
+        }
+        let parsed: Value = serde_json::from_str(&text)
+            .map_err(|e| format!("consistency response not JSON: {e}"))?;
+
+        let extra = parsed
+            .pointer("/outcome/extra")
+            .ok_or_else(|| format!("no outcome.extra in consistency response: {text}"))?;
+        let per_check = extra
+            .get("per_check")
+            .and_then(Value::as_object)
+            .ok_or_else(|| "no outcome.extra.per_check".to_string())?;
+
+        let mut findings = BTreeMap::new();
+        for (name, body) in per_check {
+            // `finding_count`, never `outcome == "ok"`: a detector that records
+            // findings still reports ok. `list_consistency` reports a bare
+            // `count` instead, so both spellings are read.
+            let n = body
+                .pointer("/extra/finding_count")
+                .and_then(Value::as_i64)
+                .or_else(|| body.get("count").and_then(Value::as_i64))
+                .unwrap_or(0);
+            findings.insert(name.clone(), n);
+        }
+
+        Ok(ConsistencyFact {
+            detector_count: findings.len(),
+            findings,
+            deep: extra.get("deep").and_then(Value::as_bool).unwrap_or(false),
+            errors: extra.get("err").and_then(Value::as_i64).unwrap_or(0),
+        })
+    }
+}
+
+/// Strip the quotes an `ETag` header carries, so the three surfaces are
+/// compared on the same spelling.
+fn unquote(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("W/")
+        .trim_matches('"')
+        .to_string()
+}
+
+/// Pull the first `getetag` text out of a PROPFIND multistatus.
+///
+/// Namespace-agnostic on the local name, because the prefix is the server's
+/// choice (`d:getetag`, `D:getetag`, `lp1:getetag` from other servers) and
+/// pinning one would make this fragile for no benefit.
+fn first_getetag(xml: &str) -> Option<String> {
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut inside = false;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.name();
+                let local = name.local_name();
+                if local.as_ref().eq_ignore_ascii_case(b"getetag") {
+                    inside = true;
+                }
+            }
+            Ok(Event::End(e)) => {
+                let name = e.name();
+                if name.local_name().as_ref().eq_ignore_ascii_case(b"getetag") {
+                    inside = false;
+                }
+            }
+            Ok(Event::Text(t)) if inside => {
+                let raw = t.decode().ok()?.to_string();
+                let cleaned = unquote(&raw);
+                if !cleaned.is_empty() {
+                    return Some(cleaned);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+/// Probe every subject's READ access to every resource in the instance.
+///
+/// This is the half that matters. A positive-only suite passes if a regression
+/// makes everything world-readable, and the inventory above cannot see a
+/// dropped grant at all: the files are still there, still hash correctly, and
+/// the wrong people can read them.
+///
+/// Only READ is probed, deliberately. A `delete` probe that is *allowed*
+/// actually deletes, and a `write` probe that is allowed rewrites
+/// `content_modified_at` — which is half of the file's ETag, so a mutating
+/// probe would corrupt the very observation it is part of. Denial-side
+/// probing of mutating verbs is safe (a 403 writes nothing) and belongs in a
+/// later pass that runs after the inventory is recorded.
+///
+/// The status is recorded alongside the verdict because 403 and 404 are not
+/// interchangeable: under the anti-enumeration rule a caller who cannot read a
+/// resource must not be able to tell it exists, so a denial that starts
+/// answering 403 where it answered 404 leaks existence even though access is
+/// still correctly refused.
+fn collect_authz(
+    base: &str,
+    subjects: &[(String, String)],
+    folders: &[FolderFact],
+    files: &[FileFact],
+) -> Fallible<Vec<AuthzCase>> {
+    let mut cases = Vec::new();
+
+    for (user, pass) in subjects {
+        let inst = Instance::login(base, user, pass)
+            .map_err(|e| format!("authz probe could not log in as {user}: {e}"))?;
+
+        for f in files {
+            cases.push(probe(&inst, user, "read", "file", &f.id, &f.path));
+        }
+        for d in folders {
+            cases.push(probe(&inst, user, "read", "folder", &d.id, &d.path));
+        }
+    }
+
+    // Deterministic, so a re-record is a reviewable diff rather than a
+    // reshuffle of the same facts.
+    cases.sort_by(|a, b| (&a.subject, &a.op, &a.resource).cmp(&(&b.subject, &b.op, &b.resource)));
+    Ok(cases)
+}
+
+fn probe(inst: &Instance, user: &str, op: &str, kind: &str, id: &str, _path: &str) -> AuthzCase {
+    let url = match kind {
+        "file" => format!("/api/files/{id}"),
+        _ => format!("/api/folders/{id}"),
+    };
+    let status = inst.status_of(&url);
+    // Anything 2xx is access; everything else is a refusal, recorded with the
+    // code so its SHAPE is pinned and not just its direction.
+    let allowed = (200..300).contains(&status);
+    AuthzCase {
+        subject: format!("user:{user}"),
+        op: op.to_string(),
+        resource: format!("{kind}:{id}"),
+        expect: if allowed { "allow" } else { "deny" }.to_string(),
+        status: if allowed { None } else { Some(status) },
+    }
+}
+
+/// Header facts the caller supplies, because this crate speaks HTTP and
+/// nothing else: it has no database handle and no `git describe`.
+pub struct Provenance {
+    pub fixture: String,
+    pub recorded_at: String,
+    pub product_version: String,
+    pub migration_head: String,
+    pub postgres: Postgres,
+    /// `username:password` pairs whose READ access is probed against every
+    /// resource. The fixture seeds these accounts; without them the grants in
+    /// it are rows nothing checks.
+    pub subjects: Vec<(String, String)>,
+}
+
+/// Walk the instance: every drive, every folder beneath it, every file in
+/// those folders, who can read what, and finally the product's own audit.
+pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
+    let mut drives = Vec::new();
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+
+    let drive_list = inst.get_json("/api/drives")?;
+    // One app password for the whole walk. NextCloud's Basic auth accepts
+    // nothing else, so without this the `nextcloud` surface is absent from
+    // every file — which looks exactly like a surface that is legitimately
+    // unreachable. `.ok()` rather than `?` so a build where app passwords are
+    // disabled still records the other two surfaces instead of failing.
+    let nc_creds = inst.mint_app_password().ok();
+    if nc_creds.is_none() {
+        eprintln!("  \x1b[1;33m⚠ no app password — the NextCloud surface will be absent\x1b[0m");
+    }
+
+    let drive_arr = drive_list
+        .as_array()
+        .ok_or_else(|| "/api/drives did not return an array".to_string())?;
+
+    for d in drive_arr {
+        let id = str_field(d, "id")?;
+        let root = str_field(d, "root_folder_id")?;
+        let name = str_field(d, "name")?;
+        let kind = str_field(d, "kind")?;
+
+        // Which drive, if any, is reachable over DAV.
+        //
+        // `/webdav/<path>` and `/remote.php/dav/files/<user>/<path>` are both
+        // rooted at the caller's PERSONAL drive, so a path has to be made
+        // relative to that drive — REST reports `/Personal/docs/a.txt` and the
+        // DAV surfaces serve it at `docs/a.txt`. Passing the REST path through
+        // unchanged asks for `/webdav/Personal/docs/a.txt`, which does not
+        // exist, and every surface silently reads as absent.
+        //
+        // A SHARED drive has no DAV path at all — mounting drives at the DAV
+        // root is deferred — so those files are REST-only by construction.
+        let dav = if kind == "personal" {
+            // The composite Basic username is `<user>~<drive-root-folder-id>`.
+            // Assembled once here, where the root id is in hand.
+            nc_creds.as_ref().map(|(nc_user, nc_pass)| DavContext {
+                drive_name: name.clone(),
+                nc_user: format!("{nc_user}~{root}"),
+                nc_pass: nc_pass.clone(),
+            })
+        } else {
+            None
+        };
+
+        drives.push(DriveFact {
+            id: id.clone(),
+            name,
+            kind,
+            root_folder_id: root.clone(),
+        });
+        walk_folder(inst, &root, dav.as_ref(), &mut folders, &mut files)?;
+    }
+
+    // Deterministic order, so a re-record produces a reviewable diff rather
+    // than a reshuffle. The API's order is not promised to be stable.
+    drives.sort_by(|a, b| a.id.cmp(&b.id));
+    folders.sort_by(|a, b| a.id.cmp(&b.id));
+    files.sort_by(|a, b| a.id.cmp(&b.id));
+
+    // After the inventory, so the probes see the same resource set that was
+    // just recorded, and before the consistency sweep, which is the last word.
+    let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files)?;
+
+    let consistency = inst.consistency()?;
+
+    Ok(Observation {
+        fixture: prov.fixture,
+        recorded_at: prov.recorded_at,
+        product_version: prov.product_version,
+        migration_head: prov.migration_head,
+        postgres: prov.postgres,
+        drives,
+        folders,
+        files,
+        consistency,
+        authz,
+        behavioural: Vec::new(),
+        informational: Vec::new(),
+    })
+}
+
+fn walk_folder(
+    inst: &Instance,
+    folder_id: &str,
+    dav: Option<&DavContext>,
+    folders: &mut Vec<FolderFact>,
+    files: &mut Vec<FileFact>,
+) -> Fallible<()> {
+    // The folder's OWN etag comes from here, not from the parent's listing:
+    // `/resources` emits a bare UUID for folder rows, while this carries the
+    // `id[..16]-tree_modified_at` form the DAV surfaces serve.
+    let folder = inst.get_json(&format!("/api/folders/{folder_id}"))?;
+    let path = str_field(&folder, "path").unwrap_or_default();
+
+    let listing = inst.get_json(&format!("/api/folders/{folder_id}/resources?limit=1000"))?;
+    let items = listing
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut children = Vec::new();
+    let mut subfolders = Vec::new();
+    for item in &items {
+        let kind = item
+            .get("resource_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let res = item.get("resource").cloned().unwrap_or(Value::Null);
+        let name = res.get("name").and_then(Value::as_str).unwrap_or_default();
+        children.push(name.to_string());
+        if kind == "folder"
+            && let Some(id) = res.get("id").and_then(Value::as_str)
+        {
+            subfolders.push(id.to_string());
+        }
+    }
+    children.sort();
+
+    folders.push(FolderFact {
+        id: folder_id.to_string(),
+        path: path.clone(),
+        parent_id: folder
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        etag: folder
+            .get("etag")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        children,
+    });
+
+    // Files come from the file listing rather than `/resources`, because the
+    // FileDto there carries size, mime and path in one call per folder instead
+    // of one per file.
+    let in_folder = inst.get_json(&format!("/api/files?folder_id={folder_id}"))?;
+    for f in in_folder.as_array().cloned().unwrap_or_default() {
+        files.push(collect_file(inst, &f, dav)?);
+    }
+
+    for sub in subfolders {
+        walk_folder(inst, &sub, dav, folders, files)?;
+    }
+    Ok(())
+}
+
+fn collect_file(inst: &Instance, dto: &Value, dav: Option<&DavContext>) -> Fallible<FileFact> {
+    let id = str_field(dto, "id")?;
+    let name = str_field(dto, "name")?;
+    let path = dto
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let (bytes, rest_etag) = inst.download(&id)?;
+    let sha256 = {
+        let mut h = Sha256::new();
+        h.update(&bytes);
+        hex(&h.finalize())
+    };
+
+    let mut etags = BTreeMap::new();
+    if let Some(e) = rest_etag {
+        etags.insert("rest".to_string(), e);
+    }
+    // All three surfaces read `FileDto::etag`, so they must agree with each
+    // other as well as with the recorded value. An absent one means the
+    // surface cannot address this path — see `propfind_etag` and `dav_drive`.
+    if let Some(rel) = dav_relative(&path, dav.map(|d| d.drive_name.as_str())) {
+        // Native WebDAV takes the session token; NextCloud takes Basic. See
+        // `DavAuth` — they are not interchangeable, and the wrong one reads as
+        // an unreachable surface rather than as an auth failure.
+        if let Some(e) = inst.propfind_etag(&format!("/webdav/{rel}"), DavAuth::Bearer) {
+            etags.insert("webdav".to_string(), e);
+        }
+        if let Some(d) = dav
+            && let Some(e) = inst.propfind_etag(
+                &format!("/remote.php/dav/files/{}/{}", d.nc_user, rel),
+                DavAuth::Basic {
+                    user: &d.nc_user,
+                    pass: &d.nc_pass,
+                },
+            )
+        {
+            etags.insert("nextcloud".to_string(), e);
+        }
+    }
+
+    Ok(FileFact {
+        id,
+        path,
+        name,
+        size: dto.get("size").and_then(Value::as_u64).unwrap_or(0),
+        mime: dto
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        sha256,
+        etags,
+    })
+}
+
+/// A REST path turned into one the DAV surfaces can address, or `None` when
+/// they cannot address it at all.
+///
+/// REST reports `/Personal/docs/a.txt`; both DAV surfaces are rooted at the
+/// caller's personal drive and serve it at `docs/a.txt`. Only that drive is
+/// reachable, so a shared drive's files yield `None`.
+fn dav_relative(path: &str, dav_drive: Option<&str>) -> Option<String> {
+    let drive = dav_drive?;
+    path.strip_prefix(&format!("/{drive}/"))
+        .filter(|rest| !rest.is_empty())
+        .map(str::to_string)
+}
+
+fn str_field(v: &Value, field: &str) -> Fallible<String> {
+    v.get(field)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing string field '{field}' in {v}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_and_weak_markers_are_stripped_so_surfaces_compare_equal() {
+        assert_eq!(unquote("\"abc-1\""), "abc-1");
+        assert_eq!(unquote("W/\"abc-1\""), "abc-1");
+        assert_eq!(unquote("  \"abc-1\" "), "abc-1");
+        assert_eq!(unquote("abc-1"), "abc-1");
+    }
+
+    /// The prefix is the server's choice, so matching on the local name is
+    /// what keeps this working across `d:`, `D:` and anything else.
+    #[test]
+    fn getetag_is_found_whatever_the_namespace_prefix() {
+        let native = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response>
+            <d:href>/webdav/a.txt</d:href><d:propstat><d:prop>
+            <d:getetag>"0331184a13fc0ac9-1783489231"</d:getetag>
+            </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(
+            first_getetag(native).as_deref(),
+            Some("0331184a13fc0ac9-1783489231")
+        );
+
+        // Spelled out rather than derived by string surgery: replacing "d:"
+        // in the document above leaves `xmlns:d=` untouched and produces XML
+        // with an UNDECLARED prefix, which would pass this test for the wrong
+        // reason. (clippy's no_effect_replace caught that when it was.)
+        let upper = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response>
+            <D:href>/webdav/a.txt</D:href><D:propstat><D:prop>
+            <D:getetag>"0331184a13fc0ac9-1783489231"</D:getetag>
+            </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+        assert_eq!(
+            first_getetag(upper).as_deref(),
+            Some("0331184a13fc0ac9-1783489231")
+        );
+
+        // A server using an entirely different prefix, which is the case the
+        // local-name match actually exists for.
+        let other = r#"<?xml version="1.0"?><ns0:multistatus xmlns:ns0="DAV:"><ns0:response>
+            <ns0:propstat><ns0:prop>
+            <ns0:getetag>"0331184a13fc0ac9-1783489231"</ns0:getetag>
+            </ns0:prop></ns0:propstat></ns0:response></ns0:multistatus>"#;
+        assert_eq!(
+            first_getetag(other).as_deref(),
+            Some("0331184a13fc0ac9-1783489231")
+        );
+    }
+
+    /// A 207 that carries no etag must read as "this surface did not answer",
+    /// not as an empty etag that then compares unequal to everything.
+    #[test]
+    fn a_multistatus_without_an_etag_yields_none() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response>
+            <d:href>/webdav/a.txt</d:href><d:propstat><d:prop/>
+            <d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response></d:multistatus>"#;
+        assert_eq!(first_getetag(xml), None);
+        assert_eq!(first_getetag(""), None);
+        assert_eq!(first_getetag("not xml at all <<<"), None);
+    }
+
+    /// The regression this pins: passing the REST path straight through asked
+    /// for `/webdav/Personal/up-home-docs/hello.txt`, which does not exist, so
+    /// every file recorded `rest` alone and the cross-surface ETag check —
+    /// the whole reason the `etags` map has three keys — silently verified
+    /// nothing. It looked exactly like "DAV is correctly unreachable".
+    #[test]
+    fn a_dav_path_is_relative_to_the_personal_drive_root() {
+        assert_eq!(
+            dav_relative("/Personal/up-home-docs/hello.txt", Some("Personal")).as_deref(),
+            Some("up-home-docs/hello.txt")
+        );
+        assert_eq!(
+            dav_relative("/Personal/a.txt", Some("Personal")).as_deref(),
+            Some("a.txt")
+        );
+    }
+
+    /// A shared drive has no DAV path at all, so `None` here is the correct
+    /// answer rather than a failure — and must stay distinguishable from the
+    /// bug above, where everything looked like this.
+    #[test]
+    fn a_shared_drive_file_has_no_dav_path() {
+        assert_eq!(dav_relative("/up-team-drive/docs/a.txt", None), None);
+        // Nor does the drive root itself, which is a collection, not a file.
+        assert_eq!(dav_relative("/Personal/", Some("Personal")), None);
+        // A path under a DIFFERENT drive than the DAV-reachable one.
+        assert_eq!(dav_relative("/up-team-drive/a.txt", Some("Personal")), None);
+    }
+
+    #[test]
+    fn hex_is_lowercase_and_zero_padded() {
+        assert_eq!(hex(&[0x00, 0x0f, 0xff]), "000fff");
+    }
+}

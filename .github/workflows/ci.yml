@@ -1392,6 +1392,76 @@ jobs:
           path: tests/bundled-binary/server.log
           retention-days: 7
 
+  # Both of these suites existed only in `just pre-pull-request` until now,
+  # which meant they ran when a maintainer remembered to run them. A committed
+  # fixture whose whole purpose is to be exercised on every change guards
+  # nothing if nothing exercises it.
+  #
+  # Neither pins `ubuntu-22.04`: that pin exists for Orange-OpenSource's
+  # prebuilt hurl `.deb` and its libxml2 ABI. The upgrade suite needs no hurl
+  # at run time (only `capture.sh` does, and capture is not a CI step); the
+  # backup suite does, so it installs it the same way `api-test` does.
+
+  backup-test:
+    name: Backup & restore chain
+    needs: [changes, build]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' }}
+    timeout-minutes: 30
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: enoiko-release
+          path: target/release/
+
+      - name: Set execute bit on pre-built binary
+        run: chmod +x target/release/enoiko
+
+      - name: Install Hurl and b3sum
+        env:
+          HURL_MAJOR: "8"
+        run: |
+          HURL_VERSION=$(curl -fsSL -H "Authorization: Bearer ${{ github.token }}" \
+            https://api.github.com/repos/Orange-OpenSource/hurl/releases \
+            | jq -r "map(select(.tag_name | startswith(\"${HURL_MAJOR}.\"))) | first | .tag_name")
+          curl -fLO "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_VERSION}/hurl_${HURL_VERSION}_amd64.deb"
+          sudo apt-get install -y "./hurl_${HURL_VERSION}_amd64.deb" b3sum
+
+      - name: Run the backup suite
+        run: bash tests/backup/run.sh
+        env:
+          BUILD_TARGET: release
+
+  upgrade-test:
+    name: Upgrade safety
+    needs: [changes, build]
+    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' }}
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: enoiko-release
+          path: target/release/
+
+      - name: Set execute bit on pre-built binary
+        run: chmod +x target/release/enoiko
+
+      # b3sum for `check-fixtures.sh`, which re-hashes every committed object
+      # against the name it is filed under — the cheap, database-free check
+      # that distinguishes "damaged in git" from "broken by the code".
+      - name: Install b3sum
+        run: sudo apt-get install -y b3sum
+
+      - name: Run the upgrade-safety suite
+        run: bash tests/upgrade/run.sh
+        env:
+          BUILD_TARGET: release
+
   litmus:
     name: WebDAV RFC 4918 — litmus (59/59)
     needs: build
@@ -1693,6 +1763,8 @@ jobs:
       - plugins
       - api-test
       - bundled-binary-test
+      - backup-test
+      - upgrade-test
       - litmus
       - caldav-test
       - nextcloudcmd-test

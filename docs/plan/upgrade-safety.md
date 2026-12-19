@@ -1,8 +1,16 @@
 # Upgrade safety: prove an existing instance survives a new binary
 
-**Status:** design captured 2026-12-19, **not started**. Successor to
-`docs/plan/backup-and-restore.md`, whose §4 left the expectations manifest
-(`expected.json`) open; this plan builds it for a different subject.
+**Status:** design captured 2026-12-19; **phase 1 shipped** the same day —
+`tests/upgrade/` with `fixture1-plain`, the `upgrade-check` crate, the red half
+and both CI jobs. Phases 2–4 (the full authz matrix, the encrypted fixture, the
+behavioural tiers) remain. Successor to `docs/plan/backup-and-restore.md`,
+whose §4 left the expectations manifest (`expected.json`) open; this plan builds
+it for a different subject.
+
+**What phase 1 covers:** 2 drives, 4 folders, 6 files, 14 objects (3.0 MB), the
+same ETag proven identical across REST, WebDAV and NextCloud for every
+DAV-addressable file, 20 authorization probes, a deep consistency sweep, and
+six damage cases each of which must be caught *and named correctly*.
 
 ## Why
 
@@ -566,6 +574,48 @@ git checkout -- tests/upgrade/fixture1-plain
 Every regression this suite is built to catch gets its pin in the same commit
 as the fix, in the lowest layer that would have failed — which for these is
 usually the checker's own diff logic (a Rust unit test) rather than the fixture.
+
+## What building it taught us
+
+Each of these cost a debugging cycle and is written down so the next one does
+not. All were discovered by the suite failing, which is the argument for the
+red half in miniature.
+
+- **The two DAV surfaces authenticate differently, and getting it wrong is
+  SILENT.** Native `/webdav` takes the ordinary session token
+  (`Authorization: Bearer`). NextCloud takes Basic — and only with an **app
+  password** (the account password is a 401) under a **composite username**,
+  `<user>~<drive-root-folder-id>`. A wrong credential yields a refusal that
+  reads as "this surface cannot address the path", which is indistinguishable
+  from the legitimate shared-drive case. The cross-surface check therefore
+  passed while verifying nothing — twice, with two different wrong guesses.
+  `DavAuth` is a named enum for exactly this reason.
+- **A DAV path is relative to the drive root.** REST reports
+  `/Personal/docs/a.txt`; DAV serves it at `docs/a.txt`. Passing the REST path
+  through asks for a path that does not exist, with the same silent result.
+- **Objects are OXCPT-framed even when nothing is encrypted.** An entry with no
+  key still gets `OXCPT | version | 8 zero bytes | payload`, so "hash the file
+  and compare to its name" is right for a bundle and wrong for a storage tree.
+  `check-fixtures.sh` detects the frame instead of assuming, which is also what
+  lets it report an encrypted fixture as *not verifiable* rather than failing
+  it.
+- **Damage must target an object a file actually reads.** The storage tree
+  holds derived objects (thumbnails) that no download touches, so damaging the
+  lexicographically-first one changes nothing observable and the case reports
+  "not caught" while the checker is working perfectly. `tamper.sh` resolves the
+  object through `storage.files.blob_hash`.
+- **macOS ships bash 3.2**, so no `declare -A` and no `mapfile`. Worse than
+  unsupported: `[flip-byte]` is then parsed as arithmetic and `set -u` aborts
+  the loop, and the driver still **exited 0 having run nothing** — a red half
+  that proved nothing and said so cheerfully. It now asserts that outcomes
+  account for every case asked for.
+- **`POST /api/drives` is missing from `resources/gen/openapi.json`**, which
+  lists only `get` for that path. The endpoint exists and requires
+  `owner: {type, id}`. A top-level create absent from the spec also gets no
+  policy projection — worth an issue of its own.
+- **jq's `|` binds tighter than `or`**, so `[…] | length > 0 or […] | length >
+  0` silently never matched. Four damage cases reported "caught, but not as X"
+  while being caught exactly as X.
 
 ## Open
 

@@ -831,6 +831,29 @@ backup-check bundle:
     cargo build --features dev --bin enoiko
     ./target/debug/enoiko backup check --bundle {{bundle}} --deep
 
+# ── upgrade safety ───────────────────────────────────────────────────────
+#
+# Does THIS binary still serve data an earlier one wrote? A fixture under
+# `tests/upgrade/` is a database dump plus a VERBATIM STORAGE TREE — not a
+# backup bundle, which holds plaintext objects and restores by re-importing
+# them through today's code, normalising exactly what this must confront.
+#
+# Scenarios: `fixtures` (audit the committed fixtures where they lie — no
+# database, so a fixture damaged in git never reads as a code regression),
+# `plain` (load it, boot this build, verify every observable fact), and `red`
+# (damage a COPY six ways and require each to be caught, and named correctly).
+#
+# `just test-upgrade` runs them all; `just test-upgrade plain` runs one.
+
+# Every upgrade-safety scenario. WIPES the test DB on 5433.
+test-upgrade scenario='':
+    ./tests/upgrade/run.sh {{scenario}}
+
+# Re-record a committed fixture. Remove its parts first; record from a CLEAN
+# tree, since the fixture stamps `git describe` as its provenance.
+upgrade-capture fixture:
+    ./tests/upgrade/capture.sh {{fixture}}
+
 # CalDAV client-driven conformance suite.
 #
 # Drives OxiCloud through the maintained `python-caldav` client library
@@ -1050,4 +1073,4 @@ check-container-user:
 
 # Check and test everything
 # recommanded before pull request
-pre-pull-request: test-docker-tags test-docker-verify check-ci-gate check-container-user check fe-check audit check-migrations check-asyncapi-gen check-openapi-gen check-openapi-lint test test-integration fe-test build test-bundle test-api test-backup fe-build-e2e front-test
+pre-pull-request: test-docker-tags test-docker-verify check-ci-gate check-container-user check fe-check audit check-migrations check-asyncapi-gen check-openapi-gen check-openapi-lint test test-integration fe-test build test-bundle test-api test-backup test-upgrade fe-build-e2e front-test
