@@ -164,6 +164,18 @@ upgrade_load_fixture_db() {
   local dir="$1" target="$2"
   UPGRADE_TARGET_URL=""
 
+  # `psql ""` is not an error — libpq fills in every default, and the default
+  # port is 5432. So an unset admin URL does not fail loudly here; it quietly
+  # issues CREATE DATABASE against a developer's own cluster. Checked at the
+  # point of USE because `srv_guard_db` setting it is a precondition this
+  # function cannot see.
+  if [ -z "${SRV_ADMIN_URL:-}" ]; then
+    echo "[upgrade] SRV_ADMIN_URL is empty — srv_guard_db did not run." >&2
+    echo "[upgrade] Refusing: psql with no connection string defaults to" >&2
+    echo "[upgrade] localhost:5432, which is the dev pool." >&2
+    return 1
+  fi
+
   psql "$SRV_ADMIN_URL" -q -c "CREATE DATABASE \"$target\"" || {
     echo "[upgrade] could not create $target" >&2; return 1
   }

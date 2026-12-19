@@ -1433,6 +1433,12 @@ jobs:
         run: bash tests/backup/run.sh
         env:
           BUILD_TARGET: release
+          # Cleared deliberately. The workflow-wide DATABASE_URL names NO port
+          # (`@localhost/oxicloud_test`), and a URL with no port is port 5432 —
+          # the dev pool. Inheriting it had this suite's sibling issuing
+          # CREATE DATABASE against 5432 in CI. Empty makes the harness fall
+          # back to its own 5433 test pool, which `spawn-db.sh` brings up.
+          DATABASE_URL: ""
 
   upgrade-test:
     name: Upgrade safety
@@ -1461,6 +1467,9 @@ jobs:
         run: bash tests/upgrade/run.sh
         env:
           BUILD_TARGET: release
+          # See the backup job: the workflow-wide DATABASE_URL resolves to the
+          # dev pool, and this suite CREATEs and DROPs databases.
+          DATABASE_URL: ""
 
   litmus:
     name: WebDAV RFC 4918 — litmus (59/59)

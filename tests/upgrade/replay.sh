@@ -35,6 +35,12 @@
 #                                   appended. `tamper.sh` uses this to prove
 #                                   the checker fails when it should, without
 #                                   either script duplicating the other's body.
+#   UPGRADE_RERECORD=1              rewrite expected.json from the COMMITTED
+#                                   fixture data instead of verifying against
+#                                   it. The cheap half of a re-record: db.sql
+#                                   and storage/ are generated once and stay
+#                                   put. Deliberate only — it accepts whatever
+#                                   this binary reports as correct.
 #   UPGRADE_REPORT_OUT=path         also write the checker's JSON report here,
 #                                   outside the scratch dir that cleanup removes
 # =============================================================
@@ -174,14 +180,54 @@ PG_ARGS=()
 
 REPORT="${UPGRADE_REPORT_OUT:-$SCRATCH_STORAGE/report.json}"
 
+SUBJECTS=(
+  --subject "$(upgrade_var "$DIR" up_bob_user):$(upgrade_var "$DIR" up_bob_pass)"
+  --subject "$(upgrade_var "$DIR" up_carol_user):$(upgrade_var "$DIR" up_carol_pass)"
+)
+
+# ── re-record, instead of verifying ──
+#
+# The fixture's `db.sql` and `storage/` are generated ONCE — their value is
+# being data an earlier binary wrote, and re-seeding would make them data
+# TODAY's binary wrote. Only `expected.json` needs rewriting when the recorded
+# shape grows, and this does it against the committed data: same objects, same
+# ids, one JSON file changed instead of 3 MB of blobs.
+#
+# Deliberate, never automatic. Re-recording accepts whatever the current
+# binary reports as correct, so a genuine regression would be written down as
+# the new expectation. Run it when the SHAPE changed, not when a value did.
+if [ -n "${UPGRADE_RERECORD:-}" ]; then
+  echo "[upgrade] RE-RECORDING expectations from the committed fixture data"
+  run_cli "$CHECKER_BIN" record \
+    --base-url "$SRV_BASE_URL" \
+    --user "$ADMIN_USER" --password "$ADMIN_PASS" \
+    "${SUBJECTS[@]}" \
+    --fixture "$FIXTURE" \
+    --recorded-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --product-version "$(git describe --tags --always 2>/dev/null || echo unknown)" \
+    --migration-head "$(upgrade_migration_head "$TARGET_URL")" \
+    "${PG_ARGS[@]}" \
+    --out "$DIR/expected.json"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "[upgrade] re-record failed; expected.json left as it was" >&2
+    exit 2
+  fi
+  # The digests cover db.sql and fixture.vars too, which did NOT change — but
+  # expected.json's hash did, so the file is rewritten whole.
+  ( cd "$DIR" && shasum -a 256 db.sql expected.json fixture.vars > digests.txt ) || exit 2
+  echo "[upgrade] ✅ expectations re-recorded; db.sql and storage/ untouched"
+  echo "    git diff --stat -- tests/upgrade/$FIXTURE"
+  exit 0
+fi
+
 # The same subjects the fixture was recorded with. Omitting one here would
 # make its probes DISAPPEAR rather than change, which reads as "this account
 # lost access" — so the two call sites must agree, and both read this file.
 run_cli "$CHECKER_BIN" verify \
   --base-url "$SRV_BASE_URL" \
   --user "$ADMIN_USER" --password "$ADMIN_PASS" \
-  --subject "$(upgrade_var "$DIR" up_bob_user):$(upgrade_var "$DIR" up_bob_pass)" \
-  --subject "$(upgrade_var "$DIR" up_carol_user):$(upgrade_var "$DIR" up_carol_pass)" \
+  "${SUBJECTS[@]}" \
   --expect "$DIR/expected.json" \
   --product-version "$(git describe --tags --always --dirty 2>/dev/null || echo unknown)" \
   --migration-head "$(upgrade_migration_head "$TARGET_URL")" \

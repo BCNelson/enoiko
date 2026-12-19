@@ -72,15 +72,51 @@ EOF
     return 1
   fi
 
-  if [[ "$url" == *":5432/"* ]]; then
-    cat >&2 <<EOF
-[$SRV_LOG_TAG] REFUSING: $url is on port 5432, the DEV pool.
+  # The PORT, resolved rather than pattern-matched.
+  #
+  # This used to test for the literal `:5432/`, which misses the far more
+  # dangerous spelling: a URL with NO port at all. `postgres://u@localhost/db`
+  # IS port 5432 — libpq fills in the default — and it sailed through a check
+  # that reads as "refuses the dev pool".
+  #
+  # Not hypothetical. `.github/workflows/ci.yml` sets a workflow-wide
+  # `DATABASE_URL: postgres://postgres:postgres@localhost/oxicloud_test`, which
+  # contains the test discriminator and names no port, so this guard admitted
+  # it and the suite tried to CREATE DATABASE on 5432 in CI. On a developer's
+  # machine that is their own cluster, possibly with real data.
+  # Scheme first, THEN credentials. `${url#*@}` alone is wrong for a URL with
+  # no credentials at all — `postgres://localhost/oxicloud_test` has no `@`, so
+  # it came back unchanged and the extraction yielded an empty port, which
+  # matched nothing and was admitted. Found by the guard's own test.
+  #
+  # `##*@` rather than `#*@` so a password containing `@` splits at the last
+  # one, which is where the host actually begins.
+  local hostport="${url#*://}"
+  hostport="${hostport##*@}"
+  hostport="${hostport%%/*}"
+  local port
+  case "$hostport" in
+    *:*) port="${hostport##*:}" ;;
+    # No colon: libpq's default applies, and the default is the dev pool.
+    *) port="5432 (implicit — the URL names none)" ;;
+  esac
+
+  case "$port" in
+    5432*)
+      cat >&2 <<EOF
+[$SRV_LOG_TAG] REFUSING: $url resolves to port $port — the DEV pool.
 
   The test pool is 5433. 5432 is where a developer's own instance lives, and
-  these scripts are not safe to point at it.
+  these scripts CREATE and DROP databases: they are not safe to point there.
+
+  A URL with no explicit port is port 5432, which is why this refuses one.
+  Either unset DATABASE_URL to use:
+      $SRV_DEFAULT_DB
+  or name the port explicitly.
 EOF
-    return 1
-  fi
+      return 1
+      ;;
+  esac
 
   export DATABASE_URL="$url"
   # Same server, maintenance database — CREATE/DROP DATABASE cannot be issued

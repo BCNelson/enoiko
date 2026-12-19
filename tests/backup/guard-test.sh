@@ -88,6 +88,65 @@ check_accepted "$scratch"
 check_accepted "$BACKUP_SUITE_DIR/.some-pointer"
 rmdir "$scratch" 2>/dev/null
 
+
+# ─────────────────────────────────────────────────────────────
+# The DATABASE guard — which server a suite may create and drop on
+# ─────────────────────────────────────────────────────────────
+# Untested until a real hole reached CI. `.github/workflows/ci.yml` sets a
+# workflow-wide `DATABASE_URL: postgres://postgres:postgres@localhost/oxicloud_test`
+# — it contains the test discriminator and names NO PORT, and a URL with no
+# port is port 5432. The guard checked for the literal `:5432/`, so it admitted
+# the one spelling that matters, and the upgrade suite issued CREATE DATABASE
+# against 5432 in CI. On a developer's machine that is their own cluster.
+#
+# Every spelling of the dev pool is pinned here, including the two that were
+# found by this test rather than by reading the code.
+
+db_refuses() {
+  local label="$1" url="$2"
+  if ( DATABASE_URL="$url" backup_guard_db >/dev/null 2>&1 ); then
+    LOG+="  ACCEPTED (must refuse): $label — $url"$'\n'
+    fail=1
+  else
+    LOG+="  refuses: $label"$'\n'
+  fi
+}
+
+db_accepts() {
+  local label="$1" url="$2"
+  if ( DATABASE_URL="$url" backup_guard_db >/dev/null 2>&1 ); then
+    LOG+="  accepts: $label"$'\n'
+  else
+    LOG+="  REFUSED (must accept): $label — $url"$'\n'
+    fail=1
+  fi
+}
+
+LOG+="  — port 5432, in every spelling —"$'\n'
+# THE regression, verbatim from the CI workflow.
+db_refuses "the CI shape: no port at all" "postgres://postgres:postgres@localhost/oxicloud_test"
+db_refuses "an explicit :5432" "postgres://u:p@localhost:5432/oxicloud_test"
+db_refuses "no port, numeric host" "postgres://u:p@127.0.0.1/oxicloud_test"
+# No `@` at all: `${url#*@}` returned the whole string, so the port came out
+# empty and matched nothing. Found by this test.
+db_refuses "no port and no credentials" "postgres://localhost/oxicloud_test"
+
+LOG+="  — and what must keep working —"$'\n'
+db_accepts "the test pool on 5433" "postgres://oxicloud_test:oxicloud_test@localhost:5433/oxicloud_test"
+db_accepts "an explicit non-default port" "postgres://u:p@localhost:6543/oxicloud_test"
+# Empty must FALL BACK to the test pool rather than be refused: the CI jobs set
+# `DATABASE_URL: ""` precisely so the harness ignores the workflow-wide value.
+db_accepts "an empty URL, falling back to the test pool" ""
+
+LOG+="  — the discriminator —"$'\n'
+db_refuses "a database that is not a test one" "postgres://u:p@localhost:5433/production"
+# KNOWN AND ACCEPTED: a substring test, so a name merely containing the
+# discriminator passes. Deliberate parity with
+# `integration_test_support::test_db_url` — one rule in two languages beats two
+# that drift, and the risk traded away is a production database named this way.
+db_accepts "a name that merely contains the discriminator" \
+  "postgres://u:p@localhost:5433/notoxicloud_testish_prod"
+
 if [ "$fail" -ne 0 ]; then
   echo "GUARD HAS HOLES — every case, so the direction of the drift is visible:"
   printf '%s' "$LOG"
