@@ -510,7 +510,7 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
         Tier::Behavioural,
     ));
     out.extend(diff_authz(&before.authz, &after.authz));
-    out.extend(diff_consistency(&after.consistency));
+    out.extend(diff_consistency(&before.consistency, &after.consistency));
     out.extend(diff_postgres(before, after));
     out
 }
@@ -564,8 +564,39 @@ fn diff_authz(before: &[AuthzCase], after: &[AuthzCase]) -> Vec<Difference> {
 /// The product's self-audit is absolute: any finding at all is a failure, and
 /// is read from the live instance rather than compared to a recorded number —
 /// "it had two findings yesterday too" is not a defence.
-fn diff_consistency(now: &ConsistencyFact) -> Vec<Difference> {
+fn diff_consistency(before: &ConsistencyFact, now: &ConsistencyFact) -> Vec<Difference> {
     let mut out = Vec::new();
+
+    // Which detectors RAN, compared as a set.
+    //
+    // A detector that vanished is coverage silently dropping, and is
+    // indistinguishable from one that never existed unless the recorded set is
+    // compared. One that appeared is not a fault, but it must not land
+    // unnoticed either: someone has to decide what it should say about an
+    // upgraded instance, which is the whole point of a forcing function.
+    //
+    // The set, not the count: swapping one detector for another keeps the
+    // count identical. An empty recorded set means a fixture predating this
+    // field — not verifiable, never broken.
+    if !before.findings.is_empty() {
+        let was: std::collections::BTreeSet<&String> = before.findings.keys().collect();
+        let is: std::collections::BTreeSet<&String> = now.findings.keys().collect();
+
+        for gone in was.difference(&is) {
+            out.push(Difference {
+                tier: Tier::Strict,
+                kind: Kind::Disappeared,
+                subject: format!("consistency detector {gone}"),
+            });
+        }
+        for added in is.difference(&was) {
+            out.push(Difference {
+                tier: Tier::Strict,
+                kind: Kind::Appeared,
+                subject: format!("consistency detector {added}"),
+            });
+        }
+    }
 
     for (detector, count) in &now.findings {
         if *count != 0 {
@@ -877,17 +908,89 @@ mod tests {
         }
     }
 
+    /// A recorded side with no detectors — "not verifiable", which is how a
+    /// fixture predating the set comparison must read.
+    fn empty_consistency() -> ConsistencyFact {
+        ConsistencyFact {
+            findings: BTreeMap::new(),
+            detector_count: 0,
+            deep: true,
+            errors: 0,
+        }
+    }
+
+    /// Coverage dropping silently is the case this exists for: nine detectors
+    /// become eight, every remaining one reports zero findings, and without
+    /// comparing the SET that is indistinguishable from a clean run.
+    #[test]
+    fn a_detector_that_vanished_is_reported() {
+        let with = |names: &[&str]| ConsistencyFact {
+            findings: names.iter().map(|n| ((*n).to_string(), 0)).collect(),
+            detector_count: names.len(),
+            deep: true,
+            errors: 0,
+        };
+        let d = diff_consistency(&with(&["blobs", "backend"]), &with(&["blobs"]));
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].kind, Kind::Disappeared);
+        assert!(d[0].subject.contains("backend"), "got {}", d[0].subject);
+    }
+
+    /// A new detector is not a fault, but it must not land unnoticed —
+    /// somebody has to decide what it should say about an upgraded instance.
+    #[test]
+    fn a_detector_that_appeared_is_reported_too() {
+        let with = |names: &[&str]| ConsistencyFact {
+            findings: names.iter().map(|n| ((*n).to_string(), 0)).collect(),
+            detector_count: names.len(),
+            deep: true,
+            errors: 0,
+        };
+        let d = diff_consistency(&with(&["blobs"]), &with(&["blobs", "encryption"]));
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].kind, Kind::Appeared);
+        assert!(d[0].subject.contains("encryption"), "got {}", d[0].subject);
+    }
+
+    /// A SWAP keeps the count identical, which is why the set is compared
+    /// rather than the number.
+    #[test]
+    fn a_swapped_detector_is_caught_although_the_count_is_unchanged() {
+        let with = |names: &[&str]| ConsistencyFact {
+            findings: names.iter().map(|n| ((*n).to_string(), 0)).collect(),
+            detector_count: names.len(),
+            deep: true,
+            errors: 0,
+        };
+        let d = diff_consistency(&with(&["old_name"]), &with(&["new_name"]));
+        assert_eq!(d.len(), 2, "one gone, one arrived: {d:?}");
+    }
+
+    #[test]
+    fn an_empty_recorded_set_is_not_verifiable_rather_than_broken() {
+        let now = ConsistencyFact {
+            findings: [("blobs".to_string(), 0)].into_iter().collect(),
+            detector_count: 1,
+            deep: true,
+            errors: 0,
+        };
+        assert!(diff_consistency(&empty_consistency(), &now).is_empty());
+    }
+
     #[test]
     fn any_consistency_finding_at_all_fails() {
         let mut findings = BTreeMap::new();
         findings.insert("blobs_consistency".to_string(), 0);
         findings.insert("manifests_consistency".to_string(), 3);
-        let d = diff_consistency(&ConsistencyFact {
-            findings,
-            detector_count: 9,
-            deep: true,
-            errors: 0,
-        });
+        let d = diff_consistency(
+            &empty_consistency(),
+            &ConsistencyFact {
+                findings,
+                detector_count: 9,
+                deep: true,
+                errors: 0,
+            },
+        );
         assert_eq!(d.len(), 1);
         assert!(d[0].subject.contains("manifests_consistency"));
         assert!(d[0].tier.fails());
@@ -897,12 +1000,15 @@ mod tests {
     /// be claiming more than it checked.
     #[test]
     fn a_shallow_sweep_is_itself_a_finding() {
-        let d = diff_consistency(&ConsistencyFact {
-            findings: BTreeMap::new(),
-            detector_count: 9,
-            deep: false,
-            errors: 0,
-        });
+        let d = diff_consistency(
+            &empty_consistency(),
+            &ConsistencyFact {
+                findings: BTreeMap::new(),
+                detector_count: 9,
+                deep: false,
+                errors: 0,
+            },
+        );
         assert!(d.iter().any(|x| matches!(
             &x.kind,
             Kind::Changed { field, .. } if field == "deep"

@@ -282,6 +282,61 @@ impl EncryptedBlobBackend {
         }
     }
 
+    /// Can this backend DECRYPT the object, judged from its header alone?
+    ///
+    /// [`Self::head_check`] answers a different question — "is this at the
+    /// head format?" — and a `Mismatch` is not a problem: a blob written under
+    /// an older pair that is still in the list reads perfectly well. The
+    /// question an operator needs answered during a rotation is whether any
+    /// object is under a fingerprint that is no longer configured at all.
+    ///
+    /// Fifteen bytes per object, no decryption and no full read, which is what
+    /// makes an exhaustive sweep affordable: the alternative is
+    /// [`Self::get_blob_stream`], and AEAD forces that to fetch and decrypt the
+    /// whole object to serve even one byte.
+    ///
+    /// Necessary because nothing in the database records a key fingerprint —
+    /// no migration mentions one — so the only place the answer lives is the
+    /// object's own header.
+    pub async fn key_coverage(&self, hash: &str) -> KeyCoverage {
+        let stream = match self
+            .inner
+            .get_blob_range_stream(hash, 0, Some(HEADER_SIZE as u64))
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => return KeyCoverage::Unreadable(e.to_string()),
+        };
+        let raw = match collect_stream(stream).await {
+            Ok(b) => b,
+            Err(e) => return KeyCoverage::Unreadable(e.to_string()),
+        };
+        if raw.is_empty() {
+            return KeyCoverage::Absent;
+        }
+
+        match BlobFormat::classify(&raw) {
+            // The payload IS the plaintext; no key is involved.
+            BlobFormat::PlaintextV1 => KeyCoverage::Covered,
+            BlobFormat::EncryptedV1 { key_fp } => {
+                if self.fp_ciphers.contains_key(&key_fp) {
+                    KeyCoverage::Covered
+                } else {
+                    KeyCoverage::NoKey {
+                        key_fp: hex::encode(key_fp),
+                    }
+                }
+            }
+            // Pre-K2, header-less. Readability cannot be judged from a header
+            // that is not there: the reader tries the head pair, then every
+            // pair, then a BLAKE3 rescue for raw plaintext. Saying "unknown"
+            // is the honest answer — claiming either coverage or a missing key
+            // would be a guess, and a sweep that guesses is worse than one
+            // that abstains.
+            BlobFormat::Legacy => KeyCoverage::Unknown,
+        }
+    }
+
     /// Boolean convenience wrapper over [`Self::head_check`] for
     /// callers that only need "matches head?" — retained for API
     /// symmetry with the original design.
@@ -374,6 +429,36 @@ impl BlobFormat {
             BlobFormat::EncryptedV1 { key_fp }
         }
     }
+}
+
+/// Result of [`EncryptedBlobBackend::key_coverage`] — whether this backend
+/// holds a key that opens the object, judged from its header alone.
+///
+/// Distinct from [`HeadCheck`] because the questions differ: a blob under an
+/// older pair that is STILL IN THE LIST is a `HeadCheck::Mismatch` and
+/// perfectly readable. Only a fingerprint matching no configured pair is a
+/// problem, and it is the problem a key rotation creates when an old pair is
+/// dropped too early.
+///
+/// Total on purpose, with `Unknown` and `Unreadable` kept apart from `NoKey`:
+/// a sweep that cannot tell must say so rather than guess, because a false
+/// `NoKey` would have an operator hunting a key that was never missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyCoverage {
+    /// Readable: plaintext-v1, or encrypted under a configured pair.
+    Covered,
+    /// Encrypted under a fingerprint this backend does not hold. Terminal —
+    /// no retry helps, and the remedy is to restore that key.
+    NoKey { key_fp: String },
+    /// Pre-K2 and header-less, so the header cannot answer. The reader will
+    /// try the head pair, then every pair, then a BLAKE3 plaintext rescue.
+    Unknown,
+    /// No bytes at that hash at all — a different problem, owned by
+    /// `blobs_consistency`.
+    Absent,
+    /// The header could not be fetched: backend unreachable, permissions.
+    /// Never evidence about keys.
+    Unreadable(String),
 }
 
 /// Result of [`EncryptedBlobBackend::head_check`] — describes the
@@ -1465,6 +1550,133 @@ mod tests {
         let stream = backend.get_blob_stream(hash).await.unwrap();
         let got = collect_stream(stream).await.unwrap();
         assert_eq!(got, raw);
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // key_coverage — can this backend decrypt, judged from the header
+    // ─────────────────────────────────────────────────────────────
+
+    /// The distinction the whole method exists for: a blob written under an
+    /// OLDER pair that is still in the list is readable, and must NOT be
+    /// reported as a missing key. `head_check` calls that a `Mismatch`, which
+    /// is why it cannot answer this question — during a rotation most objects
+    /// are mismatches and all of them are fine.
+    #[tokio::test]
+    async fn an_older_but_still_configured_pair_is_covered() {
+        let tmp = TempDir::new().unwrap();
+        let local = Arc::new(LocalBlobBackend::new(&tmp.path().join("blobs")));
+        local.initialize().await.unwrap();
+
+        let k_old = [0x11u8; 32];
+        let k_new = [0x22u8; 32];
+
+        let writer = EncryptedBlobBackend::new_single_aes(local.clone(), &k_old);
+        let hash = "1111111111111111111111111111111111111111111111111111111111111111";
+        writer
+            .put_blob_from_bytes(hash, Bytes::from_static(b"written under the old key"))
+            .await
+            .unwrap();
+
+        // Both pairs configured, k_new at head: the object is NOT at head
+        // format, and is perfectly readable.
+        let reader = EncryptedBlobBackend::new(
+            local,
+            vec![KeyPair::new_aes_gcm(k_old), KeyPair::new_aes_gcm(k_new)],
+        );
+        assert_eq!(reader.key_coverage(hash).await, KeyCoverage::Covered);
+        assert!(
+            matches!(reader.head_check(hash).await, HeadCheck::Mismatch(_)),
+            "and head_check still calls it a mismatch — the two answer \
+             different questions"
+        );
+    }
+
+    /// The failure a rotation creates when the old pair is dropped too early.
+    #[tokio::test]
+    async fn a_pair_no_longer_configured_reports_its_fingerprint() {
+        let tmp = TempDir::new().unwrap();
+        let local = Arc::new(LocalBlobBackend::new(&tmp.path().join("blobs")));
+        local.initialize().await.unwrap();
+
+        let k_old = [0x33u8; 32];
+        let k_new = [0x44u8; 32];
+
+        let writer = EncryptedBlobBackend::new_single_aes(local.clone(), &k_old);
+        let hash = "2222222222222222222222222222222222222222222222222222222222222222";
+        writer
+            .put_blob_from_bytes(hash, Bytes::from_static(b"orphaned by rotation"))
+            .await
+            .unwrap();
+
+        // Only the NEW pair — the old one was removed from `.env`.
+        let reader = EncryptedBlobBackend::new_single_aes(local, &k_new);
+        match reader.key_coverage(hash).await {
+            KeyCoverage::NoKey { key_fp } => {
+                // The fingerprint identifies WHICH key to restore, which is
+                // the actionable part of the finding.
+                assert_eq!(key_fp.len(), 16, "8 bytes as hex: {key_fp}");
+                assert_eq!(key_fp, hex::encode(KeyPair::new_aes_gcm(k_old).key_fp()));
+            }
+            other => panic!("expected NoKey, got {other:?}"),
+        }
+    }
+
+    /// An unencrypted entry writes plaintext-v1 with an all-zero fingerprint.
+    /// No key is involved, so it is covered — not "unknown", and certainly not
+    /// a missing key.
+    #[tokio::test]
+    async fn a_plaintext_v1_object_needs_no_key() {
+        let tmp = TempDir::new().unwrap();
+        let local = Arc::new(LocalBlobBackend::new(&tmp.path().join("blobs")));
+        local.initialize().await.unwrap();
+
+        let plain = EncryptedBlobBackend::new(local.clone(), vec![KeyPair::new_none()]);
+        let hash = "3333333333333333333333333333333333333333333333333333333333333333";
+        plain
+            .put_blob_from_bytes(hash, Bytes::from_static(b"no encryption here"))
+            .await
+            .unwrap();
+
+        assert_eq!(plain.key_coverage(hash).await, KeyCoverage::Covered);
+    }
+
+    /// An object that is not there is a different problem, owned by
+    /// `blobs_consistency`. Reporting it as a key failure would send an
+    /// operator hunting a key that was never missing.
+    #[tokio::test]
+    async fn an_absent_object_is_not_a_key_problem() {
+        let tmp = TempDir::new().unwrap();
+        let local = Arc::new(LocalBlobBackend::new(&tmp.path().join("blobs")));
+        local.initialize().await.unwrap();
+
+        let reader =
+            EncryptedBlobBackend::new_single_aes(local, &EncryptedBlobBackend::generate_key());
+        let missing = "4444444444444444444444444444444444444444444444444444444444444444";
+        assert!(matches!(
+            reader.key_coverage(missing).await,
+            KeyCoverage::Absent | KeyCoverage::Unreadable(_)
+        ));
+    }
+
+    /// Pre-K2 blobs have no header, so the header cannot answer. `Unknown` is
+    /// the honest result: the reader will try the head pair, then every pair,
+    /// then a BLAKE3 rescue, and only a real read settles it.
+    #[tokio::test]
+    async fn a_legacy_header_less_object_is_unknown_not_a_failure() {
+        let tmp = TempDir::new().unwrap();
+        let local = Arc::new(LocalBlobBackend::new(&tmp.path().join("blobs")));
+        local.initialize().await.unwrap();
+
+        // Raw plaintext with no OXCPT frame — the oldest shape there is.
+        let hash = "5555555555555555555555555555555555555555555555555555555555555556";
+        local
+            .put_blob_from_bytes(hash, Bytes::from_static(b"pre-K2 bytes, no frame"))
+            .await
+            .unwrap();
+
+        let reader =
+            EncryptedBlobBackend::new_single_aes(local, &EncryptedBlobBackend::generate_key());
+        assert_eq!(reader.key_coverage(hash).await, KeyCoverage::Unknown);
     }
 
     /// Pair-list key rotation: write under pair[0]'s key, add
