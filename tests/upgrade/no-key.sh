@@ -20,10 +20,24 @@
 # start — but that the failure is **loud** at the point of reading, rather
 # than a 200 with wrong or empty bytes.
 #
-# It also exists to pin the day that changes. The fail-fast rule argues a
-# missing key should refuse to boot; if that is implemented, THIS scenario is
-# where the new behaviour gets asserted, and the assertion below says plainly
-# which outcome it accepted.
+# TWO PHASES, because the boot probe and the read assertions cannot coexist in
+# one boot:
+#
+#   1. DEFAULT — the boot must be REFUSED. `storage_key_probe` samples the
+#      oldest objects, finds them encrypted under a key this server does not
+#      hold, and panics with a diagnostic. Starting anyway would accept new
+#      uploads it CAN read while failing every existing download, deepening a
+#      split no restart undoes.
+#
+#   2. OXICLOUD_STORAGE_KEY_PROBE=off — the documented escape hatch, for an
+#      operator who knows the content is unreadable and needs the instance up
+#      regardless. The instance then boots, looks healthy, and fails every
+#      read. That is where the error SHAPE is pinned: `StorageKeyUnavailable`
+#      rather than a generic internal fault, and `blob_unreadable` from a deep
+#      sweep.
+#
+# Phase 2 therefore also proves the escape hatch works, rather than leaving it
+# documented and untested.
 #
 #   tests/upgrade/no-key.sh fixture2-encrypted
 # =============================================================
@@ -89,27 +103,40 @@ fail=0
 ok()  { printf '  \033[1;32m✅\033[0m %s\n' "$1"; }
 bad() { printf '  \033[1;31m❌\033[0m %s\n' "$1"; fail=1; }
 
+# ── phase 1: the boot must be refused ──
+echo
+echo "── phase 1: the boot must be REFUSED ──"
+if upgrade_boot "$SCRATCH_STORAGE" "$TARGET_URL" "$LOG" >/dev/null 2>&1; then
+  bad "the instance BOOTED without its encryption key"
+  echo "      `storage_key_probe` should have sampled the oldest objects," >&2
+  echo "      found them unreadable, and panicked. Starting anyway serves" >&2
+  echo "      500s for existing files while accepting new uploads." >&2
+  srv_stop
+  exit 1
+fi
+ok "the boot was refused"
+
+# The refusal has to be DIAGNOSTIC, not merely a failure. What an operator
+# reads here is the whole value of failing fast: a panic that said only
+# "decrypt error" would leave them suspecting the disk or the database.
+for needed in "ENCRYPTION_KEY" "rotation" "data is intact" "KEY_PROBE=off"; do
+  if grep -q "$needed" "$LOG"; then
+    ok "the message mentions '$needed'"
+  else
+    bad "the message does NOT mention '$needed' — see fatal_message()"
+  fi
+done
+
+# ── phase 2: the escape hatch, and the error shape behind it ──
+echo
+echo "── phase 2: OXICLOUD_STORAGE_KEY_PROBE=off must let it start ──"
+export OXICLOUD_STORAGE_KEY_PROBE=off
 if upgrade_boot "$SCRATCH_STORAGE" "$TARGET_URL" "$LOG"; then
-  # Today's behaviour. Recorded as an observation, not applauded: a boot that
-  # succeeds without the key is why the read failures below matter.
-  printf '  \033[1;33m⚠\033[0m  the instance BOOTED without its encryption key\n'
-  printf '      (a missing key is not a config error — the entry is simply\n'
-  printf '       treated as unencrypted, and /ready answers normally)\n'
-  booted=1
+  ok "the escape hatch works — the instance started"
 else
-  # If a later release makes this refuse to boot, that is the fail-fast
-  # outcome and is strictly better. Say so and stop — there is nothing left
-  # to read.
-  ok "the instance REFUSED to boot without its key (fail-fast: good)"
-  echo
-  echo "[upgrade] boot refusal, last lines:"
-  tail -5 "$LOG" | sed 's/^/      /'
-  echo
-  echo "  This scenario previously recorded a SUCCESSFUL boot here. A refusal"
-  echo "  is the better behaviour, so this is a pass — but the expectation in"
-  echo "  this script and in docs/plan/upgrade-safety.md should be updated to"
-  echo "  match, rather than left describing the old one."
-  exit 0
+  bad "OXICLOUD_STORAGE_KEY_PROBE=off did not let the instance start"
+  tail -20 "$LOG" >&2
+  exit 1
 fi
 
 ADMIN_USER="$(upgrade_var "$DIR" up_admin_user)"

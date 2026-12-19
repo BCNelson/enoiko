@@ -492,6 +492,86 @@ impl AppServiceFactory {
         );
         let blob_backend: Arc<dyn BlobStorageBackend> = blob_backend_hot_swap.clone();
 
+        // ── Can this server read its own oldest content? ──
+        //
+        // Here, not earlier: the probe must go through the FULLY DECORATED
+        // backend, so a timeout or retry policy applies to it exactly as it
+        // does to a real read. Probing the bare base would answer a question
+        // about a backend the server does not actually use.
+        //
+        // A missing storage key is not a configuration error — an entry with
+        // no `_ENCRYPTION_KEY` is simply treated as unencrypted — so without
+        // this the instance boots cleanly, passes health checks, and serves
+        // 500s for every existing file. See `storage_key_probe` for why the
+        // sample is the OLDEST objects and what a sample can and cannot
+        // promise.
+        {
+            use crate::infrastructure::services::storage_key_probe::{
+                self, DEFAULT_SAMPLE, KeyProbe, fatal_message,
+            };
+
+            // `off` is the documented escape hatch, for an operator who knows
+            // the content is unreadable and needs the instance up anyway. A
+            // number overrides the sample size; 0 is the same as `off`.
+            let raw = std::env::var("OXICLOUD_STORAGE_KEY_PROBE").unwrap_or_default();
+            let sample = match raw.trim().to_ascii_lowercase().as_str() {
+                "" => DEFAULT_SAMPLE,
+                "off" | "false" | "0" => 0,
+                other => other.parse::<usize>().unwrap_or_else(|_| {
+                    tracing::warn!(
+                        value = %other,
+                        "OXICLOUD_STORAGE_KEY_PROBE is not 'off' or a number — using the default"
+                    );
+                    DEFAULT_SAMPLE
+                }),
+            };
+
+            match storage_key_probe::probe_key_coverage(&blob_backend, db_pool, sample).await {
+                KeyProbe::Readable { checked } => {
+                    tracing::info!(
+                        checked,
+                        entry = %active_backend_name.read().map(|g| g.clone()).unwrap_or_default(),
+                        "🔑 storage key probe: the oldest content is readable"
+                    );
+                }
+                KeyProbe::Empty => {
+                    tracing::debug!("storage key probe: nothing stored yet, or probe disabled");
+                }
+                // Never fatal. A backend that is briefly unreachable must not
+                // stop the server from starting — that would turn a transient
+                // outage into a total one.
+                KeyProbe::Inconclusive { checked, reason } => {
+                    tracing::warn!(
+                        target: "audit",
+                        event = "storage.key_probe_inconclusive",
+                        checked,
+                        reason = %reason,
+                        "🔑 storage key probe could not confirm readability — not \
+                         treating this as a key problem"
+                    );
+                }
+                KeyProbe::KeyMissing { hashes } => {
+                    let entry = active_backend_name
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    tracing::error!(
+                        target: "audit",
+                        event = "storage.key_probe_failed",
+                        reason = "no_matching_pair",
+                        entry = %entry,
+                        sampled = hashes.len(),
+                        "🔑 refusing to start: the oldest stored content is encrypted \
+                         under a key this server does not hold"
+                    );
+                    // Fail-fast, deliberately. Starting would accept new
+                    // uploads it CAN read while failing every existing
+                    // download, deepening a split that a restart cannot undo.
+                    panic!("{}", fatal_message(&hashes, &entry));
+                }
+            }
+        }
+
         // Blob lifecycle — thumbnail disk-file cleanup when blob ref_count hits zero.
         // ThumbnailService (not ThumbnailRefreshHook) is used here to avoid a circular
         // Arc: BlobHandler→BlobLifecycleService→ThumbnailRefreshHook→BlobHandler.

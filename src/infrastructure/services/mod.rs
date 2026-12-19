@@ -90,6 +90,7 @@ pub mod session_liveness_gauges;
 pub mod share_ring;
 pub mod share_unlock_cookie;
 pub mod smtp_email_sender;
+pub mod storage_key_probe;
 pub mod swappable_blob_backend;
 pub mod sync_log_retention_service;
 pub mod thumb_attached_import_service;

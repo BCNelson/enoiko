@@ -188,6 +188,10 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("storage", "OXICLOUD_STORAGE_ENCRYPTION_ENABLED"),
     ("storage", "OXICLOUD_STORAGE_ENCRYPTION_KEY"),
     ("storage", "OXICLOUD_STORAGE_ENTRIES"),
+    // `off` (or 0) disables the boot-time key probe; a number overrides how
+    // many of the OLDEST objects it samples. Default 3 — see
+    // `storage_key_probe`.
+    ("storage", "OXICLOUD_STORAGE_KEY_PROBE"),
     ("storage", "OXICLOUD_STORAGE_PATH"),
     ("storage", "OXICLOUD_STORAGE_RETRY_BACKOFF_MULTIPLIER"),
     ("storage", "OXICLOUD_STORAGE_RETRY_ENABLED"),
