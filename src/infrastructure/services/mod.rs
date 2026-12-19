@@ -33,6 +33,7 @@ pub mod drive_policies_consistency_service;
 pub mod drives_consistency_service;
 pub mod email_notification_sink;
 pub mod encrypted_blob_backend;
+pub mod encryption_consistency_service;
 pub mod entry_backend;
 pub mod exif_service;
 pub mod face_geometry;
