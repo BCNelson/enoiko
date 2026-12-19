@@ -624,18 +624,34 @@ mod integration_tests {
     /// binary upgraded but not yet booted.
     #[tokio::test]
     async fn a_database_with_no_migration_history_is_refused() {
-        // `PrivateOnly`: this test's premise is that the lookup finds NOTHING,
-        // and `public` is where a booted server puts its own
-        // `_sqlx_migrations` — `tests/api/run.sh` boots one against this very
-        // database. With `public` on the path the refusal would fire or not
-        // depending on whether that suite had run, which is how this test
-        // previously passed alone and failed in a full run.
-        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
-            "backup_nohist",
-            crate::integration_test_support::SchemaFallback::PrivateOnly,
-        )
-        .await;
+        // A private DATABASE, because `run_locked` takes the DUMP FIRST and
+        // only then checks the migration history — so this test reaches
+        // `pg_dump` before it reaches the refusal it is about. A private
+        // schema does not isolate that: `pg_dump` ignores `search_path` and
+        // copies every schema in the database it is pointed at, so a sibling
+        // dropping its own schema mid-dump fails this test for an unrelated
+        // reason. That is how `a_fixture_dump_…` broke on main.
+        //
+        // The premise still has to hold: the history lookup must find NOTHING.
+        // `private_database` migrates, so the table is dropped below —
+        // genuinely absent, rather than a schema arranged so it is merely
+        // invisible. (The earlier `PrivateOnly` fixture existed because
+        // `public` is where a booted server puts its own `_sqlx_migrations`
+        // and `tests/api/run.sh` boots one against the shared database; an
+        // owned database has no such neighbour.)
+        let (source_url, raw_pool) =
+            crate::integration_test_support::private_database("backup_nohist").await;
         let pool = Arc::new(raw_pool);
+        // DROP, not DELETE. The refusal has two branches and they say
+        // different things: an ABSENT table means "a database not migrated by
+        // Enoiko", which is the operator mistake worth refusing — pointing a
+        // backup at the wrong database. An EMPTY table means "migrated, then
+        // someone removed the rows", which is far more artificial. The
+        // assertion below pins the first, so the fixture has to produce it.
+        sqlx::query("DROP TABLE IF EXISTS _sqlx_migrations")
+            .execute(pool.as_ref())
+            .await
+            .expect("remove the migration history this test must not find");
 
         let dir = TempDir::new().unwrap();
         let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
@@ -645,7 +661,7 @@ mod integration_tests {
             pool.clone(),
             backend,
             gate.clone(),
-            test_db_url(),
+            source_url.clone(),
             "test".to_string(),
             None,
         );
@@ -663,21 +679,21 @@ mod integration_tests {
         );
         assert!(!gate.is_held(), "and must release the lock");
 
-        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
+        crate::integration_test_support::drop_private_database(pool.as_ref(), &source_url).await;
     }
 
     #[tokio::test]
     async fn a_backup_run_produces_a_readable_bundle() {
-        // Its own schema, so the history seeded below is this test's alone and
+        // Its own database, so the real migration history is this test's alone and
         // a sibling cannot drop it mid-run. `PublicVisible` because the backup
         // reads `storage.*` and pg_dump needs the rest of the database.
-        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
-            "backup_bundle",
-            crate::integration_test_support::SchemaFallback::PublicVisible,
-        )
-        .await;
+        // A private DATABASE, not a private schema: `pg_dump` ignores
+        // `search_path` and dumps every schema in the database it is pointed
+        // at, so only database-level isolation keeps a sibling's teardown out
+        // of this test's dump. See `private_database`'s doc comment.
+        let (source_url, raw_pool) =
+            crate::integration_test_support::private_database("backup_bundle").await;
         let pool = Arc::new(raw_pool);
-        crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
 
         let dir = TempDir::new().unwrap();
         let backend = Arc::new(LocalBlobBackend::new(&dir.path().join("blobs")));
@@ -688,7 +704,9 @@ mod integration_tests {
             pool.clone(),
             backend,
             gate.clone(),
-            test_db_url(),
+            // `source_url`, not `test_db_url()`: pg_dump connects by URL, so
+            // the URL is what decides which database gets dumped.
+            source_url.clone(),
             dir.path().join("blobs").display().to_string(),
             None,
         );
@@ -735,9 +753,9 @@ mod integration_tests {
             "the write-lock must be released on the success path"
         );
 
-        // Take the private schema away with it. Nothing shared was touched,
+        // Take the private database away with it. Nothing shared was touched,
         // so there is no state a sibling could have depended on either way.
-        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
+        crate::integration_test_support::drop_private_database(pool.as_ref(), &source_url).await;
     }
 
     /// Plants a real session and proves the exclusion works, in BOTH
@@ -751,19 +769,43 @@ mod integration_tests {
     async fn a_fixture_dump_omits_session_tokens_but_a_dr_dump_keeps_them() {
         const PLANTED: &str = "enoiko-test-refresh-token-DO-NOT-SHIP-9f3a7c";
 
-        let (raw_pool, schema) = crate::integration_test_support::private_schema_pool(
-            "backup_secrets",
-            crate::integration_test_support::SchemaFallback::PublicVisible,
-        )
-        .await;
+        // A private DATABASE, not a private schema. `pg_dump` ignores
+        // `search_path` and copies every schema in whatever database it is
+        // pointed at, so a schema-scoped fixture does not isolate a test that
+        // dumps — see `private_database`'s own doc comment.
+        //
+        // This test previously took a private schema but handed the service
+        // `test_db_url()`, so the dump covered the SHARED database. It failed
+        // on main with
+        //
+        //     pg_dump: error: schema "it_backup_bundle_8356_0" does not exist
+        //     detail: Query was: LOCK TABLE auth.users, auth.sessions, …
+        //
+        // — a sibling test dropped its private schema after pg_dump had
+        // enumerated it and before the lock. Nothing was wrong with the
+        // subject; the fixture let another test's teardown race the dump.
+        let (source_url, raw_pool) =
+            crate::integration_test_support::private_database("backup_secrets").await;
         let pool = Arc::new(raw_pool);
-        crate::integration_test_support::seed_migration_history(pool.as_ref()).await;
 
-        // A session needs a user; the harness seeds one.
-        let user_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM auth.users LIMIT 1")
-            .fetch_one(pool.as_ref())
-            .await
-            .expect("auth.users must be seeded by init-test-schema.sh");
+        // `private_database` migrates but seeds no rows, so there is no
+        // harness-seeded account to borrow — and a session needs a user.
+        let user_id = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO auth.users (
+                 id, username, email, password_hash, role,
+                 storage_quota_bytes, storage_used_bytes,
+                 created_at, updated_at, active, email_verified_at
+             ) VALUES (
+                 $1, NULL, $2, 'x', 'user'::auth.userrole,
+                 0, 0, NOW(), NOW(), TRUE, NOW()
+             )",
+        )
+        .bind(user_id)
+        .bind(format!("backup-secrets-{user_id}@example.test"))
+        .execute(pool.as_ref())
+        .await
+        .expect("seed a user for the session");
         // `family_id` is NOT NULL since `20260507000000_session_family`, and a
         // session that is its own family is what that migration seeds for
         // pre-existing rows. Written against the CURRENT schema rather than
@@ -789,7 +831,10 @@ mod integration_tests {
             pool.clone(),
             backend,
             Arc::new(BackendWriteGate::new()),
-            test_db_url(),
+            // `source_url`, not `test_db_url()`: pg_dump connects by URL, so
+            // the URL decides which database is dumped. Handing it the shared
+            // one is what let a sibling's schema into this test's dump.
+            source_url.clone(),
             "secrets".to_string(),
             None,
         );
@@ -821,7 +866,7 @@ mod integration_tests {
             .bind(PLANTED)
             .execute(pool.as_ref())
             .await;
-        crate::integration_test_support::drop_private_schema(pool.as_ref(), &schema).await;
+        crate::integration_test_support::drop_private_database(pool.as_ref(), &source_url).await;
 
         assert!(
             fixture_sql.contains("CREATE TABLE") && fixture_sql.contains("auth.sessions"),
