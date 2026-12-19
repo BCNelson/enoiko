@@ -131,6 +131,22 @@ if [ "${1:-}" = "apply" ]; then
       echo "dropped the viewer grant(s)"
       ;;
 
+    break-group-nesting)
+      # Cut the group→group link, leaving both groups and every direct
+      # membership intact. Bob stays a member of the inner group; the outer
+      # group simply stops expanding to him, and the grant is on the outer
+      # one.
+      #
+      # Through the engine this is indistinguishable from a correct refusal —
+      # bob loses access exactly as a user who was never granted anything is
+      # denied. Only the recorded expansion names which group lost whom, which
+      # is why `effective_members` is recorded as data and not merely probed.
+      psql "$DB_URL" -q -c \
+        "DELETE FROM auth.subject_group_members WHERE member_group_id IS NOT NULL" \
+        || exit 2
+      echo "cut the group→group nesting link"
+      ;;
+
     *)
       echo "unknown damage case: $CASE" >&2
       exit 2
@@ -145,7 +161,7 @@ FIXTURE="${1:-}"
 [ -n "$FIXTURE" ] || { echo "usage: tamper.sh <fixture> [case …]" >&2; exit 2; }
 shift
 
-ALL_CASES="flip-byte swap-names delete-file-row rename-file-row bump-mtime drop-grant"
+ALL_CASES="flip-byte swap-names delete-file-row rename-file-row bump-mtime drop-grant break-group-nesting"
 
 # What the report must NAME for each case — not merely "something failed",
 # because a case that trips the wrong finding sends the next reader to the
@@ -165,6 +181,9 @@ expectation_for() {
     # Was 'any' while nothing recorded the grant rows; now the finding is
     # precise, so the pin asserts the precise thing.
     drop-grant)      echo 'disappeared' ;;
+    # The group survives; its EXPANSION does not. Named as the field rather
+    # than as a vanished row, because nothing vanished.
+    break-group-nesting) echo 'effective_members' ;;
     *)               echo '' ;;
   esac
 }

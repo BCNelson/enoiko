@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{
     AuthzCase, CollectionFact, ConsistencyFact, DriveFact, FileFact, FolderFact, GrantFact,
-    Observation, Postgres,
+    GroupFact, Observation, Postgres,
 };
 
 pub type Fallible<T> = Result<T, String>;
@@ -322,6 +322,56 @@ fn first_getetag(xml: &str) -> Option<String> {
         }
         buf.clear();
     }
+}
+
+/// Enumerate subject groups and expand each one's membership.
+///
+/// `GET /api/groups` then `/{id}/effective-members` per group. The expansion
+/// is what matters: `expand_user` walks members transitively and ADDS
+/// `INTERNAL_GROUP_ID`, while the SQL path `storage.caller_group_ids` walks
+/// the same tree and does NOT — two implementations of one question, and an
+/// upgrade can move either.
+fn collect_groups(inst: &Instance) -> Fallible<Vec<GroupFact>> {
+    let Ok(listing) = inst.get_json("/api/groups") else {
+        // Absent rather than fatal, as for collections: a disabled feature is
+        // not the same as an instance with no groups.
+        return Ok(Vec::new());
+    };
+
+    let items = listing
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for g in items {
+        let (Some(id), Some(name)) = (
+            g.get("id").and_then(Value::as_str),
+            g.get("name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+
+        let mut effective_members: Vec<String> = inst
+            .get_json(&format!("/api/groups/{id}/effective-members"))
+            .ok()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| m.as_str().map(str::to_string))
+            .collect();
+        effective_members.sort();
+
+        out.push(GroupFact {
+            id: id.to_string(),
+            name: name.to_string(),
+            effective_members,
+        });
+    }
+
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
 }
 
 /// Enumerate the resources that are not part of the file tree.
@@ -717,6 +767,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
 
     // After the inventory, so the probes see the same resource set that was
     // just recorded, and before the consistency sweep, which is the last word.
+    let groups = collect_groups(inst)?;
     let collections = collect_collections(inst)?;
     let grants = collect_grants(inst, &drives, &folders, &files, &collections)?;
     let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files, &collections)?;
@@ -733,6 +784,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
         folders,
         files,
         consistency,
+        groups,
         collections,
         grants,
         authz,

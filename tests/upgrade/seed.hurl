@@ -414,3 +414,99 @@ Content-Type: application/json
 }
 
 HTTP 201
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 12 — Nested groups, and a folder that isolates them.
+#
+# `up-group-folder` goes in the ADMIN's personal drive, where bob has no
+# access of any kind. That isolation is what gives the probe meaning: his only
+# route to it is group → group → grant, so finding him able to read it proves
+# the expansion ran, and finding him denied proves it stopped. Granting a group
+# on the shared drive would prove nothing — his drive editor role already
+# covers everything there.
+#
+# Two hops, not one: a single-level group would pass even if transitive
+# membership were dropped entirely.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/folders
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "name":      "{{up_group_folder_name}}",
+  "parent_id": "{{home_folder_id}}"
+}
+
+HTTP 201
+[Captures]
+group_folder_id: jsonpath "$.id"
+
+
+POST {{base_url}}/api/groups
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "{{up_group_inner_name}}" }
+
+HTTP 201
+[Captures]
+group_inner_id: jsonpath "$.id"
+
+
+POST {{base_url}}/api/groups
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "{{up_group_outer_name}}" }
+
+HTTP 201
+[Captures]
+group_outer_id: jsonpath "$.id"
+
+
+# Bob joins the inner group...
+POST {{base_url}}/api/groups/{{group_inner_id}}/members
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "user_id": "{{bob_id}}" }
+
+HTTP 201
+
+
+# ...and the inner group joins the outer one. `group_id` and `user_id` are a
+# tagged union — exactly one per request.
+POST {{base_url}}/api/groups/{{group_outer_id}}/members
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "group_id": "{{group_inner_id}}" }
+
+HTTP 201
+
+
+# The grant goes to the OUTER group, so reaching bob requires both hops.
+# `subject.type: group` is also the fixture's third subject type, alongside
+# `user` and the share link's `token`.
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "group",  "id": "{{group_outer_id}}" },
+  "resource": { "type": "folder", "id": "{{group_folder_id}}" },
+  "role":     "viewer"
+}
+
+HTTP 201
+[Asserts]
+jsonpath "$.grants[0].role" == "viewer"
+jsonpath "$.grants[0].subject.type" == "group"
+
+
+# The expansion, asserted at seed time as well as recorded. If
+# `effective-members` does not contain bob here, the fixture would be built on
+# a membership that never resolved, and every later probe would be testing the
+# wrong thing.
+GET {{base_url}}/api/groups/{{group_outer_id}}/effective-members
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$" contains "{{bob_id}}"
+jsonpath "$" not contains "{{carol_id}}"

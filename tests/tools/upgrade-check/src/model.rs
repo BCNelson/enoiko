@@ -30,6 +30,12 @@ pub struct Observation {
     pub files: Vec<FileFact>,
     pub consistency: ConsistencyFact,
 
+    /// Subject groups and their expanded membership. Empty in a fixture
+    /// recorded before this field existed — "not verifiable", never "no
+    /// groups".
+    #[serde(default)]
+    pub groups: Vec<GroupFact>,
+
     /// Calendars, address books and playlists. Empty in a fixture recorded
     /// before this field existed, which must read as "not verifiable".
     #[serde(default)]
@@ -117,6 +123,25 @@ pub struct ConsistencyFact {
     pub detector_count: usize,
     pub deep: bool,
     pub errors: i64,
+}
+
+/// A subject group, with its membership already expanded.
+///
+/// `effective_members` is the EXPANSION, not the direct member list, which is
+/// the only form that can catch nesting quietly ceasing to resolve: a group
+/// whose own members are intact while the transitive walk stops returning
+/// them looks perfectly healthy from the membership table.
+///
+/// Recorded as data alongside the probe that tests the same thing through the
+/// engine. A grant to a group that stopped expanding denies access exactly as
+/// a correctly-refused user does, so the probe alone cannot tell the two
+/// apart; this names which group lost whom.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupFact {
+    pub id: String,
+    pub name: String,
+    /// User ids, sorted.
+    pub effective_members: Vec<String>,
 }
 
 /// A calendar, address book or playlist — a resource OUTSIDE the file tree.
@@ -288,6 +313,23 @@ impl Keyed for DriveFact {
     }
 }
 
+impl Keyed for GroupFact {
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+    fn subject(&self) -> String {
+        format!("group {} ({})", self.name, self.id)
+    }
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("name", self.name.clone()),
+            // Joined rather than compared element-wise so the report shows
+            // WHO was lost, not merely that the count moved.
+            ("effective_members", self.effective_members.join(", ")),
+        ]
+    }
+}
+
 impl Keyed for CollectionFact {
     fn key(&self) -> String {
         self.id.clone()
@@ -426,6 +468,8 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
     out.extend(diff_keyed(&before.drives, &after.drives, Tier::Strict));
     out.extend(diff_keyed(&before.folders, &after.folders, Tier::Strict));
     out.extend(diff_keyed(&before.files, &after.files, Tier::Strict));
+    // Authz tier: a group that stopped expanding IS an access change.
+    out.extend(diff_keyed(&before.groups, &after.groups, Tier::Authz));
     out.extend(diff_keyed(
         &before.collections,
         &after.collections,
@@ -652,6 +696,43 @@ mod tests {
         }
     }
 
+    /// The failure this field exists for: the group is still there, still
+    /// named the same, still has its direct members — and the transitive walk
+    /// has quietly stopped returning the nested ones.
+    ///
+    /// Through the engine that is indistinguishable from a correct refusal:
+    /// bob simply loses access, exactly as a user who was never granted
+    /// anything would be denied. Only the recorded expansion names WHOM the
+    /// group lost.
+    #[test]
+    fn a_group_that_stopped_expanding_names_who_it_lost() {
+        let group = |members: Vec<&str>| GroupFact {
+            id: "g1".into(),
+            name: "up-team-outer".into(),
+            effective_members: members.into_iter().map(str::to_string).collect(),
+        };
+        let d = diff_keyed(
+            &[group(vec!["user:bob", "user:dave"])],
+            &[group(vec!["user:dave"])],
+            Tier::Authz,
+        );
+        assert_eq!(d.len(), 1);
+        match &d[0].kind {
+            Kind::Changed {
+                field,
+                before,
+                after,
+            } => {
+                assert_eq!(field, "effective_members");
+                assert!(before.contains("user:bob"), "got {before}");
+                assert!(!after.contains("user:bob"), "got {after}");
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+        assert_eq!(d[0].tier, Tier::Authz);
+        assert!(d[0].subject.contains("up-team-outer"));
+    }
+
     fn grant(subject: &str, resource: &str, role: &str) -> GrantFact {
         GrantFact {
             subject: subject.into(),
@@ -826,6 +907,7 @@ mod tests {
                 deep: true,
                 errors: 0,
             },
+            groups: vec![],
             collections: vec![],
             grants: vec![],
             authz: vec![],
