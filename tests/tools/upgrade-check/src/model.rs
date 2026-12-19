@@ -30,6 +30,11 @@ pub struct Observation {
     pub files: Vec<FileFact>,
     pub consistency: ConsistencyFact,
 
+    /// Calendars, address books and playlists. Empty in a fixture recorded
+    /// before this field existed, which must read as "not verifiable".
+    #[serde(default)]
+    pub collections: Vec<CollectionFact>,
+
     /// The grant rows themselves. Empty in a fixture recorded before this
     /// field existed, which must read as "not verifiable", never "no grants".
     #[serde(default)]
@@ -112,6 +117,22 @@ pub struct ConsistencyFact {
     pub detector_count: usize,
     pub deep: bool,
     pub errors: i64,
+}
+
+/// A calendar, address book or playlist — a resource OUTSIDE the file tree.
+///
+/// These have no drive and no ltree cascade: `check_inner` resolves them by a
+/// direct `role_grants` lookup rather than through `drive_of`, and their Owner
+/// is an explicitly seeded grant. Recorded so that one vanishing, or being
+/// renamed, is a finding — and so `collect_grants` has an id to ask about,
+/// which is the only thing that was ever missing for their grants.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectionFact {
+    pub id: String,
+    /// `calendar`, `address_book` or `playlist` — the `ResourceTypeDto`
+    /// spelling, so it matches what a grant reports.
+    pub kind: String,
+    pub name: String,
 }
 
 /// A grant row, as the API reports it.
@@ -267,6 +288,18 @@ impl Keyed for DriveFact {
     }
 }
 
+impl Keyed for CollectionFact {
+    fn key(&self) -> String {
+        self.id.clone()
+    }
+    fn subject(&self) -> String {
+        format!("{} {} ({})", self.kind, self.name, self.id)
+    }
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![("kind", self.kind.clone()), ("name", self.name.clone())]
+    }
+}
+
 impl Keyed for GrantFact {
     /// Exactly the row's identity: `storage.role_grants` is UNIQUE on
     /// (subject_type, subject_id, resource_type, resource_id), so one grant
@@ -393,6 +426,11 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
     out.extend(diff_keyed(&before.drives, &after.drives, Tier::Strict));
     out.extend(diff_keyed(&before.folders, &after.folders, Tier::Strict));
     out.extend(diff_keyed(&before.files, &after.files, Tier::Strict));
+    out.extend(diff_keyed(
+        &before.collections,
+        &after.collections,
+        Tier::Strict,
+    ));
     out.extend(diff_keyed(&before.grants, &after.grants, Tier::Authz));
     out.extend(diff_authz(&before.authz, &after.authz));
     out.extend(diff_consistency(&after.consistency));
@@ -788,6 +826,7 @@ mod tests {
                 deep: true,
                 errors: 0,
             },
+            collections: vec![],
             grants: vec![],
             authz: vec![],
             behavioural: vec![],

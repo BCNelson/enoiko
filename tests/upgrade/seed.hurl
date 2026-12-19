@@ -320,3 +320,97 @@ POST {{base_url}}/api/favorites/file/{{image_id}}
 Authorization: Bearer {{admin_token}}
 
 HTTP 201
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 10 — The three resource kinds outside the file tree.
+#
+# A calendar, an address book and a playlist have NO drive and NO ltree
+# cascade: `check_inner` resolves them by a direct `role_grants` lookup instead
+# of going through `drive_of`, and their Owner is an explicitly seeded grant
+# rather than one inherited from a drive. Nothing else in this fixture reaches
+# that branch of the engine.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/calendars
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "name": "{{up_calendar_name}}"
+}
+
+HTTP 201
+[Captures]
+calendar_id: jsonpath "$.id"
+
+
+POST {{base_url}}/api/address-books
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "name": "{{up_address_book_name}}"
+}
+
+HTTP 201
+[Captures]
+address_book_id: jsonpath "$.id"
+
+
+POST {{base_url}}/api/playlists
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "name": "{{up_playlist_name}}"
+}
+
+HTTP 201
+[Captures]
+playlist_id: jsonpath "$.id"
+
+
+# ─────────────────────────────────────────────────────────────
+# Step 11 — `commenter` and `contributor`, the roles nothing else uses.
+#
+# Both are server-side-only: no UI emits them, so a refactor that dropped or
+# collapsed them would leave every screen looking correct and every other test
+# passing. `Role::expand` is the only place their meaning lives —
+# Commenter is Read+Comment, Contributor is Read+Create — and these two grants
+# are the fixture's only record that the distinction exists.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",     "id": "{{carol_id}}" },
+  "resource": { "type": "calendar", "id": "{{calendar_id}}" },
+  "role":     "commenter"
+}
+
+HTTP 201
+[Asserts]
+jsonpath "$.grants[0].role" == "commenter"
+
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",         "id": "{{bob_id}}" },
+  "resource": { "type": "address_book", "id": "{{address_book_id}}" },
+  "role":     "contributor"
+}
+
+HTTP 201
+[Asserts]
+jsonpath "$.grants[0].role" == "contributor"
+
+
+POST {{base_url}}/api/grants
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user",     "id": "{{carol_id}}" },
+  "resource": { "type": "playlist", "id": "{{playlist_id}}" },
+  "role":     "viewer"
+}
+
+HTTP 201

@@ -16,7 +16,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    AuthzCase, ConsistencyFact, DriveFact, FileFact, FolderFact, GrantFact, Observation, Postgres,
+    AuthzCase, CollectionFact, ConsistencyFact, DriveFact, FileFact, FolderFact, GrantFact,
+    Observation, Postgres,
 };
 
 pub type Fallible<T> = Result<T, String>;
@@ -323,20 +324,71 @@ fn first_getetag(xml: &str) -> Option<String> {
     }
 }
 
+/// Enumerate the resources that are not part of the file tree.
+///
+/// Each has a plain collection endpoint returning an array with `id` and
+/// `name`. Listing them is all that was ever needed to bring their grants into
+/// scope — `GET /api/grants?resource_type=` already accepts every kind.
+///
+/// No READ probe for these: there is no `GET /api/calendars/{id}`, so access
+/// cannot be probed with one request the way a file or folder can. Their
+/// grants are recorded instead, which covers the data side; probing the engine
+/// for them needs a per-kind request shape and is left for later.
+fn collect_collections(inst: &Instance) -> Fallible<Vec<CollectionFact>> {
+    let mut out = Vec::new();
+
+    for (path, kind) in [
+        ("/api/calendars", "calendar"),
+        ("/api/address-books", "address_book"),
+        ("/api/playlists", "playlist"),
+    ] {
+        // A disabled feature answers 404 rather than an empty list, and that
+        // is not the same as "this instance has none" — so a failure here is
+        // reported by leaving the kind absent, not by failing the run.
+        let Ok(listing) = inst.get_json(path) else {
+            continue;
+        };
+        for item in listing.as_array().cloned().unwrap_or_default() {
+            let (Some(id), Some(name)) = (
+                item.get("id").and_then(Value::as_str),
+                item.get("name").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            out.push(CollectionFact {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    out.sort_by(|a, b| (&a.kind, &a.id).cmp(&(&b.kind, &b.id)));
+    Ok(out)
+}
+
 /// Read the grant rows back for every resource in the inventory.
 ///
 /// `GET /api/grants?resource_type=&resource_id=` per resource, as the admin,
 /// who can see them all.
 ///
-/// Note what this CANNOT reach: `ResourceKind` covers File, Folder and Drive
-/// only, so grants on a calendar, address book or playlist are not listable
-/// this way at all. Those arrive with the wider resource matrix and will need
-/// a different route.
+/// This endpoint accepts ALL SIX resource kinds — `ResourceTypeDto` is
+/// folder, file, drive, calendar, address_book, playlist — so grants on a
+/// calendar or playlist are reachable here. What is missing is only the
+/// ENUMERATION: `collect` walks drives, folders and files, so nothing hands
+/// this function a calendar id to ask about. Widening the walk is all it
+/// takes, and needs no API change.
+///
+/// (`ResourceKind` — File/Folder/Drive — constrains something else entirely:
+/// `GET /api/grants/incoming/resources`, the "Shared with me" view that
+/// hydrates resource CONTENT, at `grant_handler.rs:975-1025`. A shared
+/// calendar cannot appear there, which is a UI gap, not a grants gap.)
 fn collect_grants(
     inst: &Instance,
     drives: &[DriveFact],
     folders: &[FolderFact],
     files: &[FileFact],
+    collections: &[CollectionFact],
 ) -> Fallible<Vec<GrantFact>> {
     let mut out = Vec::new();
 
@@ -350,8 +402,21 @@ fn collect_grants(
     for f in files {
         targets.push(("file", &f.id));
     }
+    for c in collections {
+        targets.push((&c.kind, &c.id));
+    }
 
     for (kind, id) in targets {
+        // Not every listed resource is a grantable row. `/api/address-books`
+        // includes a SYNTHETIC book with `id: "system"`, and `resource_id` is
+        // a UUID, so asking about it is a 400 that aborts the whole walk —
+        // which is how this was found. A synthetic resource has no
+        // `role_grants` row by construction, so it is recorded in
+        // `collections` (its disappearance would still be a finding) and
+        // simply not asked about here.
+        if !looks_like_uuid(id) {
+            continue;
+        }
         let listing = inst.get_json(&format!(
             "/api/grants?resource_type={kind}&resource_id={id}"
         ))?;
@@ -382,6 +447,20 @@ fn collect_grants(
     out.sort_by(|a, b| (&a.subject, &a.resource).cmp(&(&b.subject, &b.resource)));
     out.dedup_by(|a, b| a.subject == b.subject && a.resource == b.resource);
     Ok(out)
+}
+
+/// Whether an id is shaped like a UUID, so a synthetic resource id can be
+/// told apart from a real row's primary key.
+///
+/// A shape check, not a parse: this crate deliberately carries no uuid
+/// dependency, and the question is only "could this be a row id" — the server
+/// is the one that validates.
+fn looks_like_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.as_bytes().iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
 }
 
 /// `{"type": "user", "id": "..."}` becomes `user:...`, the spelling
@@ -595,7 +674,8 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
 
     // After the inventory, so the probes see the same resource set that was
     // just recorded, and before the consistency sweep, which is the last word.
-    let grants = collect_grants(inst, &drives, &folders, &files)?;
+    let collections = collect_collections(inst)?;
+    let grants = collect_grants(inst, &drives, &folders, &files, &collections)?;
     let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files)?;
 
     let consistency = inst.consistency()?;
@@ -610,6 +690,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
         folders,
         files,
         consistency,
+        collections,
         grants,
         authz,
         behavioural: Vec::new(),
@@ -860,6 +941,20 @@ mod tests {
         assert_eq!(dav_relative("/Personal/", Some("Personal")), None);
         // A path under a DIFFERENT drive than the DAV-reachable one.
         assert_eq!(dav_relative("/up-team-drive/a.txt", Some("Personal")), None);
+    }
+
+    /// `/api/address-books` lists a synthetic book with `id: "system"`, and
+    /// `resource_id` is a UUID — asking about it is a 400 that aborted the
+    /// whole walk until this guard existed.
+    #[test]
+    fn a_synthetic_resource_id_is_told_apart_from_a_row_id() {
+        assert!(looks_like_uuid("719bde88-f9a1-4ff4-bf2a-f2977a6c6a5b"));
+        assert!(!looks_like_uuid("system"));
+        assert!(!looks_like_uuid(""));
+        // Right length, wrong shape.
+        assert!(!looks_like_uuid("719bde88f9a14ff4bf2af2977a6c6a5bxxxx"));
+        // Right shape, non-hex payload.
+        assert!(!looks_like_uuid("zzzzzzzz-f9a1-4ff4-bf2a-f2977a6c6a5b"));
     }
 
     #[test]
