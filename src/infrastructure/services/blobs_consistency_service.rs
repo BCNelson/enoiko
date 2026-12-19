@@ -968,6 +968,9 @@ mod tests {
         fn name(&self) -> &str {
             self.0
         }
+        fn description(&self) -> &'static str {
+            "Test double."
+        }
         async fn run(&self, _args: &JobRunArgs) -> crate::infrastructure::scheduler::JobOutcome {
             crate::infrastructure::scheduler::JobOutcome::ok(0)
         }

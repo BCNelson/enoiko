@@ -48,6 +48,4 @@ Anyone who would rather host their files, calendars and contacts than rent them:
 
 **Your data stays yours, and stays recoverable.** Standard protocols — WebDAV, CalDAV, CardDAV — so your existing clients work and nothing locks you in. Background consistency checks guard against drift, and backups cover the database and the blob store as one unit, with a restore that verifies before it promotes.
 
-Enoiko is not trying to replicate Nextcloud's plugin ecosystem. It is a smaller stack: one Rust binary and PostgreSQL, starting in under a second, with a NextCloud-compatible API so you can migrate without changing clients.
-
 See [What is Enoiko?](/guide/) for the detail, or [Quick Start](/guide/installation) to run it.
