@@ -549,6 +549,9 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for CountingHandler {
+        fn description(&self) -> &'static str {
+            "Test double."
+        }
         /// Test double: exercises dispatch, not contention.
         fn locks(
             &self,
@@ -572,6 +575,9 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for PanickingHandler {
+        fn description(&self) -> &'static str {
+            "Test double."
+        }
         /// Test double: exercises dispatch, not contention.
         fn locks(
             &self,
@@ -601,6 +607,9 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for LockingHandler {
+        fn description(&self) -> &'static str {
+            "Test double."
+        }
         fn locks(
             &self,
             _args: &JobRunArgs,

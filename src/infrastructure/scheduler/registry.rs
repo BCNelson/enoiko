@@ -320,6 +320,18 @@ impl JobRegistry {
         if handler.mutates() == Mutates::OnRepairOnly && handler.repair_description().is_none() {
             return Err(RegisterError::RepairOnlyWithoutRepair(name));
         }
+        // `description()` has a default of `""`, so forgetting it is silent:
+        // the job registers, runs, and shows up in the admin panel with
+        // nothing to say for itself. Two shipped jobs had been in that state
+        // (`sync_log_retention`, `geoip_update`), found only by an operator
+        // trying to expand a row for an explanation that was never sent.
+        //
+        // Caught at REGISTRATION, which is boot — same posture as the two
+        // checks around it. A job that cannot describe itself does not start
+        // the server, rather than quietly reaching production undocumented.
+        if handler.description().trim().is_empty() {
+            return Err(RegisterError::MissingDescription(name));
+        }
         // An enum parameter whose default is not one of its own values
         // would seed every run with a value the parameter itself rejects —
         // and `JobParam::enumerated` is a `const fn`, so it cannot compare
@@ -615,6 +627,12 @@ pub enum RegisterError {
     )]
     RepairOnlyWithoutRepair(String),
     #[error(
+        "job {0} has an empty description() — the admin panel renders it with \
+         nothing to explain what it does, and the trait's default is \
+         indistinguishable from a deliberate blank"
+    )]
+    MissingDescription(String),
+    #[error(
         "job {job} parameter '{param}' defaults to '{default}', which is not one of \
          its allowed values {allowed:?} — every run omitting it would be seeded with \
          a value the parameter rejects"
@@ -823,6 +841,9 @@ mod tests {
 
     #[async_trait]
     impl JobHandler for DummyHandler {
+        fn description(&self) -> &'static str {
+            "Test double."
+        }
         /// Test double: exercises dispatch, not contention.
         fn locks(
             &self,
@@ -1000,6 +1021,9 @@ mod tests {
         struct Contradictory;
         #[async_trait]
         impl JobHandler for Contradictory {
+            fn description(&self) -> &'static str {
+                "Test double."
+            }
             /// Test double: exercises dispatch, not contention.
             fn locks(
                 &self,
@@ -1025,6 +1049,41 @@ mod tests {
             .await
             .expect_err("OnRepairOnly without a repair_description must be rejected");
         assert!(matches!(err, RegisterError::RepairOnlyWithoutRepair(_)));
+    }
+
+    /// `description()` defaults to `""`, so omitting it is silent: the job
+    /// registers, runs, and reaches the admin panel with nothing to explain
+    /// itself. Two shipped jobs were in that state — `sync_log_retention`
+    /// and `geoip_update` — and it surfaced only when an operator expanded a
+    /// row looking for an explanation the server never sent. Rejecting at
+    /// registration makes the third one impossible.
+    #[tokio::test]
+    async fn a_job_without_a_description_is_rejected() {
+        struct Undescribed;
+        #[async_trait]
+        impl JobHandler for Undescribed {
+            /// Test double: exercises dispatch, not contention.
+            fn locks(
+                &self,
+                _args: &JobRunArgs,
+            ) -> &'static [crate::infrastructure::scheduler::JobLock] {
+                crate::infrastructure::scheduler::NO_LOCK
+            }
+            fn name(&self) -> &str {
+                "undescribed"
+            }
+            async fn run(&self, _args: &JobRunArgs) -> JobOutcome {
+                JobOutcome::ok(0)
+            }
+            // description() left at its `""` default — the bug.
+        }
+
+        let reg = JobRegistry::new();
+        let err = reg
+            .try_register(Arc::new(Undescribed), None, None)
+            .await
+            .expect_err("a job with no description must be rejected");
+        assert!(matches!(err, RegisterError::MissingDescription(_)));
     }
 
     /// The registry hands `dyn JobHandler` to the admin snapshot, so a
@@ -1099,12 +1158,16 @@ mod tests {
             ])
         );
 
-        // Undeclared jobs stay at the safe defaults so the panel can tell
-        // "read-only" from "not yet described" — empty string, not prose.
+        // Jobs that declare nothing OPTIONAL stay at the safe defaults, so the
+        // panel can tell "read-only" from "mutating". The description is no
+        // longer among them: `try_register` rejects an empty one, so a
+        // registered job always has prose — which is why this double supplies
+        // some and the assertion below pins what it supplies rather than the
+        // old `""` default.
         reg.register(handler("bare"), None, None).await;
         let snap = reg.snapshot().await;
         let bare = snap.iter().find(|j| j.name == "bare").unwrap();
-        assert_eq!(bare.description, "");
+        assert_eq!(bare.description, "Test double.");
         assert_eq!(bare.mutates, Mutates::Never);
         assert!(bare.repair_description.is_none());
         // Omitted entirely rather than sent as `[]`, so the panel renders

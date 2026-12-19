@@ -337,6 +337,17 @@ impl JobHandler for GeoipUpdateJob {
         Self::NAME
     }
 
+    fn description(&self) -> &'static str {
+        "Downloads a fresh IP-to-country database and swaps it in, so that \
+         session and audit entries keep resolving to the right country as \
+         address allocations move. Optional: with no job scheduled the \
+         shipped database simply ages, and an operator can refresh it by \
+         hand with `enoiko geoip update` — the same code path, which is why \
+         an air-gapped deployment loses nothing by leaving this off. The \
+         download is verified before the swap, and the swap is atomic, so a \
+         failed run leaves the previous database in place rather than none."
+    }
+
     /// Replaces a file on disk on every successful run, so NOT read-only.
     ///
     /// Left at the `Mutates::Never` default at first, which made the admin

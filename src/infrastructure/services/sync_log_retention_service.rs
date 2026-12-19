@@ -197,6 +197,18 @@ impl JobHandler for SyncLogRetentionService {
         SYNC_LOG_RETENTION_JOB_NAME
     }
 
+    fn description(&self) -> &'static str {
+        "Prunes the DAV sync-change logs — the records that let a client ask \
+         'what changed since my last sync token?' for files, calendars and \
+         address books. Every mutation appends a row, so without this they \
+         grow without bound. Two caps apply: rows older than the retention \
+         window, and the oldest excess beyond a per-collection row limit, \
+         which stops one churny collection filling the table well inside \
+         that window. Deleting is safe because each collection's watermark \
+         advances with it: a client whose token predates what was kept is \
+         told to resync rather than silently handed an incomplete answer."
+    }
+
     /// Takes no run arguments — retention days and the row cap are fixed
     /// policy, not a per-run override, so the trigger endpoint rejects
     /// `force` and friends for this job.
