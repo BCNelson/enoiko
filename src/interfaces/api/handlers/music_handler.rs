@@ -124,6 +124,19 @@ pub async fn update_playlist(
     responses(
         (status = 204, description = "Playlist deleted"),
         (status = 401, description = "Unauthorized", body = crate::interfaces::errors::ApiErrorBody),
+        // Observed, and previously undocumented: a caller who can READ the
+        // playlist but holds no role carrying Delete gets 403, exactly as
+        // `DELETE /api/calendars/{id}` and `/api/address-books/{id}` do. One
+        // who cannot read it gets the 404 below instead — the graduated
+        // denial, which is why both appear here and the pair is not a
+        // contradiction.
+        //
+        // The gap mattered: the published contract named a status the
+        // endpoint never returns for an authorized-but-insufficient caller
+        // and omitted the one it does, so a test written from the spec
+        // asserted the wrong shape. `tests/upgrade/fixture1-plain` records
+        // both (`playlist` delete: 403 for a viewer, 404 for a stranger).
+        (status = 403, description = "Caller may read the playlist but cannot delete it", body = crate::interfaces::errors::ApiErrorBody),
         (status = 404, description = "Playlist not found", body = crate::interfaces::errors::ApiErrorBody)
     ),
     tag = "playlists"

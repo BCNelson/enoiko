@@ -15467,6 +15467,16 @@
               }
             }
           },
+          "403": {
+            "description": "Caller may read the playlist but cannot delete it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorBody"
+                }
+              }
+            }
+          },
           "404": {
             "description": "Playlist not found",
             "content": {

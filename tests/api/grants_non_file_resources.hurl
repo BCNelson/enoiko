@@ -276,11 +276,15 @@ Authorization: Bearer {{grantee_token}}
 
 HTTP 403
 
-# Playlist delete is NOT probed here: the spec documents 204/401/404 for it,
-# with no 403, so its refusal shape differs from the other two and asserting
-# 403 would fail for a reason unrelated to the role. Worth settling
-# separately — three sibling endpoints answering a denial three ways is a
-# contract question, not a test problem.
+# The playlist behaves the same way, which the spec denied: it documented
+# 204/401/404 with no 403, so this assertion was omitted on the strength of
+# the documentation. The upgrade fixture's probes then recorded a plain 403
+# for a viewer and 404 for a stranger — the graduated denial, identical to
+# the two above. The annotation has been corrected; this is the pin.
+DELETE {{base_url}}/api/playlists/{{playlist_id}}
+Authorization: Bearer {{grantee_token}}
+
+HTTP 403
 
 
 # ─────────────────────────────────────────────────────────────

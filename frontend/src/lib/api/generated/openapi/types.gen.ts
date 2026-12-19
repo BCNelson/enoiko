@@ -15114,6 +15114,10 @@ export type DeletePlaylistErrors = {
      */
     401: ApiErrorBody;
     /**
+     * Caller may read the playlist but cannot delete it
+     */
+    403: ApiErrorBody;
+    /**
      * Playlist not found
      */
     404: ApiErrorBody;
