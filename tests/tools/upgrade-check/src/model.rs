@@ -30,6 +30,11 @@ pub struct Observation {
     pub files: Vec<FileFact>,
     pub consistency: ConsistencyFact,
 
+    /// The grant rows themselves. Empty in a fixture recorded before this
+    /// field existed, which must read as "not verifiable", never "no grants".
+    #[serde(default)]
+    pub grants: Vec<GrantFact>,
+
     /// Phases 2 and 4. Present and empty rather than absent, so a fixture
     /// recorded today parses against a checker that has grown them.
     #[serde(default)]
@@ -107,6 +112,29 @@ pub struct ConsistencyFact {
     pub detector_count: usize,
     pub deep: bool,
     pub errors: i64,
+}
+
+/// A grant row, as the API reports it.
+///
+/// Complementary to `AuthzCase`, not a substitute: a probe tests the ENGINE
+/// (a change to `Role::expand`, the ltree cascade or group expansion moves an
+/// answer with every row untouched), while this tests the DATA (a migration
+/// that drops or mangles rows) and names the grant rather than its
+/// consequence. A listing also reaches grants a probe cannot, since the probes
+/// only enumerate files and folders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantFact {
+    /// `user:<uuid>`, `group:<uuid>`, `token:<uuid>`.
+    pub subject: String,
+    /// `folder:<uuid>`, `file:<uuid>`, `drive:<uuid>`.
+    pub resource: String,
+    pub role: String,
+    /// The sharer, not the authorized party.
+    pub granted_by: String,
+    /// Recorded even though every grant in the fixture is permanent: a grant
+    /// that ACQUIRES an expiry is a real finding, and `None` cannot go stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -239,6 +267,28 @@ impl Keyed for DriveFact {
     }
 }
 
+impl Keyed for GrantFact {
+    /// Exactly the row's identity: `storage.role_grants` is UNIQUE on
+    /// (subject_type, subject_id, resource_type, resource_id), so one grant
+    /// per (subject, resource) and the role is what may have changed.
+    fn key(&self) -> String {
+        format!("{}|{}", self.subject, self.resource)
+    }
+    fn subject(&self) -> String {
+        format!("grant {} on {}", self.subject, self.resource)
+    }
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("role", self.role.clone()),
+            ("granted_by", self.granted_by.clone()),
+            (
+                "expires_at",
+                self.expires_at.clone().unwrap_or_else(|| "none".into()),
+            ),
+        ]
+    }
+}
+
 impl Keyed for FolderFact {
     fn key(&self) -> String {
         self.id.clone()
@@ -343,6 +393,7 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
     out.extend(diff_keyed(&before.drives, &after.drives, Tier::Strict));
     out.extend(diff_keyed(&before.folders, &after.folders, Tier::Strict));
     out.extend(diff_keyed(&before.files, &after.files, Tier::Strict));
+    out.extend(diff_keyed(&before.grants, &after.grants, Tier::Authz));
     out.extend(diff_authz(&before.authz, &after.authz));
     out.extend(diff_consistency(&after.consistency));
     out.extend(diff_postgres(before, after));
@@ -563,6 +614,73 @@ mod tests {
         }
     }
 
+    fn grant(subject: &str, resource: &str, role: &str) -> GrantFact {
+        GrantFact {
+            subject: subject.into(),
+            resource: resource.into(),
+            role: role.into(),
+            granted_by: "user:admin".into(),
+            expires_at: None,
+        }
+    }
+
+    /// The case Ed asked for directly: read the grants back and compare them.
+    /// A dropped row is named as the grant it was, rather than inferred from
+    /// whatever access it happened to confer.
+    #[test]
+    fn a_dropped_grant_is_disappeared_and_named() {
+        let before = vec![
+            grant("user:bob", "drive:1", "editor"),
+            grant("user:carol", "folder:2", "viewer"),
+        ];
+        let after = vec![grant("user:bob", "drive:1", "editor")];
+        let d = diff_keyed(&before, &after, Tier::Authz);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].kind, Kind::Disappeared);
+        assert!(d[0].subject.contains("user:carol"), "got {}", d[0].subject);
+        assert_eq!(d[0].tier, Tier::Authz);
+    }
+
+    /// Silent widening: the row survives, the role does not. A probe would see
+    /// this only if some capability's answer happened to move with it.
+    #[test]
+    fn a_role_quietly_widened_is_reported_as_a_changed_role() {
+        let before = vec![grant("user:carol", "folder:2", "viewer")];
+        let after = vec![grant("user:carol", "folder:2", "owner")];
+        let d = diff_keyed(&before, &after, Tier::Authz);
+        assert_eq!(d.len(), 1);
+        match &d[0].kind {
+            Kind::Changed {
+                field,
+                before,
+                after,
+            } => {
+                assert_eq!(field, "role");
+                assert_eq!(before, "viewer");
+                assert_eq!(after, "owner");
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+    }
+
+    /// A grant that ACQUIRES an expiry is a finding — the fixture's own grants
+    /// are all permanent, so `None` here cannot go stale with the fixture.
+    #[test]
+    fn a_grant_acquiring_an_expiry_is_reported() {
+        let before = vec![grant("user:bob", "drive:1", "editor")];
+        let mut dated = grant("user:bob", "drive:1", "editor");
+        dated.expires_at = Some("2027-01-01T00:00:00Z".into());
+        let d = diff_keyed(&before, &[dated], Tier::Authz);
+        assert_eq!(d.len(), 1);
+        match &d[0].kind {
+            Kind::Changed { field, before, .. } => {
+                assert_eq!(field, "expires_at");
+                assert_eq!(before, "none");
+            }
+            other => panic!("expected Changed, got {other:?}"),
+        }
+    }
+
     #[test]
     fn an_authz_allow_that_became_a_deny_is_reported() {
         let c = |expect: &str, status: Option<u16>| AuthzCase {
@@ -670,6 +788,7 @@ mod tests {
                 deep: true,
                 errors: 0,
             },
+            grants: vec![],
             authz: vec![],
             behavioural: vec![],
             informational: vec![],

@@ -16,7 +16,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    AuthzCase, ConsistencyFact, DriveFact, FileFact, FolderFact, Observation, Postgres,
+    AuthzCase, ConsistencyFact, DriveFact, FileFact, FolderFact, GrantFact, Observation, Postgres,
 };
 
 pub type Fallible<T> = Result<T, String>;
@@ -206,12 +206,12 @@ impl Instance {
         first_getetag(&res.text().ok()?)
     }
 
-    /// Just the status of a GET — for authorization probing, where the body is
-    /// irrelevant and the code is the whole answer.
-    fn status_of(&self, path: &str) -> u16 {
+    /// Just the status of a request — for authorization probing, where the
+    /// body is irrelevant and the code is the whole answer.
+    fn status_of(&self, method: Method, path: &str) -> u16 {
         match self
             .client
-            .get(format!("{}{}", self.base, path))
+            .request(method, format!("{}{}", self.base, path))
             .bearer_auth(&self.token)
             .send()
         {
@@ -323,6 +323,82 @@ fn first_getetag(xml: &str) -> Option<String> {
     }
 }
 
+/// Read the grant rows back for every resource in the inventory.
+///
+/// `GET /api/grants?resource_type=&resource_id=` per resource, as the admin,
+/// who can see them all.
+///
+/// Note what this CANNOT reach: `ResourceKind` covers File, Folder and Drive
+/// only, so grants on a calendar, address book or playlist are not listable
+/// this way at all. Those arrive with the wider resource matrix and will need
+/// a different route.
+fn collect_grants(
+    inst: &Instance,
+    drives: &[DriveFact],
+    folders: &[FolderFact],
+    files: &[FileFact],
+) -> Fallible<Vec<GrantFact>> {
+    let mut out = Vec::new();
+
+    let mut targets: Vec<(&str, &str)> = Vec::new();
+    for d in drives {
+        targets.push(("drive", &d.id));
+    }
+    for f in folders {
+        targets.push(("folder", &f.id));
+    }
+    for f in files {
+        targets.push(("file", &f.id));
+    }
+
+    for (kind, id) in targets {
+        let listing = inst.get_json(&format!(
+            "/api/grants?resource_type={kind}&resource_id={id}"
+        ))?;
+        for g in listing.as_array().cloned().unwrap_or_default() {
+            out.push(GrantFact {
+                subject: pair(&g, "subject"),
+                resource: pair(&g, "resource"),
+                role: g
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                granted_by: g
+                    .get("granted_by")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                expires_at: g
+                    .get("expires_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            });
+        }
+    }
+
+    // A grant can be reported under more than one resource it was listed for,
+    // so dedupe by identity to keep a re-record stable.
+    out.sort_by(|a, b| (&a.subject, &a.resource).cmp(&(&b.subject, &b.resource)));
+    out.dedup_by(|a, b| a.subject == b.subject && a.resource == b.resource);
+    Ok(out)
+}
+
+/// `{"type": "user", "id": "..."}` becomes `user:...`, the spelling
+/// `AuthzCase` uses, so a grant and a probe about the same pair read alike.
+fn pair(v: &Value, field: &str) -> String {
+    let o = v.get(field);
+    let t = o
+        .and_then(|x| x.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    let id = o
+        .and_then(|x| x.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("?");
+    format!("{t}:{id}")
+}
+
 /// Probe every subject's READ access to every resource in the instance.
 ///
 /// This is the half that matters. A positive-only suite passes if a regression
@@ -355,10 +431,34 @@ fn collect_authz(
             .map_err(|e| format!("authz probe could not log in as {user}: {e}"))?;
 
         for f in files {
-            cases.push(probe(&inst, user, "read", "file", &f.id, &f.path));
+            cases.push(probe(&inst, user, Cap::Read, "file", &f.id));
         }
         for d in folders {
-            cases.push(probe(&inst, user, "read", "folder", &d.id, &d.path));
+            cases.push(probe(&inst, user, Cap::Read, "folder", &d.id));
+        }
+
+        // Then DELETE, which is what makes the graduated denial visible at
+        // all. A read-denial can only ever be a 404, so probing `read` alone
+        // records 404 everywhere and the 403-versus-404 distinction — the one
+        // AGENTS.md calls load-bearing under the anti-enumeration rule — is
+        // untestable by construction.
+        //
+        // Safe because of what the fixture is, not because DELETE is harmless:
+        // `Role::expand` grants Delete to Owner alone, and no probing subject
+        // owns anything in the inventory (it holds the ADMIN's drives, which
+        // is all `GET /api/drives` returns to the admin). Every one of these
+        // is therefore expected to be refused, and `record` treats an `allow`
+        // here as a hard error rather than writing it down — a fixture whose
+        // own capture deleted something is not a baseline.
+        //
+        // Ordered after the reads so the inventory is already recorded, and
+        // before the consistency sweep so an unexpected deletion still shows
+        // up there too.
+        for f in files {
+            cases.push(probe(&inst, user, Cap::Delete, "file", &f.id));
+        }
+        for d in folders {
+            cases.push(probe(&inst, user, Cap::Delete, "folder", &d.id));
         }
     }
 
@@ -368,18 +468,45 @@ fn collect_authz(
     Ok(cases)
 }
 
-fn probe(inst: &Instance, user: &str, op: &str, kind: &str, id: &str, _path: &str) -> AuthzCase {
+/// A capability, named rather than stringly-typed at the callsite, and mapped
+/// to the HTTP verb that exercises it.
+///
+/// Capabilities rather than role names on purpose: a `GrantRole`/`DriveRole`
+/// rename is legitimate and must not break a fixture.
+#[derive(Debug, Clone, Copy)]
+enum Cap {
+    Read,
+    Delete,
+}
+
+impl Cap {
+    fn label(self) -> &'static str {
+        match self {
+            Cap::Read => "read",
+            Cap::Delete => "delete",
+        }
+    }
+
+    fn method(self) -> Method {
+        match self {
+            Cap::Read => Method::GET,
+            Cap::Delete => Method::DELETE,
+        }
+    }
+}
+
+fn probe(inst: &Instance, user: &str, cap: Cap, kind: &str, id: &str) -> AuthzCase {
     let url = match kind {
         "file" => format!("/api/files/{id}"),
         _ => format!("/api/folders/{id}"),
     };
-    let status = inst.status_of(&url);
+    let status = inst.status_of(cap.method(), &url);
     // Anything 2xx is access; everything else is a refusal, recorded with the
     // code so its SHAPE is pinned and not just its direction.
     let allowed = (200..300).contains(&status);
     AuthzCase {
         subject: format!("user:{user}"),
-        op: op.to_string(),
+        op: cap.label().to_string(),
         resource: format!("{kind}:{id}"),
         expect: if allowed { "allow" } else { "deny" }.to_string(),
         status: if allowed { None } else { Some(status) },
@@ -468,6 +595,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
 
     // After the inventory, so the probes see the same resource set that was
     // just recorded, and before the consistency sweep, which is the last word.
+    let grants = collect_grants(inst, &drives, &folders, &files)?;
     let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files)?;
 
     let consistency = inst.consistency()?;
@@ -482,6 +610,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
         folders,
         files,
         consistency,
+        grants,
         authz,
         behavioural: Vec::new(),
         informational: Vec::new(),

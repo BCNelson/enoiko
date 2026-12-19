@@ -206,6 +206,28 @@ fn run_record(o: &Opts) -> Result<ExitCode, String> {
             detail.join(", ")
         ));
     }
+    // A DELETE probe that was ALLOWED means the capture just destroyed part
+    // of its own subject. The inventory above was recorded before the probes
+    // ran, so `expected.json` would describe a resource the dump no longer
+    // has, and every later replay would report it as "disappeared" — blaming
+    // the upgrade for what the capture did.
+    let allowed_deletes: Vec<&str> = obs
+        .authz
+        .iter()
+        .filter(|c| c.op == "delete" && c.expect == "allow")
+        .map(|c| c.resource.as_str())
+        .collect();
+    if !allowed_deletes.is_empty() {
+        return Err(format!(
+            "refusing to record: {} delete probe(s) were ALLOWED, so this capture \
+             deleted part of its own fixture — {}.\n  \
+             Only the Owner role grants Delete, so a probing subject should own \
+             nothing in the inventory. Check the fixture's grants.",
+            allowed_deletes.len(),
+            allowed_deletes.join(", ")
+        ));
+    }
+
     // Likewise a fixture with no files: it would satisfy every assertion about
     // its contents for ever.
     if obs.files.is_empty() {

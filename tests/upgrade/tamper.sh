@@ -117,10 +117,15 @@ if [ "${1:-}" = "apply" ]; then
       ;;
 
     drop-grant)
-      # An authorization answer changes with nothing else moving. Phase 1
-      # records no authz cases yet, so this case is expected to be caught by
-      # the drive/folder inventory or not at all — it is listed here so the
-      # gap is visible rather than forgotten.
+      # An authorization answer changes with nothing else moving: the files are
+      # all still there, still hash correctly, and the wrong people can reach
+      # them. Nothing in the file inventory can see this.
+      #
+      # Now caught twice over, which is the point of recording both: the grant
+      # ROWS report it as `disappeared` and name carol and the share token,
+      # while the probe matrix reports her read of the shared folder flipping
+      # from allow to deny. Data and engine, each catching what the other
+      # cannot.
       psql "$DB_URL" -q -c \
         "DELETE FROM storage.role_grants WHERE role = 'viewer'" || exit 2
       echo "dropped the viewer grant(s)"
@@ -157,7 +162,9 @@ expectation_for() {
     delete-file-row) echo 'disappeared' ;;
     rename-file-row) echo 'path' ;;
     bump-mtime)      echo 'etag:' ;;
-    drop-grant)      echo 'any' ;;
+    # Was 'any' while nothing recorded the grant rows; now the finding is
+    # precise, so the pin asserts the precise thing.
+    drop-grant)      echo 'disappeared' ;;
     *)               echo '' ;;
   esac
 }
