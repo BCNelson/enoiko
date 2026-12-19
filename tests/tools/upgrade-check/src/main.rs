@@ -228,6 +228,28 @@ fn run_record(o: &Opts) -> Result<ExitCode, String> {
         ));
     }
 
+    // A probe whose status is neither access nor a refusal asked a question
+    // the endpoint cannot answer — 405 from a path with no such method, 400
+    // from a malformed id, 0 from a transport failure. Recording it as `deny`
+    // bakes in an assertion about nothing, and it would stay green for ever
+    // because the endpoint answers the same way every time.
+    let unanswerable: Vec<String> = obs
+        .authz
+        .iter()
+        .filter(|c| !matches!(c.status, None | Some(403) | Some(404)))
+        .map(|c| format!("{} {} {} → {:?}", c.subject, c.op, c.resource, c.status))
+        .collect();
+    if !unanswerable.is_empty() {
+        return Err(format!(
+            "refusing to record {} probe(s) the endpoint cannot answer with \
+             access or a refusal:\n  {}\n  \
+             A 405 means the URL has no such method, not that the caller was \
+             denied — fix the probe's URL rather than recording the status.",
+            unanswerable.len(),
+            unanswerable.join("\n  ")
+        ));
+    }
+
     // Likewise a fixture with no files: it would satisfy every assertion about
     // its contents for ever.
     if obs.files.is_empty() {

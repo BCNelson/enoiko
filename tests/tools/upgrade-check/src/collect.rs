@@ -502,6 +502,7 @@ fn collect_authz(
     subjects: &[(String, String)],
     folders: &[FolderFact],
     files: &[FileFact],
+    collections: &[CollectionFact],
 ) -> Fallible<Vec<AuthzCase>> {
     let mut cases = Vec::new();
 
@@ -514,6 +515,12 @@ fn collect_authz(
         }
         for d in folders {
             cases.push(probe(&inst, user, Cap::Read, "folder", &d.id));
+        }
+        // The synthetic `system` address book is listed but is not a
+        // `role_grants` row, so there is nothing for a grant to say about it
+        // — but it IS readable or not, and that answer is worth recording.
+        for c in collections {
+            cases.push(probe(&inst, user, Cap::Read, &c.kind, &c.id));
         }
 
         // Then DELETE, which is what makes the graduated denial visible at
@@ -538,6 +545,20 @@ fn collect_authz(
         }
         for d in folders {
             cases.push(probe(&inst, user, Cap::Delete, "folder", &d.id));
+        }
+        // Safe for the same reason: `commenter` and `contributor` do not
+        // include Delete — only Owner does — and the admin owns all three.
+        //
+        // Synthetic resources are skipped, as they are for grants: the
+        // `system` address book answers DELETE with 405 because it has no
+        // DELETE at all, which is a statement about the endpoint and not
+        // about the caller. READ is still probed for it — "can this caller
+        // see the system book" is a real question with a real answer.
+        for c in collections {
+            if !looks_like_uuid(&c.id) {
+                continue;
+            }
+            cases.push(probe(&inst, user, Cap::Delete, &c.kind, &c.id));
         }
     }
 
@@ -575,9 +596,31 @@ impl Cap {
 }
 
 fn probe(inst: &Instance, user: &str, cap: Cap, kind: &str, id: &str) -> AuthzCase {
-    let url = match kind {
-        "file" => format!("/api/files/{id}"),
-        _ => format!("/api/folders/{id}"),
+    // The URL depends on BOTH the capability and the kind, which is not
+    // incidental.
+    //
+    // READ: the three kinds outside the file tree have no
+    // `GET /api/<kind>/{id}`, so each reads the sub-resource its grant
+    // actually governs — a calendar's events, an address book's contacts.
+    // Those are the reads a `commenter` or `contributor` grant exists to
+    // permit.
+    //
+    // DELETE: must target the RESOURCE, never that sub-collection. Reusing
+    // the read URL asked `DELETE /api/calendars/{id}/events`, an endpoint
+    // with no DELETE at all, and the 405 came back and was recorded as a
+    // refusal — a probe that asserted nothing while looking like it did.
+    let url = match (cap, kind) {
+        (_, "file") => format!("/api/files/{id}"),
+        (_, "folder") => format!("/api/folders/{id}"),
+        (_, "playlist") => format!("/api/playlists/{id}"),
+
+        (Cap::Read, "calendar") => format!("/api/calendars/{id}/events"),
+        (Cap::Delete, "calendar") => format!("/api/calendars/{id}"),
+
+        (Cap::Read, "address_book") => format!("/api/address-books/{id}/contacts"),
+        (Cap::Delete, "address_book") => format!("/api/address-books/{id}"),
+
+        (_, other) => unreachable!("no probe URL for resource kind '{other}'"),
     };
     let status = inst.status_of(cap.method(), &url);
     // Anything 2xx is access; everything else is a refusal, recorded with the
@@ -676,7 +719,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
     // just recorded, and before the consistency sweep, which is the last word.
     let collections = collect_collections(inst)?;
     let grants = collect_grants(inst, &drives, &folders, &files, &collections)?;
-    let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files)?;
+    let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files, &collections)?;
 
     let consistency = inst.consistency()?;
 

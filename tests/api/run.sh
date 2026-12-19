@@ -671,6 +671,7 @@ HURL_FILES=( \
   "$API_DIR/subject_groups.hurl" \
   "$API_DIR/groups_effective_members.hurl" \
   "$API_DIR/grants_nested_groups.hurl" \
+  "$API_DIR/grants_non_file_resources.hurl" \
   "$API_DIR/drives_foundation.hurl" \
   "$API_DIR/drives_membership.hurl" \
   "$API_DIR/external_users.hurl" \
