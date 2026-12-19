@@ -1,16 +1,25 @@
 # Upgrade safety: prove an existing instance survives a new binary
 
-**Status:** design captured 2026-12-19; **phase 1 shipped** the same day —
-`tests/upgrade/` with `fixture1-plain`, the `upgrade-check` crate, the red half
-and both CI jobs. Phases 2–4 (the full authz matrix, the encrypted fixture, the
-behavioural tiers) remain. Successor to `docs/plan/backup-and-restore.md`,
-whose §4 left the expectations manifest (`expected.json`) open; this plan builds
-it for a different subject.
+**Status:** designed and **phases 1–3 shipped** on 2026-12-19. Phase 4
+(behavioural tiers) is started — `search_hit` exists; the rest remain. Successor
+to `docs/plan/backup-and-restore.md`, whose §4 left the expectations manifest
+(`expected.json`) open; this plan builds it for a different subject.
 
-**What phase 1 covers:** 2 drives, 4 folders, 6 files, 14 objects (3.0 MB), the
-same ETag proven identical across REST, WebDAV and NextCloud for every
-DAV-addressable file, 20 authorization probes, a deep consistency sweep, and
-six damage cases each of which must be caught *and named correctly*.
+**What exists now**, across two fixtures and five scenarios:
+
+| | |
+|---|---|
+| `fixture1-plain` | 2 drives, 5 folders, 6 files, 14 objects, 3.0 MB |
+| `fixture2-encrypted` | the same scenario, OXCPT-encrypted under a committed throwaway key |
+| recorded per fixture | 14 grants, 3 groups, 6 collections, 66 authz probes, a 9-detector deep sweep |
+| coverage | all five `grant_role` values, all three subject types (`user`, `group`, `token`), six resource kinds, both denial shapes (403 and 404) |
+| the red half | 7 damage cases, each of which must be caught **and named correctly** |
+| scenarios | `fixtures`, `plain`, `encrypted`, `no-key`, `red` |
+
+The same file ETag is proven identical across REST, WebDAV and NextCloud for
+every DAV-addressable file; a multi-chunk file (8 chunks) exercises manifest
+reassembly; and `fixture2-encrypted` is the first time anything in this project
+has booted a server against an encrypted backend.
 
 ## Why
 
@@ -530,9 +539,15 @@ because a cleanup step once computed `rm -rf /tmp`.
    `fixture1-plain`; `run.sh` with `fixtures`/`plain`/`red`; the red half.
    **CI lands here, not at the end** — including the missing `test-backup` job
    — because a fixture nothing exercises guards nothing.
+   **SHIPPED.**
 2. **AuthZ, shares, credentials.** The matrix above, app passwords and a device
-   code, the 403-versus-404 denial shapes.
-3. **The encrypted fixture** and the `no-key` negative.
+   code, the 403-versus-404 denial shapes. **SHIPPED bar two cases** — an
+   app password lacking `Scope::Admin`, and a password-protected share.
+   `max_downloads` was dropped by decision (2026-12-19) as not worth the
+   fixture weight.
+3. **The encrypted fixture** and the `no-key` negative. **SHIPPED**, and it
+   grew two product changes: `ErrorKind::StorageKeyUnavailable` and a
+   boot-time key probe (both below).
 4. **Behavioural and informational tiers** — `etag_stable`,
    `conditional_304`, `thumbnail_present`, `share_token_resolves`,
    `trash_restorable`; search hits and usage bytes as informational. Extend the
@@ -575,11 +590,146 @@ Every regression this suite is built to catch gets its pin in the same commit
 as the fix, in the lowest layer that would have failed — which for these is
 usually the checker's own diff logic (a Rust unit test) rather than the fixture.
 
+## Encryption at rest has no passive health check
+
+Established by building `fixture2-encrypted`, and the most load-bearing finding
+here.
+
+**A missing key is not a configuration error.** An entry declared without
+`OXICLOUD_STORAGE_<entry>_ENCRYPTION_KEY` is treated as unencrypted, so the
+instance boots cleanly, `/ready` answers, health checks pass, listings work and
+the admin UI looks normal — while every download of existing content fails. The
+data is intact and unreadable at the same time.
+
+**The realistic cause is not a lost key.** It is a rotation still in flight when
+the old pair left `.env`. Every pair in the list is a read candidate and the
+LAST is the write head, so `example.env`'s own sequence ends "then drop the OLD
+pair" — doing that before `backend_rotate` has finished leaves every unreached
+chunk unreadable. The symptom is then *partial*: most requests succeed, a subset
+fails, and it reads as random corruption rather than a configuration mistake.
+
+**What detects it today:**
+
+| | detects a key-less object? |
+|---|---|
+| `backend_consistency` **deep** | yes — `blob_unreadable`, severity `data_loss`, with `affected_files` and the full `error_chain` |
+| `backend_consistency` shallow | no — existence by key only, and the bytes ARE present |
+| the default schedule (`consistency_batch=168h`) | **no** — a scheduled run passes no arguments, so `deep` is false |
+| the boot probe (below) | the common case, not the tail |
+
+So the capability exists and is off the passive path. An operator who drops a
+pair one rotation too early gets no scheduled warning; the first signal is a
+user's 500.
+
+### `StorageKeyUnavailable`, and the kinds that were being flattened
+
+The client used to receive `500 {"error":"An internal error occurred. Please try
+again later.","error_type":"InternalError"}` — advice that is actively wrong for
+a condition which never resolves by itself, and a type indistinguishable from
+any other fault.
+
+`ErrorKind::StorageKeyUnavailable` now carries it. The status stays 500 (it IS
+a server-side fault) and the body stays sanitised, because `error_type` is what
+consumers switch on. The fingerprint moved out of the message, which reaches
+clients, into a `storage.key_unavailable` audit line, which reaches operators.
+
+Delivering it required fixing something larger: **chunk assembly stringified
+every error**, `io::Error::other(e.to_string())`, and `file_retrieval_service`
+then rebuilt a fresh `internal_error` from that text. No kind could survive the
+stream boundary. This is the exact failure `ErrorKind`'s own doc warns about —
+it records that flattening once forced `RetryBlobBackend` to classify by
+string-matching `Display` output.
+
+Consequence worth knowing: recovering the kind recovers EVERY kind, so a
+transient backend failure on a chunked read now surfaces as `TransientBackend`
+→ 503 where it previously collapsed to 500. More accurate, and the status map
+already said so.
+
+### The boot probe, and what a sample can promise
+
+At boot the server reads a byte of each of its **oldest** objects and refuses to
+start if any is encrypted under a key it does not hold
+(`storage_key_probe.rs`).
+
+**Oldest, not random.** Anything written after the key changed is readable by
+construction, so sampling recent objects proves nothing; the chunks rotation has
+not reached are the old ones. `storage.blobs.created_at` gives that ordering.
+
+**Age is a property of chunks, not files** — which is also why the probe reads
+the blob backend directly rather than going through `BlobHandler`. A new file
+can dedup onto a years-old chunk, so ordering *files* by age would sample the
+wrong things, and reassembling manifests at boot would cost far more to learn
+the same thing. The limitation is that it proves chunks are decryptable, not
+that files reassemble; that is `manifests_consistency`'s question.
+
+**Sampling maths, stated rather than implied.** With a fraction `p` unreadable,
+`k` samples miss with probability `(1 - p)^k`:
+
+| | three samples |
+|---|---|
+| key removed outright (`p` ≈ 1) | caught essentially always |
+| rotation 50% done | ~12% miss |
+| rotation 95% done | ~86% miss |
+
+The tail is deliberately not the probe's job. Pretending otherwise would be
+worse than not probing.
+
+**An unreachable backend is never fatal.** Only a definite
+`StorageKeyUnavailable` stops the boot; a timeout, an absent object or a
+permissions error is `Inconclusive` and warns. Refusing to start because S3
+blipped would turn a transient outage into a total one — and that distinction
+is only expressible because the typed kind exists.
+
+`OXICLOUD_STORAGE_KEY_PROBE=off` is the escape hatch, named in the panic text
+along with the variable, the rotation cause, the fact that the data is intact
+(the instinct on seeing this is to reach for a backup restore), and the deep
+sweep.
+
+### Still open: a key-coverage consistency job
+
+The exhaustive answer the probe's sample cannot give, and **a consistency job
+rather than a boot probe** (decided 2026-12-19): boot cannot sample its way to
+certainty, and should not do O(n) ranged reads before answering `/ready`.
+
+`storage.blobs` records **no `key_fp`** — no migration mentions one — so the
+fingerprint lives only in each object's 15-byte OXCPT header and every object
+must be parsed. The mitigating fact is that `head_check()` reads *only* those
+15 bytes (`get_blob_range_stream(hash, 0, Some(HEADER_SIZE))`), so a
+header-only sweep is far cheaper than a deep one while answering the question
+exactly. `backend_rotate` already classifies every blob this way to decide what
+to convert, so the machinery exists.
+
+That would give three tiers rather than two: shallow (existence), **headers
+(key coverage)**, deep (re-hash everything).
+
+A larger alternative, noted and not chosen: persist `key_fp` per blob at write
+time, turning an O(n) scan into a `GROUP BY`. It needs a schema change and a
+backfill — and the backfill is itself the header-only sweep.
+
 ## What building it taught us
 
 Each of these cost a debugging cycle and is written down so the next one does
 not. All were discovered by the suite failing, which is the argument for the
 red half in miniature.
+
+**Three of them share one shape, and it is the shape to watch for: a check that
+silently stops checking.** Not a check that fails wrongly — one that keeps
+reporting success while no longer testing anything. Each fix therefore ships a
+guard rather than only a correction, because the symptom of this class is
+indistinguishable from health:
+
+| what stopped checking | why it looked fine | the guard now |
+|---|---|---|
+| the red half ran zero cases (bash 3.2 has no `declare -A`, so `[flip-byte]` parsed as arithmetic and `set -u` aborted the loop) | it printed a summary and exited 0 | outcomes must account for every case asked for |
+| a setup failure read as "damage caught" (`replay.sh` returned 1 for everything; `tamper.sh` reads 1 as success) | a real `spawn-db` failure marked all seven cases caught | exit 2 means could-not-run, asserted before damaging anything |
+| a probe asked a question the endpoint cannot answer (405 from a path with no DELETE) recorded as a refusal | it was stable, so it stayed green for ever | `record` refuses any status that is neither access nor refusal |
+
+A fourth was mine in a unit test: three pins proved a `DomainError`'s kind could
+be RECOVERED from a boxed `io::Error`, but they constructed the box themselves,
+so they stayed green when the producer stopped boxing. Reverting the boxing left
+every unit test passing and silently returned `InternalError` to the client. The
+end-to-end assertion in `no-key.sh` is what catches it — and that assertion was
+*displaying* the type without asserting it until this was found.
 
 - **The two DAV surfaces authenticate differently, and getting it wrong is
   SILENT.** Native `/webdav` takes the ordinary session token
@@ -617,8 +767,81 @@ red half in miniature.
   0` silently never matched. Four damage cases reported "caught, but not as X"
   while being caught exactly as X.
 
+- **A grant listing reaches every resource kind; only the ENUMERATION was
+  missing.** An earlier version of this page claimed grants on calendars,
+  address books and playlists "are not listable", repeated from an exploration
+  report without checking. `GET /api/grants?resource_type=&resource_id=`
+  accepts all six kinds and `GET /api/grants/incoming` takes no filter at all.
+  Widening the walk was enough; no API change was needed. What `ResourceKind`
+  (File/Folder/Drive) actually constrains is
+  `GET /api/grants/incoming/resources` — the "Shared with me" view that
+  hydrates resource CONTENT — so a shared calendar cannot appear there. That is
+  a UI gap, and a separate decision.
+- **`/api/address-books` lists a SYNTHETIC book** with `id: "system"`
+  alongside UUID-keyed ones. `resource_id` is a UUID, so asking for its grants
+  is a 400 that aborted the whole walk. A synthetic resource has no grant row
+  by construction: it is recorded in `collections` (its disappearance would
+  still be a finding) and not asked about, and `DELETE` on it answers 405
+  because it is not deletable at all.
+- **Probe URLs depend on the capability as well as the kind.** Reusing the
+  read URL for DELETE asked `DELETE /api/calendars/{id}/events` — an endpoint
+  with no DELETE — and the 405 came back and was recorded as a refusal.
+- **A group that stops expanding is invisible to the engine.** Through
+  `check_inner` it is indistinguishable from a correct refusal: the user simply
+  loses access, exactly as one who was never granted anything is denied. Only
+  the recorded `effective_members` names which group lost whom. That is why
+  groups are recorded as DATA as well as probed, and why the grant ROWS are
+  recorded alongside the probes — the two catch different things.
+- **The group grant must land where the subject has no other access.** Granting
+  on the shared drive would have passed with the expansion entirely broken,
+  because the probing user's drive-editor role already covers everything there.
+  The isolation IS the test.
+- **`POST /api/drives` was absent from the spec entirely** — annotated with a
+  complete `#[utoipa::path]` and wired into the router, but never registered in
+  `mod.rs`'s `paths(...)`. No SDK entry, no policy projection, nothing for
+  `just check-openapi-gen` to police. Registering it then revealed `role: null`
+  on an operation whose service refuses every non-admin — which turned out to
+  be CORRECT, because the requirement depends on the request body (`shared` is
+  admin-only, `personal` is reserved for ordinary users), and a route policy
+  cannot see the body. An operation absent from the spec cannot be argued with.
+- **`DELETE /api/playlists/{id}` returned an undocumented 403.** The spec said
+  204/401/404, so the hurl pin omitted the assertion on the strength of the
+  documentation — three siblings appearing to answer a denial three ways looked
+  like a contract question. It was not: the endpoints agree and only the
+  annotation disagreed. The fixture's probes observed the truth.
+- **The fixture is the thing that contradicted the spec, twice, and was right
+  both times.** Worth remembering when one disagrees with the other.
+- **macOS ships bash 3.2**, so no `declare -A` and no `mapfile`; and
+  `mktemp -d -t name` lands in `$TMPDIR` (`/var/folders/…`), which the deletion
+  allowlist refuses — correctly, since it only permits what a suite creates.
+  Use an explicit `/tmp/enoiko-*` template.
+- **jq's `|` binds tighter than `or`**, so `[…] | length > 0 or […] | length >
+  0` silently never matched; and hurl's JSONPath collapses a single-match
+  filter to a scalar while a zero-match filter returns "no value", so `count`
+  and `nth` over either are errors rather than guards. Both are documented in
+  the suite's own notes and both were hit anyway.
+
 ## Open
 
+- **A key-coverage consistency job** — the header-only sweep described above.
+  The single largest remaining gap, because it is the only thing that makes a
+  partial rotation visible without waiting for a user to hit a 500.
+- **`consistency_batch` runs shallow on its default schedule**, so encryption
+  at rest has no passive health check at all. Either the scheduled sweep should
+  go deep occasionally, or the documentation should say plainly that
+  `?deep=true` is what covers encryption.
+- **Two phase-2 cases remain**: an app password lacking `Scope::Admin`, and a
+  password-protected share.
+- **Phase 4's behavioural tier** beyond `search_hit`: `etag_stable`,
+  `conditional_304`, `thumbnail_present`, `share_token_resolves`,
+  `trash_restorable`.
+- **Neither CI job has ever run.** Both are wired and verified only by reading;
+  nothing on this branch has been through CI.
+- **Non-file kinds in "My Shares"** — adding `Calendar`, `AddressBook`,
+  `Playlist` (and `Album`) to `ResourceKind` so a shared calendar can appear in
+  the list views, without the UI requesting them by default. Parked by Ed
+  2026-12-19. Note `ResourceKind` is shared with trash, recent, favourites and
+  folder DTOs, so widening it touches their matches too.
 - **`BackupService::encryption()` is a stub** (`backup_service.rs:551`)
   returning `BundleEncryption::None` unconditionally, so a bundle taken from an
   encrypted instance mislabels itself. The contents genuinely are plaintext, so
