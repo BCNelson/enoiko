@@ -3290,7 +3290,13 @@ impl BlobHandler {
                     backend
                         .get_blob_stream(&manifest.chunk_hashes[i])
                         .await
-                        .map_err(|e| std::io::Error::other(e.to_string()))
+                        // `other(e)`, NOT `other(e.to_string())`. Stringifying here is what
+                        // destroyed the error's KIND: a `StorageKeyUnavailable` arrived at
+                        // the HTTP layer indistinguishable from any other fault, and the
+                        // client was told "An internal error occurred. Please try again
+                        // later." for a condition that never resolves. Boxing the
+                        // DomainError keeps it recoverable as the io::Error's source.
+                        .map_err(std::io::Error::other)
                 }
             })
             .buffered(prefetch)
@@ -3515,7 +3521,13 @@ impl BlobHandler {
                                 range_end,
                             )
                             .await
-                            .map_err(|e| std::io::Error::other(e.to_string()))
+                            // `other(e)`, NOT `other(e.to_string())`. Stringifying here is what
+                            // destroyed the error's KIND: a `StorageKeyUnavailable` arrived at
+                            // the HTTP layer indistinguishable from any other fault, and the
+                            // client was told "An internal error occurred. Please try again
+                            // later." for a condition that never resolves. Boxing the
+                            // DomainError keeps it recoverable as the io::Error's source.
+                            .map_err(std::io::Error::other)
                     }
                 })
                 .buffered(prefetch)

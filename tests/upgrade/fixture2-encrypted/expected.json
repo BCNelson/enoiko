@@ -1,0 +1,812 @@
+{
+  "fixture": "fixture2-encrypted",
+  "recorded_at": "2026-12-20T01:08:44Z",
+  "product_version": "v0.10.2-test1-129-g8f8cc20b6-dirty",
+  "migration_head": "20261215120000",
+  "postgres": {
+    "server_version_num": 180002,
+    "major": 18
+  },
+  "drives": [
+    {
+      "id": "2bc81144-2f61-416f-83c2-a9e93ccaa419",
+      "name": "up-team-drive",
+      "kind": "shared",
+      "root_folder_id": "7c683363-2a5d-4207-bb06-bac344d4f09d"
+    },
+    {
+      "id": "2ddb082c-8a6a-4250-94b9-0b32d636ef01",
+      "name": "Personal",
+      "kind": "personal",
+      "root_folder_id": "399f546b-74d9-4afe-9927-d3052f27eb51"
+    }
+  ],
+  "folders": [
+    {
+      "id": "399f546b-74d9-4afe-9927-d3052f27eb51",
+      "path": "/Personal",
+      "etag": "399f546b-74d9-4a-1797728924",
+      "children": [
+        "up-group-folder",
+        "up-home-docs"
+      ]
+    },
+    {
+      "id": "4b706237-fce5-40dd-a62a-8f9320235e0a",
+      "path": "/Personal/up-home-docs",
+      "parent_id": "399f546b-74d9-4afe-9927-d3052f27eb51",
+      "etag": "4b706237-fce5-40-1797728923",
+      "children": [
+        "blue-image.png",
+        "doc-date.pdf",
+        "free_video_over_1MB.mp4",
+        "hello-copy.txt",
+        "hello.txt"
+      ]
+    },
+    {
+      "id": "7c683363-2a5d-4207-bb06-bac344d4f09d",
+      "path": "/up-team-drive",
+      "etag": "7c683363-2a5d-42-1797728924",
+      "children": [
+        "up-documents"
+      ]
+    },
+    {
+      "id": "c98c1b97-369a-451b-90d0-20164a84c4f1",
+      "path": "/up-team-drive/up-documents",
+      "parent_id": "7c683363-2a5d-4207-bb06-bac344d4f09d",
+      "etag": "c98c1b97-369a-45-1797728923",
+      "children": [
+        "content-canary.txt"
+      ]
+    },
+    {
+      "id": "ccbb9c35-a67b-4b55-9b40-527156220c64",
+      "path": "/Personal/up-group-folder",
+      "parent_id": "399f546b-74d9-4afe-9927-d3052f27eb51",
+      "etag": "ccbb9c35-a67b-4b-1797728922",
+      "children": []
+    }
+  ],
+  "files": [
+    {
+      "id": "1c696134-19e1-4f35-bb24-c91929746f32",
+      "path": "/Personal/up-home-docs/hello-copy.txt",
+      "name": "hello-copy.txt",
+      "size": 32,
+      "mime": "text/plain",
+      "sha256": "0c69ccb9c9885f61380f0d952bb9177c182b3738074353a99a598aa0e89c25eb",
+      "etags": {
+        "nextcloud": "f952ee2ac630ce01-1797728922",
+        "rest": "f952ee2ac630ce01-1797728922",
+        "webdav": "f952ee2ac630ce01-1797728922"
+      }
+    },
+    {
+      "id": "2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "path": "/Personal/up-home-docs/free_video_over_1MB.mp4",
+      "name": "free_video_over_1MB.mp4",
+      "size": 2760653,
+      "mime": "video/mp4",
+      "sha256": "a74365059a6b404b1bb97f3b119fc9fd3d5dae4e346b506c2eb82cab04238507",
+      "etags": {
+        "nextcloud": "95d42b25a2d39f24-1797728922",
+        "rest": "95d42b25a2d39f24-1797728922",
+        "webdav": "95d42b25a2d39f24-1797728922"
+      }
+    },
+    {
+      "id": "351a5109-c8cf-4841-a455-c5924aec05a9",
+      "path": "/Personal/up-home-docs/doc-date.pdf",
+      "name": "doc-date.pdf",
+      "size": 449,
+      "mime": "application/pdf",
+      "sha256": "59b97172c659f9baa165d34bcf1e8839f8df9f8175e1eb3711a3716cdf25d6f9",
+      "etags": {
+        "nextcloud": "b310b3a554d4b5b6-1797728922",
+        "rest": "b310b3a554d4b5b6-1797728922",
+        "webdav": "b310b3a554d4b5b6-1797728922"
+      }
+    },
+    {
+      "id": "9257fa10-e6a5-4d9b-840a-584ac399b9b1",
+      "path": "/up-team-drive/up-documents/content-canary.txt",
+      "name": "content-canary.txt",
+      "size": 329,
+      "mime": "text/plain",
+      "sha256": "02a4555366406bca83cdb31463d2728c9ba82fdb1f4284084fdb8d2ddfc7953f",
+      "etags": {
+        "rest": "81dfe93b01f8e5f1-1797728922"
+      }
+    },
+    {
+      "id": "d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "path": "/Personal/up-home-docs/blue-image.png",
+      "name": "blue-image.png",
+      "size": 4781,
+      "mime": "image/png",
+      "sha256": "f1519d84bec21b18d1994b670e6af93d28d279dbdb3378345cc0e9c3c32a621b",
+      "etags": {
+        "nextcloud": "af17f03eecb3bd5c-1797728922",
+        "rest": "af17f03eecb3bd5c-1797728922",
+        "webdav": "af17f03eecb3bd5c-1797728922"
+      }
+    },
+    {
+      "id": "dd68f500-c5cb-4be2-9190-fd09a6e97805",
+      "path": "/Personal/up-home-docs/hello.txt",
+      "name": "hello.txt",
+      "size": 32,
+      "mime": "text/plain",
+      "sha256": "0c69ccb9c9885f61380f0d952bb9177c182b3738074353a99a598aa0e89c25eb",
+      "etags": {
+        "nextcloud": "f952ee2ac630ce01-1797728922",
+        "rest": "f952ee2ac630ce01-1797728922",
+        "webdav": "f952ee2ac630ce01-1797728922"
+      }
+    }
+  ],
+  "consistency": {
+    "findings": {
+      "backend_consistency": 0,
+      "blobs_consistency": 0,
+      "drive_policies_consistency": 0,
+      "drives_consistency": 0,
+      "encryption_consistency": 0,
+      "files_consistency": 0,
+      "folders_consistency": 0,
+      "list_consistency": 0,
+      "manifests_consistency": 0,
+      "satellites_consistency": 0
+    },
+    "detector_count": 10,
+    "deep": true,
+    "errors": 0
+  },
+  "groups": [
+    {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "name": "Internal",
+      "effective_members": []
+    },
+    {
+      "id": "7a204a92-297d-4b70-9845-05a7a7d04e65",
+      "name": "up-team-inner",
+      "effective_members": [
+        "697ce231-c6c6-421c-84a8-bb9a5cd027cb"
+      ]
+    },
+    {
+      "id": "86f3d039-d92a-4f6f-b819-70e026348628",
+      "name": "up-team-outer",
+      "effective_members": [
+        "697ce231-c6c6-421c-84a8-bb9a5cd027cb"
+      ]
+    }
+  ],
+  "collections": [
+    {
+      "id": "a7edae98-1315-4e7d-bced-1f06119170b9",
+      "kind": "address_book",
+      "name": "Contacts"
+    },
+    {
+      "id": "ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "kind": "address_book",
+      "name": "up-contacts"
+    },
+    {
+      "id": "system",
+      "kind": "address_book",
+      "name": "Enoiko Users"
+    },
+    {
+      "id": "ab22af13-ad31-4725-b5b9-c856589e0532",
+      "kind": "calendar",
+      "name": "up-calendar"
+    },
+    {
+      "id": "eef1bfe0-edef-4474-b3ca-9ad892ec7f72",
+      "kind": "calendar",
+      "name": "Personal"
+    },
+    {
+      "id": "2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "kind": "playlist",
+      "name": "up-playlist"
+    }
+  ],
+  "grants": [
+    {
+      "subject": "group:86f3d039-d92a-4f6f-b819-70e026348628",
+      "resource": "folder:ccbb9c35-a67b-4b55-9b40-527156220c64",
+      "role": "viewer",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "token:458bb4e8-62ce-464f-bc67-a54e216d279c",
+      "resource": "file:d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "role": "viewer",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "token:5dc88dd1-8cbc-4240-a056-a3047ab8477b",
+      "resource": "file:2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "role": "viewer",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:2b9958a0-b3c4-401a-b18e-d8c431513842",
+      "resource": "calendar:ab22af13-ad31-4725-b5b9-c856589e0532",
+      "role": "commenter",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:2b9958a0-b3c4-401a-b18e-d8c431513842",
+      "resource": "folder:c98c1b97-369a-451b-90d0-20164a84c4f1",
+      "role": "viewer",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:2b9958a0-b3c4-401a-b18e-d8c431513842",
+      "resource": "playlist:2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "role": "viewer",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:697ce231-c6c6-421c-84a8-bb9a5cd027cb",
+      "resource": "address_book:ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "role": "contributor",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:697ce231-c6c6-421c-84a8-bb9a5cd027cb",
+      "resource": "drive:2bc81144-2f61-416f-83c2-a9e93ccaa419",
+      "role": "editor",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "address_book:a7edae98-1315-4e7d-bced-1f06119170b9",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "address_book:ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "calendar:ab22af13-ad31-4725-b5b9-c856589e0532",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "calendar:eef1bfe0-edef-4474-b3ca-9ad892ec7f72",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "drive:2bc81144-2f61-416f-83c2-a9e93ccaa419",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "drive:2ddb082c-8a6a-4250-94b9-0b32d636ef01",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    },
+    {
+      "subject": "user:de13d030-b66b-46d0-aeee-75f532b2cef8",
+      "resource": "playlist:2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "role": "owner",
+      "granted_by": "de13d030-b66b-46d0-aeee-75f532b2cef8"
+    }
+  ],
+  "shares": [
+    {
+      "item_id": "2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "item_type": "file",
+      "has_password": true,
+      "token": "08c6da07-7b8e-484e-ab17-bfda299e4a2d"
+    },
+    {
+      "item_id": "d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "item_type": "file",
+      "has_password": false,
+      "token": "c2dcb1dc-ef04-49ed-9982-31ade2aeafce"
+    }
+  ],
+  "authz": [
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "address_book:a7edae98-1315-4e7d-bced-1f06119170b9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "address_book:ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "calendar:ab22af13-ad31-4725-b5b9-c856589e0532",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "calendar:eef1bfe0-edef-4474-b3ca-9ad892ec7f72",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "file:1c696134-19e1-4f35-bb24-c91929746f32",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "file:2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "file:351a5109-c8cf-4841-a455-c5924aec05a9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "file:9257fa10-e6a5-4d9b-840a-584ac399b9b1",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "file:d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "file:dd68f500-c5cb-4be2-9190-fd09a6e97805",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "folder:399f546b-74d9-4afe-9927-d3052f27eb51",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "folder:4b706237-fce5-40dd-a62a-8f9320235e0a",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "folder:7c683363-2a5d-4207-bb06-bac344d4f09d",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "folder:c98c1b97-369a-451b-90d0-20164a84c4f1",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "folder:ccbb9c35-a67b-4b55-9b40-527156220c64",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "delete",
+      "resource": "playlist:2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "address_book:a7edae98-1315-4e7d-bced-1f06119170b9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "address_book:ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "address_book:system",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "calendar:ab22af13-ad31-4725-b5b9-c856589e0532",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "calendar:eef1bfe0-edef-4474-b3ca-9ad892ec7f72",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "file:1c696134-19e1-4f35-bb24-c91929746f32",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "file:2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "file:351a5109-c8cf-4841-a455-c5924aec05a9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "file:9257fa10-e6a5-4d9b-840a-584ac399b9b1",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "file:d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "file:dd68f500-c5cb-4be2-9190-fd09a6e97805",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "folder:399f546b-74d9-4afe-9927-d3052f27eb51",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "folder:4b706237-fce5-40dd-a62a-8f9320235e0a",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "folder:7c683363-2a5d-4207-bb06-bac344d4f09d",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "folder:c98c1b97-369a-451b-90d0-20164a84c4f1",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "folder:ccbb9c35-a67b-4b55-9b40-527156220c64",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-bob",
+      "op": "read",
+      "resource": "playlist:2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "address_book:a7edae98-1315-4e7d-bced-1f06119170b9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "address_book:ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "calendar:ab22af13-ad31-4725-b5b9-c856589e0532",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "calendar:eef1bfe0-edef-4474-b3ca-9ad892ec7f72",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "file:1c696134-19e1-4f35-bb24-c91929746f32",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "file:2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "file:351a5109-c8cf-4841-a455-c5924aec05a9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "file:9257fa10-e6a5-4d9b-840a-584ac399b9b1",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "file:d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "file:dd68f500-c5cb-4be2-9190-fd09a6e97805",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "folder:399f546b-74d9-4afe-9927-d3052f27eb51",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "folder:4b706237-fce5-40dd-a62a-8f9320235e0a",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "folder:7c683363-2a5d-4207-bb06-bac344d4f09d",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "folder:c98c1b97-369a-451b-90d0-20164a84c4f1",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "folder:ccbb9c35-a67b-4b55-9b40-527156220c64",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "delete",
+      "resource": "playlist:2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "expect": "deny",
+      "status": 403
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "address_book:a7edae98-1315-4e7d-bced-1f06119170b9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "address_book:ef220336-b6a1-4c68-be0f-3fbf30ca988f",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "address_book:system",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "calendar:ab22af13-ad31-4725-b5b9-c856589e0532",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "calendar:eef1bfe0-edef-4474-b3ca-9ad892ec7f72",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "file:1c696134-19e1-4f35-bb24-c91929746f32",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "file:2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "file:351a5109-c8cf-4841-a455-c5924aec05a9",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "file:9257fa10-e6a5-4d9b-840a-584ac399b9b1",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "file:d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "file:dd68f500-c5cb-4be2-9190-fd09a6e97805",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "folder:399f546b-74d9-4afe-9927-d3052f27eb51",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "folder:4b706237-fce5-40dd-a62a-8f9320235e0a",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "folder:7c683363-2a5d-4207-bb06-bac344d4f09d",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "folder:c98c1b97-369a-451b-90d0-20164a84c4f1",
+      "expect": "allow"
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "folder:ccbb9c35-a67b-4b55-9b40-527156220c64",
+      "expect": "deny",
+      "status": 404
+    },
+    {
+      "subject": "user:up-carol",
+      "op": "read",
+      "resource": "playlist:2a8ad1c8-365e-4ecb-ba2e-57e19db96c31",
+      "expect": "allow"
+    }
+  ],
+  "behavioural": [
+    {
+      "check": "search_hit",
+      "detail": "query=hello finds hello.txt",
+      "ok": true
+    },
+    {
+      "check": "scope_ceiling_refuses_admin",
+      "detail": "app password at files:ro -> GET /api/admin/users",
+      "ok": true
+    },
+    {
+      "check": "scope_ceiling_allows_files",
+      "detail": "app password at files:ro -> GET /api/files/{id}",
+      "ok": true
+    },
+    {
+      "check": "share_password_required",
+      "detail": "GET /api/s/{token} for 2cf9bacf-0b1f-4c05-9b20-e2edd15aa598 without password",
+      "ok": true
+    },
+    {
+      "check": "share_password_verifies",
+      "detail": "POST /api/s/{token}/verify for 2cf9bacf-0b1f-4c05-9b20-e2edd15aa598",
+      "ok": true
+    },
+    {
+      "check": "share_token_resolves",
+      "detail": "GET /api/s/{token} for d8ab3306-a2f0-4918-92b8-b45c9b624c56",
+      "ok": true
+    }
+  ],
+  "informational": []
+}

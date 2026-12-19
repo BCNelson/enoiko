@@ -259,6 +259,13 @@ pub fn status_for_kind(kind: ErrorKind) -> StatusCode {
         ErrorKind::AccessDenied => StatusCode::FORBIDDEN,
         ErrorKind::Timeout => StatusCode::REQUEST_TIMEOUT,
         ErrorKind::InternalError => StatusCode::INTERNAL_SERVER_ERROR,
+        // 500, like `InternalError` — it IS a server-side fault, and the
+        // status was never the part that was wrong. What was wrong is that
+        // the response said "Please try again later" for a condition that
+        // never resolves on its own, and carried an `error_type` indis-
+        // tinguishable from any other internal fault. `error_type` is the
+        // fix; the status stays.
+        ErrorKind::StorageKeyUnavailable => StatusCode::INTERNAL_SERVER_ERROR,
         ErrorKind::NotImplemented => StatusCode::NOT_IMPLEMENTED,
         ErrorKind::UnsupportedOperation => StatusCode::METHOD_NOT_ALLOWED,
         ErrorKind::DatabaseError => StatusCode::INTERNAL_SERVER_ERROR,

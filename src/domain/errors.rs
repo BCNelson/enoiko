@@ -69,6 +69,31 @@ pub enum ErrorKind {
     /// HTTP 412. Distinct from `Conflict` (409): this is specifically
     /// "the state you thought you were writing against has moved."
     PreconditionFailed,
+    /// The content is encrypted under a key this server does not hold —
+    /// the object's `key_fp` matches no pair in
+    /// `OXICLOUD_STORAGE_<entry>_ENCRYPTION_KEY`.
+    ///
+    /// Distinct from `InternalError` because the remedy is completely
+    /// different and completely knowable: nothing is corrupt, nothing
+    /// will clear on retry, and no amount of restarting helps. The
+    /// operator has to put a key back. Flattened into `InternalError`
+    /// the response read "An internal error occurred. Please try again
+    /// later." — advice that is actively wrong for a condition that
+    /// never resolves by itself.
+    ///
+    /// The realistic cause is NOT a lost key. It is a rotation that was
+    /// still in flight when the old pair was removed from the
+    /// environment: every chunk already re-encrypted reads fine and
+    /// every chunk still carrying the old fingerprint does not, so the
+    /// instance looks healthy, serves most requests, and fails on a
+    /// subset that looks like random corruption. `backend_consistency
+    /// ?deep=true` reports those as `blob_unreadable`.
+    ///
+    /// Maps to HTTP 500: it IS a server-side fault, and the status is
+    /// not the part that was wrong — `error_type` is. The message must
+    /// still name no key material; the fingerprint belongs in the log,
+    /// never in the response.
+    StorageKeyUnavailable,
     /// The caller's identity is authenticated (credentials matched)
     /// but the account is deactivated. Only returned AFTER a
     /// successful credential check, so a wrong-password attempt on a
@@ -113,6 +138,7 @@ impl ErrorKind {
             ErrorKind::QuotaExceeded => "QuotaExceeded",
             ErrorKind::Conflict => "Conflict",
             ErrorKind::PreconditionFailed => "PreconditionFailed",
+            ErrorKind::StorageKeyUnavailable => "StorageKeyUnavailable",
             ErrorKind::AccountDeactivated => "AccountDeactivated",
             ErrorKind::SyncTokenExpired => "SyncTokenExpired",
         }
@@ -139,6 +165,7 @@ impl ErrorKind {
             ErrorKind::QuotaExceeded => "Quota Exceeded",
             ErrorKind::Conflict => "Conflict",
             ErrorKind::PreconditionFailed => "Precondition Failed",
+            ErrorKind::StorageKeyUnavailable => "Storage Key Unavailable",
             // Wire value — SPA switches on `error_type`, so this string
             // is the contract that `+page.svelte` branches against.
             ErrorKind::AccountDeactivated => "Account Deactivated",
@@ -260,6 +287,21 @@ impl DomainError {
     pub fn internal_error<S: Into<String>>(entity_type: &'static str, message: S) -> Self {
         Self {
             kind: ErrorKind::InternalError,
+            entity_type,
+            entity_id: None,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// The content is encrypted under a key this server does not hold.
+    ///
+    /// `message` reaches the operator, so it must name no key material. The
+    /// fingerprint identifying WHICH key is missing belongs in the log line
+    /// at the raising site, where it is already recorded.
+    pub fn storage_key_unavailable<S: Into<String>>(entity_type: &'static str, message: S) -> Self {
+        Self {
+            kind: ErrorKind::StorageKeyUnavailable,
             entity_type,
             entity_id: None,
             message: message.into(),

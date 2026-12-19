@@ -50,6 +50,31 @@ pub struct FileRetrievalService {
     resource_access_hook: Option<Arc<dyn ResourceAccessHook>>,
 }
 
+/// Turn a stream-read `io::Error` back into a `DomainError`, keeping its KIND
+/// when the backend put one there.
+///
+/// Chunk assembly boxes the original `DomainError` as the `io::Error`'s
+/// source, so a downcast recovers it. Without this the kind was lost: every
+/// such failure became `InternalError`, and a missing storage key reached the
+/// client as "An internal error occurred. Please try again later." — advice
+/// that is wrong for a condition which never resolves on its own.
+///
+/// Falls back to the previous behaviour for an `io::Error` carrying no
+/// `DomainError`, which is every genuine I/O fault.
+fn stream_read_error(e: std::io::Error) -> DomainError {
+    if let Some((kind, message)) = e
+        .get_ref()
+        .and_then(|r| r.downcast_ref::<DomainError>())
+        // `DomainError` is not `Clone`, so take the two parts that matter:
+        // the kind is what the HTTP layer switches on, the message is what
+        // the operator reads.
+        .map(|d| (d.kind, d.message.clone()))
+    {
+        return DomainError::new(kind, "File", message);
+    }
+    DomainError::internal_error("File", format!("Stream read error: {}", e))
+}
+
 impl FileRetrievalService {
     /// Backward-compatible constructor (simple pass-through). Without the
     /// authorization engine, the `*_owned`/`*_with_perms` methods fail closed.
@@ -176,21 +201,15 @@ impl FileRetrievalService {
         let Some(first) = stream.next().await else {
             return Ok(Bytes::new());
         };
-        let first = first.map_err(|e| {
-            DomainError::internal_error("File", format!("Stream read error: {}", e))
-        })?;
+        let first = first.map_err(stream_read_error)?;
         let Some(second) = stream.next().await else {
             return Ok(first);
         };
         let mut buf = BytesMut::with_capacity(capacity.max(first.len()));
         buf.extend_from_slice(&first);
-        buf.extend_from_slice(&second.map_err(|e| {
-            DomainError::internal_error("File", format!("Stream read error: {}", e))
-        })?);
+        buf.extend_from_slice(&second.map_err(stream_read_error)?);
         while let Some(chunk) = stream.next().await {
-            buf.extend_from_slice(&chunk.map_err(|e| {
-                DomainError::internal_error("File", format!("Stream read error: {}", e))
-            })?);
+            buf.extend_from_slice(&chunk.map_err(stream_read_error)?);
         }
         Ok(buf.freeze())
     }
@@ -865,5 +884,62 @@ impl FileRetrievalUseCase for FileRetrievalService {
             .list_files_batch(folder_id, after_name, limit)
             .await?;
         Ok(files.into_iter().map(FileDto::from).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::errors::ErrorKind;
+
+    /// The regression this pins: chunk assembly used
+    /// `io::Error::other(e.to_string())`, which flattened the error to text
+    /// and destroyed its kind. Every backend failure then reached the HTTP
+    /// layer as `InternalError`, so a missing storage key was reported to the
+    /// client as "An internal error occurred. Please try again later." —
+    /// advice that is wrong for a condition which never resolves on its own.
+    ///
+    /// Boxing the `DomainError` as the `io::Error`'s source keeps it
+    /// recoverable. Without the downcast, `error_type` collapses again and
+    /// nothing fails loudly: the status is identical either way, so only the
+    /// type betrays it.
+    #[test]
+    fn a_boxed_domain_error_keeps_its_kind_across_the_stream_boundary() {
+        let original = DomainError::storage_key_unavailable("Encryption", "key is not configured");
+        let as_io = std::io::Error::other(original);
+
+        let recovered = stream_read_error(as_io);
+        assert_eq!(recovered.kind, ErrorKind::StorageKeyUnavailable);
+        assert_eq!(recovered.kind.wire_name(), "StorageKeyUnavailable");
+        assert!(
+            recovered.message.contains("not configured"),
+            "the operator-facing message should survive too, got: {}",
+            recovered.message
+        );
+    }
+
+    /// The other half: a genuine I/O fault carries no `DomainError` and must
+    /// still become an internal error, keeping its text.
+    #[test]
+    fn a_plain_io_error_still_becomes_an_internal_error() {
+        let io = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "disk went away");
+        let mapped = stream_read_error(io);
+        assert_eq!(mapped.kind, ErrorKind::InternalError);
+        assert!(
+            mapped.message.contains("disk went away"),
+            "got: {}",
+            mapped.message
+        );
+    }
+
+    /// A transient kind must survive too: `is_transient` drives
+    /// retry-then-pause in the job engine, so losing it here would turn a
+    /// pausable fault into a terminal one.
+    #[test]
+    fn a_transient_kind_survives_too() {
+        let transient = DomainError::new(ErrorKind::TransientBackend, "Blob", "503 from S3");
+        let mapped = stream_read_error(std::io::Error::other(transient));
+        assert_eq!(mapped.kind, ErrorKind::TransientBackend);
+        assert!(mapped.is_transient(), "retry-then-pause depends on this");
     }
 }

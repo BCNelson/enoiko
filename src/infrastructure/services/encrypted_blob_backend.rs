@@ -638,12 +638,29 @@ fn read_v1(
         return Ok(Bytes::from(body));
     }
     let cipher = fp_ciphers.get(&key_fp).ok_or_else(|| {
-        DomainError::internal_error(
+        // The fingerprint goes to the LOG, not to the caller: it identifies
+        // which key is missing, which is what an operator needs and what a
+        // client has no business learning.
+        //
+        // The usual cause is not a lost key but a rotation still in flight
+        // when the old pair left the environment — chunks already
+        // re-encrypted read fine, chunks still under the old fingerprint do
+        // not, so the instance serves most requests and fails a subset that
+        // looks like random corruption.
+        tracing::error!(
+            target: "audit",
+            event = "storage.key_unavailable",
+            reason = "no_matching_pair",
+            key_fp = %hex::encode(key_fp),
+            "🔑 object is encrypted under a key this server does not hold — \
+             check OXICLOUD_STORAGE_<entry>_ENCRYPTION_KEY, and whether a key \
+             rotation was still in progress when a pair was removed",
+        );
+        DomainError::storage_key_unavailable(
             "Encryption",
-            format!(
-                "v1 blob key_fp {} does not match any configured pair — cannot decrypt",
-                hex::encode(key_fp)
-            ),
+            "This content is encrypted with a storage key that is not \
+             configured on this server. It is not corrupt, and retrying will \
+             not help — the key must be restored.",
         )
     })?;
     decrypt_aead_in_place(cipher, body)
@@ -1287,10 +1304,28 @@ mod tests {
             Ok(_) => panic!("expected a decrypt error, got Ok"),
             Err(e) => e,
         };
+        // Assert the KIND, not the message.
+        //
+        // This test used to require the message to contain "key_fp" or "does
+        // not match". That was the only signal available while the error was a
+        // generic `internal_error`, and it is the wrong thing to depend on:
+        // the message reaches the CLIENT, and a fingerprint identifying which
+        // key is missing is an operator's business, not a caller's. It now
+        // lives in the `storage.key_unavailable` audit line instead, and the
+        // kind carries the meaning.
+        assert_eq!(
+            err.kind,
+            crate::domain::errors::ErrorKind::StorageKeyUnavailable,
+            "a blob under an unconfigured key must be StorageKeyUnavailable, \
+             not a generic internal error — the HTTP layer switches on this \
+             and the client is otherwise told to 'try again later' for a \
+             condition that never resolves. Got: {err}"
+        );
         let msg = err.to_string();
         assert!(
-            msg.contains("key_fp") || msg.contains("does not match"),
-            "expected NoKeyForBlob-shape error, got: {msg}"
+            !msg.contains("key_fp"),
+            "the fingerprint must NOT reach the client-facing message; it \
+             belongs in the audit log. Got: {msg}"
         );
     }
 

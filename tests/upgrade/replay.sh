@@ -139,6 +139,16 @@ fi
 # Migrations run here, and so do the startup jobs: for this suite those jobs
 # are the upgrade path, not noise to be silenced.
 echo "[upgrade] booting $(git describe --tags --always 2>/dev/null || echo 'this build')"
+# The key the fixture was recorded with — unless this run is deliberately
+# withholding it, which is the `no-key` scenario: the instance then boots
+# successfully, writes new objects as plaintext-v1, and fails per-blob on
+# every old read. That silent downgrade is the most dangerous upgrade
+# misconfiguration there is, and nothing else tests it.
+if [ -n "${UPGRADE_WITHHOLD_KEY:-}" ]; then
+  echo "[upgrade] ⚠ withholding the encryption key deliberately (no-key scenario)"
+else
+  upgrade_encryption_env "$DIR" "$SCRATCH_STORAGE" || exit 2
+fi
 upgrade_boot "$SCRATCH_STORAGE" "$TARGET_URL" "$LOG" || exit 2
 
 ADMIN_USER="$(upgrade_var "$DIR" up_admin_user)"

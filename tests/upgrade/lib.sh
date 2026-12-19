@@ -194,6 +194,56 @@ upgrade_stage_storage() {
   }
 }
 
+# ── encryption at rest ──────────────────────────────────────
+
+# Point the server at an ENCRYPTED storage entry, when the fixture has a key.
+#
+# A no-op for a fixture with no `key.b64`, so every caller can invoke it
+# unconditionally and a plaintext fixture behaves exactly as before.
+#
+# Why this is wired by environment rather than by editing
+# `tests/common/server.env`: `load_config_file` uses `dotenvy::from_filename`,
+# which does NOT override variables already exported, so exporting here wins
+# and the shared file stays untouched for every other suite.
+#
+# Only ONE entry is declared, which is what makes it the active one — entry 0
+# of `OXICLOUD_STORAGE_ENTRIES` is the boot fallback, and `resolve_active_entry`
+# otherwise reads `auth.admin_settings`. Declaring the encrypted entry alone
+# avoids depending on a database row that the fixture's own dump would have to
+# carry.
+#
+# The key is `aes-256-gcm:<base64 of 32 bytes>`. The LAST pair in the list is
+# the write head and every pair is a read candidate, so a rotation window
+# would be expressed by listing two — not needed yet.
+#
+# $1 = fixture directory, $2 = the storage root the entry should use.
+upgrade_encryption_env() {
+  local dir="$1" storage="$2"
+  local key_file="$dir/key.b64"
+
+  [ -f "$key_file" ] || return 0
+
+  local key
+  key="$(tr -d '\n\r' < "$key_file")"
+  [ -n "$key" ] || {
+    echo "[upgrade] $dir/key.b64 is empty" >&2
+    return 1
+  }
+
+  export OXICLOUD_STORAGE_ENTRIES="local_enc"
+  export OXICLOUD_STORAGE_local_enc_BACKEND="local"
+  export OXICLOUD_STORAGE_local_enc_ROOT_DIR="$storage"
+  export OXICLOUD_STORAGE_local_enc_ENCRYPTION_KEY="aes-256-gcm:$key"
+  echo "[upgrade] storage entry 'local_enc' is ENCRYPTED (aes-256-gcm)"
+}
+
+# Whether a fixture is an encrypted one, for the scripts that must say so.
+upgrade_is_encrypted() {
+  [ -f "$1/key.b64" ]
+}
+
+# ── provenance ──────────────────────────────────────────────
+
 # The Postgres a dump came from, so a run can say what it proved anything
 # against. `server_version_num` is 160004 for 16.4; the major is the first
 # component.

@@ -66,6 +66,10 @@ upgrade_build_checker || exit 1
 bash "$COMMON/spawn-db.sh" >/dev/null 2>&1 || { echo "[upgrade] spawn-db failed" >&2; exit 1; }
 
 SEED_STORAGE="$(upgrade_mktemp_dir seed)"
+# Encrypted BEFORE the first write, if this fixture is one: the whole point is
+# that the captured tree holds OXCPT-encrypted objects, which only happens if
+# the entry is encrypted while the seed is uploading.
+upgrade_encryption_env "$DIR" "$SEED_STORAGE" || exit 1
 upgrade_boot "$SEED_STORAGE" "$DATABASE_URL" "$LOG" || exit 1
 
 echo "[upgrade] seeding"
