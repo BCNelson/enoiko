@@ -157,6 +157,24 @@ mkdir -p "$DIR/storage"
   echo "[upgrade] copying storage failed" >&2; exit 1
 }
 
+# ── a digest over the two halves that are not self-describing ──
+#
+# A storage object's NAME is its content address, so a damaged one is caught
+# by re-hashing it. `db.sql` and `expected.json` have no such property:
+#
+#   * a truncated `db.sql` surfaces only when `psql` fails much later, as a
+#     restore error rather than as "the fixture is damaged";
+#   * a corrupted `expected.json` that still parses is caught by NOTHING. It
+#     would quietly become the new expectation, and every run would pass
+#     against it.
+#
+# Same reasoning as the backup bundle's `dump_sha256`. `shasum -c` format so
+# the check needs no bespoke parser.
+echo "[upgrade] writing digests"
+( cd "$DIR" && shasum -a 256 db.sql expected.json fixture.vars > digests.txt ) || {
+  echo "[upgrade] could not write digests" >&2; exit 1
+}
+
 echo
 echo "[upgrade] ✅ captured $FIXTURE"
 du -sh "$DIR"

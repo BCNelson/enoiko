@@ -78,6 +78,41 @@ for dir in "${FIXTURES[@]}"; do
     if [ -e "$dir/$part" ]; then ok "has $part"; else bad "$name is missing $part"; fi
   done
 
+  # Provenance, surfaced rather than asserted. `-dirty` means the fixture was
+  # recorded with uncommitted code, so it cannot say which build wrote it —
+  # the one thing its header exists to say. Not a failure (an old fixture is
+  # still a valid subject), but it should never pass unremarked, which is how
+  # one reached a commit.
+  if [ -f "$dir/expected.json" ]; then
+    ver="$(jq -r '.product_version // "unknown"' "$dir/expected.json" 2>/dev/null)"
+    case "$ver" in
+      *-dirty) printf '  \033[1;33m⚠\033[0m  recorded from a DIRTY tree (%s) — re-record from a clean one\n' "$ver" ;;
+      unknown) printf '  \033[1;33m⚠\033[0m  no product_version recorded\n' ;;
+      *)       ok "recorded by $ver" ;;
+    esac
+  fi
+
+  # The digest FIRST, before anything reads these files as authoritative.
+  #
+  # Blobs are self-describing — the filename is the content address — but
+  # `db.sql` and `expected.json` are not. A corrupted `expected.json` that
+  # still parses would otherwise become the new expectation silently, and
+  # every later run would pass against it: the fixture would stop failing
+  # exactly when it stopped being right.
+  if [ -f "$dir/digests.txt" ]; then
+    if ( cd "$dir" && shasum -a 256 -c digests.txt >/dev/null 2>&1 ); then
+      ok "digests match ($(grep -c . "$dir/digests.txt") file(s))"
+    else
+      bad "$name: a digest does NOT match — db.sql or expected.json was altered"
+      ( cd "$dir" && shasum -a 256 -c digests.txt 2>&1 | grep -v ': OK$' | sed 's/^/      /' ) >&2
+    fi
+  else
+    # Absent means NOT VERIFIABLE, never broken — a fixture recorded before
+    # digests existed must still replay. Said out loud so it is not mistaken
+    # for a passing check.
+    ok "no digests.txt — integrity of db.sql/expected.json not verifiable"
+  fi
+
   if [ -f "$dir/expected.json" ]; then
     if jq -e . "$dir/expected.json" >/dev/null 2>&1; then
       n_files=$(jq '.files | length' "$dir/expected.json")
