@@ -135,9 +135,17 @@ jobs:
       # a week to rebuild would leave seven identical ones. Keyed on a label
       # used by nothing else, and deliberately NOT the cargo audit's label, so
       # the two audits never overwrite each other's issue.
+      # Issues describe the DEFAULT image only. A dispatch aimed at another tag
+      # reports in the run log and nowhere else: without this, scanning
+      # `0.10.2-test1` would file its findings into the issue that is supposed
+      # to describe `:main`, and a maintainer would rebuild the wrong thing.
+      # The close step was already guarded this way; these were not, which left
+      # the guard asymmetric — safe to close, unsafe to open.
       - name: Find an open image-audit issue
         id: existing
-        if: failure() && github.repository == 'Enoiko/enoiko'
+        if: |
+          failure() && github.repository == 'Enoiko/enoiko' &&
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -154,6 +162,7 @@ jobs:
         # having produced a number — see the same note in ci.yml.
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main' &&
           steps.existing.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,6 +173,7 @@ jobs:
       - name: Open an issue
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main' &&
           steps.existing.outputs.number == ''
         uses: peter-evans/create-issue-from-file@317443de07254248210a7c9e4ecd6633ed4822fa # v6
         with:
