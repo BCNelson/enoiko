@@ -18,22 +18,50 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Generate release notes
+      - name: Pick the comparison base for the notes
         id: notes
+        # GitHub's auto-generated notes compare against the previous RELEASE,
+        # which is wrong here: the only release is `v0.10.2-test1`, a pipeline
+        # test, so a stable v0.11.0 would publish a changelog starting at a
+        # prerelease and omit everything between v0.10.1 and it.
+        #
+        # So the base is chosen explicitly:
+        #   - a STABLE release compares against the previous STABLE tag, which
+        #     is what a reader of the changelog expects — "what changed since
+        #     the last version I could have installed";
+        #   - a PRERELEASE compares against the previous tag of any kind, so
+        #     `v1.0.0-rc2` reports only what moved since `-rc1`.
+        #
+        # A hyphen marks a prerelease, the same test `prerelease:` and
+        # `make_latest:` below use and the same one the Docker side applies.
+        #
+        # This replaces a step that computed a `range` output nothing
+        # consumed: the release was created with `generate_release_notes: true`
+        # and GitHub's own base, so the computation had no effect at all.
         run: |
-          # Get previous tag (if any)
-          PREV_TAG=$(git tag --sort=-creatordate | head -2 | tail -1 || echo "")
-          if [ -n "$PREV_TAG" ] && [ "$PREV_TAG" != "${{ github.ref_name }}" ]; then
-            RANGE="${PREV_TAG}..${{ github.ref_name }}"
+          current="${{ github.ref_name }}"
+          case "$current" in
+            *-*) pattern='.' ;;   # prerelease: any previous tag
+            *)   pattern='^[^-]*$' ;;  # stable: previous tag WITHOUT a hyphen
+          esac
+          base=$(git tag --sort=-v:refname \
+                 | grep -E "$pattern" \
+                 | grep -vxF "$current" \
+                 | head -1)
+          if [ -z "$base" ]; then
+            echo "no previous tag — letting GitHub choose the base"
           else
-            RANGE="${{ github.ref_name }}"
+            echo "comparing $current against $base"
           fi
-          echo "range=${RANGE}" >> "$GITHUB_OUTPUT"
+          echo "base=${base}" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          # Empty when no previous tag exists, which the action treats as
+          # "choose automatically" — the same behaviour as omitting it.
+          previous_tag: ${{ steps.notes.outputs.base }}
           # A PRERELEASE must not become the repository's headline release.
           #
           # `make_latest: true` was hardcoded, and no `prerelease` key was
