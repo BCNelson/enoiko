@@ -79,7 +79,28 @@ So a proposal needs three things, and the first is the one usually missing:
    a migration should extend that coverage first, so the suite can tell you
    what the move broke rather than a user telling you weeks later.
 
-Meet those and it is a conversation. Skip them and the answer is no — not
+Four couplings have to survive the move, and each one fails quietly rather
+than loudly:
+
+- **the hash-based CSP.** `svelte.config.js` computes `themeInitHash` from the
+  inline `<script id="theme-init">` in the shell and puts it in `script-src`.
+  That policy is the fix for the stored-XSS advisory in `SECURITY.md`; a shell
+  emitted by another framework must reproduce it, or the mitigation silently
+  stops applying and nothing fails.
+- **the service worker.** `serviceWorker.register: false` is deliberate — DPoP
+  request signing lives in a worker registered by hand. Hand that back to a
+  framework's own registration and you get two registrations or none, and the
+  symptom is intermittent auth rather than an error.
+- **the generated API client.** `src/lib/api/generated/openapi/` is produced by
+  `just gen-openapi` from the committed spec. A new framework has to keep
+  consuming it, or the spec stops being the contract and starts being
+  decoration.
+- **the static-bundle contract.** `adapter-static` emits into `../static-dist`,
+  which `Cargo.toml` embeds with `rust-embed` behind the `bundled-assets`
+  feature. Whatever replaces it must produce an equivalent tree at the same
+  path, or the single-binary story breaks.
+
+Meet all of that and it is a conversation. Skip it and the answer is no — not
 because the idea is bad, but because the risk is unmeasured.
 
 **Styling is BEM plus CSS custom properties, not Tailwind.** Every colour comes
