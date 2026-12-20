@@ -132,6 +132,7 @@ run_cli "$CHECKER_BIN" record \
   --user "$ADMIN_USER" --password "$ADMIN_PASS" \
   --subject "$(upgrade_var "$DIR" up_bob_user):$(upgrade_var "$DIR" up_bob_pass)" \
   --subject "$(upgrade_var "$DIR" up_carol_user):$(upgrade_var "$DIR" up_carol_pass)" \
+  --share-password "$(upgrade_var "$DIR" up_share_password)" \
   --fixture "$FIXTURE" \
   --recorded-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --product-version "$VERSION" \

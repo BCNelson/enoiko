@@ -314,6 +314,43 @@ HTTP 201
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 8b — A PASSWORD-PROTECTED link, on a different file so both kinds
+# exist side by side.
+#
+# The open link above proves a token still resolves. This one proves the
+# password still VERIFIES, which is a different mechanism and the one that
+# fails open: the share row can survive a migration intact while the stored
+# verifier no longer agrees with it, and the failure mode is a protected link
+# answering 200 to anyone.
+#
+# On `video_id` rather than the image so the two links cover different files —
+# keyed by `(item_type, item_id, has_password)`, two links on ONE file would
+# still be distinguishable, but a diff naming two different files reads
+# faster.
+#
+# The password is in `fixture.vars`, which documents why these credentials are
+# published on purpose. Nothing here carries an expiry, for the reason that
+# file gives: a dated row in a committed fixture becomes a failure that is not
+# a regression.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/shares
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "item_id":   "{{video_id}}",
+  "item_type": "file",
+  "password":  "{{up_share_password}}"
+}
+
+HTTP 201
+[Asserts]
+# The one assertion worth making at seed time: a password that did not take
+# would otherwise be discovered much later, as a probe recording "no password
+# required" against a share the fixture believes is protected.
+jsonpath "$.has_password" == true
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 9 — A favourite, which is per-user state a migration can drop.
 # ─────────────────────────────────────────────────────────────
 POST {{base_url}}/api/favorites/file/{{image_id}}

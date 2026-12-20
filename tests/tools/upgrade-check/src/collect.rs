@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{
     AuthzCase, BehaviouralFact, CollectionFact, ConsistencyFact, DriveFact, FileFact, FolderFact,
-    GrantFact, GroupFact, Observation, Postgres,
+    GrantFact, GroupFact, Keyed, Observation, Postgres, ShareFact,
 };
 
 pub type Fallible<T> = Result<T, String>;
@@ -154,11 +154,36 @@ impl Instance {
     /// touches no file, folder, drive or grant, so nothing the inventory
     /// observes can move because of it.
     fn mint_app_password(&self) -> Fallible<(String, String)> {
+        self.mint_app_password_scoped("upgrade-check (ephemeral)", None)
+    }
+
+    /// The same, with an explicit SCOPE ceiling.
+    ///
+    /// Scopes are fixed at MINT and cannot be widened afterwards, which is
+    /// what makes a restricted credential a usable probe at all: whatever the
+    /// account may do, the credential may not exceed what is named here. So
+    /// the admin who mints `oxicloud:files:ro` is refused the admin surface
+    /// THROUGH IT while remaining an admin everywhere else.
+    fn mint_app_password_scoped(
+        &self,
+        label: &str,
+        scopes: Option<&str>,
+    ) -> Fallible<(String, String)> {
+        let mut body = serde_json::json!({ "label": label });
+        if let Some(s) = scopes {
+            // Space- or comma-separated, per `CreateAppPasswordRequestDto`.
+            // Omitting the field is NOT the same as passing none: omitted
+            // means the DEFAULT set (files, calendar and contacts at `:rw`,
+            // plus `sharing:ro`), which is why a scope probe must always name
+            // its ceiling explicitly.
+            body["scopes"] = Value::String(s.to_string());
+        }
+
         let res = self
             .client
             .post(format!("{}/api/auth/app-passwords", self.base))
             .bearer_auth(&self.token)
-            .json(&serde_json::json!({ "label": "upgrade-check (ephemeral)" }))
+            .json(&body)
             .send()
             .map_err(|e| format!("minting an app password: {e}"))?;
 
@@ -364,6 +389,212 @@ fn collect_behavioural(inst: &Instance, files: &[FileFact]) -> Vec<BehaviouralFa
             ok: found,
         });
     }
+
+    out.extend(collect_credential_scopes(inst, probe_file));
+    out
+}
+
+/// Enumerate public links.
+///
+/// `GET /api/shares` returns the caller's own, which is all this fixture has —
+/// every share in it is the admin's, and the checker records as the admin.
+fn collect_shares(inst: &Instance) -> Fallible<Vec<ShareFact>> {
+    let Ok(listing) = inst.get_json("/api/shares") else {
+        // Absent rather than fatal, as for groups and collections: file
+        // sharing is a feature flag (`OXICLOUD_ENABLE_FILE_SHARING`), and a
+        // disabled feature is not an instance whose shares were lost.
+        return Ok(Vec::new());
+    };
+
+    // The envelope has been spelled several ways across this API; take
+    // whichever array is there rather than pinning a shape the API suite
+    // already owns.
+    let items = ["items", "shares", "data"]
+        .iter()
+        .find_map(|k| listing.get(k).and_then(Value::as_array))
+        .cloned()
+        .or_else(|| listing.as_array().cloned())
+        .unwrap_or_default();
+
+    let mut out = Vec::new();
+    for s in items {
+        let (Some(item_id), Some(token)) = (
+            s.get("item_id").and_then(Value::as_str),
+            s.get("token").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        out.push(ShareFact {
+            item_id: item_id.to_string(),
+            item_type: s
+                .get("item_type")
+                .and_then(Value::as_str)
+                .unwrap_or("file")
+                .to_string(),
+            // Absent must not read as "no password": a shape change that
+            // dropped the field would otherwise silently reclassify a
+            // protected link as open, which is the direction that matters.
+            has_password: s
+                .get("has_password")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            token: token.to_string(),
+        });
+    }
+
+    out.sort_by_key(|s| s.key());
+    Ok(out)
+}
+
+/// Resolve the recorded links, which is the half a listing cannot answer.
+///
+/// A share row can survive a migration perfectly and still not RESOLVE — the
+/// token column intact while the lookup, the expiry comparison or the password
+/// verifier no longer agrees with it. Three probes, and the protected link
+/// needs both of its halves:
+///
+///   * an open link resolves without a credential;
+///   * a protected link REFUSES without the password — the half that fails
+///     open, and the one worth the fixture;
+///   * and ACCEPTS with it, because a verifier that rejects everything passes
+///     the refusal check on its own.
+///
+/// The password comes from `fixture.vars` by way of `--share-password`, not
+/// from the recording: a secret the fixture already publishes on purpose, and
+/// the only way to test verification at all.
+fn collect_share_behaviour(
+    inst: &Instance,
+    shares: &[ShareFact],
+    share_password: Option<&str>,
+) -> Vec<BehaviouralFact> {
+    let mut out = Vec::new();
+
+    for s in shares {
+        // Anonymous on purpose: a public link that only works for someone
+        // already logged in is not a public link. `Instance`'s own client
+        // carries a bearer token, so this uses a bare one.
+        let anon = reqwest::blocking::Client::new();
+        let status = anon
+            .get(format!("{}/api/s/{}", inst.base, s.token))
+            .send()
+            .ok()
+            .map(|r| r.status());
+
+        if !s.has_password {
+            out.push(BehaviouralFact {
+                check: "share_token_resolves".to_string(),
+                detail: format!("GET /api/s/{{token}} for {}", s.item_id),
+                ok: status.is_some_and(|c| c.is_success()),
+            });
+            continue;
+        }
+
+        out.push(BehaviouralFact {
+            check: "share_password_required".to_string(),
+            detail: format!("GET /api/s/{{token}} for {} without password", s.item_id),
+            // 401 per the spec, but recorded as a verdict: what must not
+            // change is that an unauthenticated read is REFUSED. A protected
+            // link answering 200 is the failure this exists for.
+            ok: status.is_some_and(|c| !c.is_success()),
+        });
+
+        let Some(pw) = share_password else {
+            // No password supplied: record the refusal half and say nothing
+            // about verification, rather than recording a false failure.
+            continue;
+        };
+
+        let verified = anon
+            .post(format!("{}/api/s/{}/verify", inst.base, s.token))
+            .json(&serde_json::json!({ "password": pw }))
+            .send()
+            .ok()
+            .map(|r| r.status());
+
+        out.push(BehaviouralFact {
+            check: "share_password_verifies".to_string(),
+            detail: format!("POST /api/s/{{token}}/verify for {}", s.item_id),
+            ok: verified.is_some_and(|c| c.is_success()),
+        });
+    }
+
+    out
+}
+
+/// A credential's SCOPE ceiling — a different axis from a grant, and one the
+/// grant matrix cannot see.
+///
+/// AGENTS.md keeps the two apart deliberately: a GRANT answers "may this
+/// caller act on THIS resource", a SCOPE answers "may this KIND of caller
+/// reach this surface at all". An upgrade can therefore preserve every grant
+/// in `role_grants` and still widen every credential ever minted — every
+/// `AuthzCase` here would stay green while an app password handed to a DAV
+/// client silently gained the admin API.
+///
+/// Probed with an app password because scopes are fixed at MINT: the ceiling
+/// rides the credential for life, so an admin can mint one that refuses the
+/// admin surface through it while they remain an admin by session. Nothing
+/// else in this fixture can express "allowed to the account, denied to the
+/// credential".
+///
+/// The endpoint pair is taken from the published policy rather than guessed —
+/// `resources/gen/openapi.json` declares `admin:ro` on `GET /api/admin/users`
+/// and `files:ro` on `GET /api/files/{id}`, so a credential minted at
+/// `files:ro` must be refused the first and allowed the second. BOTH halves
+/// matter: a ceiling that refuses everything passes the refusal check on its
+/// own, which is the same trap `tests/api/external_users.hurl` pins against.
+///
+/// Recorded as a verdict rather than a status on purpose. Anti-enumeration
+/// does not apply on this axis — a scope denial names no resource, so
+/// 401-versus-403 leaks nothing and pinning it belongs to the API suite. What
+/// must not change is WHETHER the ceiling holds.
+fn collect_credential_scopes(
+    inst: &Instance,
+    probe_file: Option<&FileFact>,
+) -> Vec<BehaviouralFact> {
+    let mut out = Vec::new();
+
+    let Some(f) = probe_file else {
+        return out;
+    };
+
+    // `files:ro` alone: no admin, and deliberately not the default set.
+    let Ok((user, pass)) =
+        inst.mint_app_password_scoped("upgrade-check scope probe", Some("oxicloud:files:ro"))
+    else {
+        // Absent rather than fatal, matching groups and collections: an
+        // instance that cannot mint app passwords is a different failure, and
+        // the DAV probes in this same walk already report it.
+        return out;
+    };
+
+    let basic = |path: &str| -> Option<reqwest::StatusCode> {
+        inst.client
+            .get(format!("{}{}", inst.base, path))
+            .basic_auth(&user, Some(&pass))
+            .send()
+            .ok()
+            .map(|r| r.status())
+    };
+
+    // The ceiling HOLDS: admin is refused even though the minting account is
+    // an admin.
+    let admin = basic("/api/admin/users");
+    out.push(BehaviouralFact {
+        check: "scope_ceiling_refuses_admin".to_string(),
+        detail: "app password at files:ro -> GET /api/admin/users".to_string(),
+        ok: admin.is_some_and(|s| !s.is_success()),
+    });
+
+    // The ceiling is not simply a wall: what it DOES name still works. Without
+    // this half, a credential that authenticated against nothing at all would
+    // look perfectly correct.
+    let files = basic(&format!("/api/files/{}", f.id));
+    out.push(BehaviouralFact {
+        check: "scope_ceiling_allows_files".to_string(),
+        detail: "app password at files:ro -> GET /api/files/{id}".to_string(),
+        ok: files.is_some_and(|s| s.is_success()),
+    });
 
     out
 }
@@ -741,6 +972,13 @@ pub struct Provenance {
     /// resource. The fixture seeds these accounts; without them the grants in
     /// it are rows nothing checks.
     pub subjects: Vec<(String, String)>,
+    /// The password on the fixture's protected link, from `fixture.vars`.
+    ///
+    /// `None` records the refusal half only. That is a real degradation rather
+    /// than a failure — an older fixture has no protected share to verify —
+    /// but it must not be mistaken for the verifier working: a missing check
+    /// is recorded as absent, never as green.
+    pub share_password: Option<String>,
 }
 
 /// Walk the instance: every drive, every folder beneath it, every file in
@@ -816,7 +1054,17 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
     let grants = collect_grants(inst, &drives, &folders, &files, &collections)?;
     let authz = collect_authz(&inst.base, &prov.subjects, &folders, &files, &collections)?;
 
-    let behavioural = collect_behavioural(inst, &files);
+    // Shares before the behavioural probes, which resolve the tokens recorded
+    // here. Resolving a token increments `access_count`, which is exactly why
+    // that column is not among the recorded fields.
+    let shares = collect_shares(inst)?;
+
+    let mut behavioural = collect_behavioural(inst, &files);
+    behavioural.extend(collect_share_behaviour(
+        inst,
+        &shares,
+        prov.share_password.as_deref(),
+    ));
 
     let consistency = inst.consistency()?;
 
@@ -833,6 +1081,7 @@ pub fn collect(inst: &Instance, prov: Provenance) -> Fallible<Observation> {
         groups,
         collections,
         grants,
+        shares,
         authz,
         behavioural,
         informational: Vec::new(),

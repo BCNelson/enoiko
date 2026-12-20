@@ -46,6 +46,11 @@ pub struct Observation {
     #[serde(default)]
     pub grants: Vec<GrantFact>,
 
+    /// Public links. Empty in a fixture recorded before this field existed —
+    /// "not verifiable", never "no shares".
+    #[serde(default)]
+    pub shares: Vec<ShareFact>,
+
     /// Phases 2 and 4. Present and empty rather than absent, so a fixture
     /// recorded today parses against a checker that has grown them.
     #[serde(default)]
@@ -174,6 +179,39 @@ pub struct CollectionFact {
     /// spelling, so it matches what a grant reports.
     pub kind: String,
     pub name: String,
+}
+
+/// A public link, as `GET /api/shares` reports it.
+///
+/// Until now the seed created one "so `storage.shares` is populated" and
+/// NOTHING read it back, so a migration could have dropped every share row
+/// with the suite still green. A public link is also the one grant-like thing
+/// that survives independently of `role_grants`: it is a token, not a subject,
+/// so none of the `AuthzCase` probes reach it.
+///
+/// `token` is compared as a FIELD rather than used as the key, deliberately. A
+/// migration that regenerates tokens breaks every link an operator has ever
+/// pasted into an email, while leaving the share rows perfectly intact — keyed
+/// by token that reads as "one share vanished, another appeared", which is
+/// exactly the wrong story. Keyed by what the share is ABOUT, it reads as
+/// "this share's token changed".
+///
+/// `access_count` and `download_count` are deliberately NOT recorded. The
+/// checker resolves these tokens as part of its own behavioural probes, so
+/// pinning either would make the fixture invalidate itself on every run — the
+/// counter would differ from the recording simply because the check ran.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareFact {
+    /// What is shared. Stable across an upgrade, so it keys the row.
+    pub item_id: String,
+    pub item_type: String,
+    /// Whether a password is required. Part of the key: the fixture holds one
+    /// protected and one open link on purpose, and they must not be confused
+    /// for each other if one of them disappears.
+    pub has_password: bool,
+    /// The token itself, so a replay can resolve the link without guessing,
+    /// and so a regenerated token is visible as a change.
+    pub token: String,
 }
 
 /// A grant row, as the API reports it.
@@ -370,6 +408,34 @@ impl Keyed for CollectionFact {
     }
 }
 
+impl Keyed for ShareFact {
+    fn key(&self) -> String {
+        // Not the token — see the type's doc. A regenerated token must read as
+        // a changed field on a surviving share, not as a swap of two.
+        format!(
+            "{}:{}|{}",
+            self.item_type,
+            self.item_id,
+            if self.has_password { "pw" } else { "open" }
+        )
+    }
+    fn subject(&self) -> String {
+        format!(
+            "{} share of {} ({})",
+            if self.has_password {
+                "password-protected"
+            } else {
+                "public"
+            },
+            self.item_id,
+            self.item_type
+        )
+    }
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        vec![("token", self.token.clone())]
+    }
+}
+
 impl Keyed for GrantFact {
     /// Exactly the row's identity: `storage.role_grants` is UNIQUE on
     /// (subject_type, subject_id, resource_type, resource_id), so one grant
@@ -504,6 +570,9 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
         Tier::Strict,
     ));
     out.extend(diff_keyed(&before.grants, &after.grants, Tier::Authz));
+    // Authz tier, not Strict: a public link IS an access path, and a token
+    // that changed is a link an operator already sent that now 404s.
+    out.extend(diff_keyed(&before.shares, &after.shares, Tier::Authz));
     out.extend(diff_keyed(
         &before.behavioural,
         &after.behavioural,
@@ -679,6 +748,72 @@ mod tests {
         let a = vec![file("1", "/a.txt", "ff")];
         let b = vec![file("1", "/a.txt", "ff")];
         assert!(diff_keyed(&a, &b, Tier::Strict).is_empty());
+    }
+
+    fn share(item: &str, pw: bool, token: &str) -> ShareFact {
+        ShareFact {
+            item_id: item.to_string(),
+            item_type: "file".to_string(),
+            has_password: pw,
+            token: token.to_string(),
+        }
+    }
+
+    /// A regenerated token must read as a CHANGED SHARE, not as one share
+    /// vanishing and a different one appearing.
+    ///
+    /// This is why `ShareFact` is keyed by what it shares rather than by its
+    /// token. A migration that rebuilds the token column breaks every link an
+    /// operator has ever pasted into an email while leaving the rows intact —
+    /// and keyed by token, that story arrives as "a share disappeared" next to
+    /// "an unrelated share appeared", which reads like two faults and points
+    /// at neither.
+    #[test]
+    fn a_regenerated_token_is_a_changed_share() {
+        let before = vec![share("f1", false, "tok-original")];
+        let after = vec![share("f1", false, "tok-rebuilt")];
+        let d = diff_keyed(&before, &after, Tier::Authz);
+        assert_eq!(d.len(), 1, "expected exactly one difference: {d:?}");
+        match &d[0].kind {
+            Kind::Changed {
+                field,
+                before,
+                after,
+            } => {
+                assert_eq!(field, "token");
+                assert_eq!(before, "tok-original");
+                assert_eq!(after, "tok-rebuilt");
+            }
+            other => panic!("expected the token to read as CHANGED, got {other:?}"),
+        }
+    }
+
+    /// A protected link losing its password is a share that still EXISTS and
+    /// has quietly become public — the direction that leaks.
+    ///
+    /// `has_password` is part of the key, so this surfaces as a disappearance
+    /// plus an appearance rather than a field change. That is the right shape
+    /// here and the wrong one for the token: an open link and a protected link
+    /// over the same file are genuinely different access paths, not one path
+    /// with a changed attribute.
+    #[test]
+    fn a_protected_share_becoming_open_is_not_silent() {
+        let before = vec![share("f1", true, "tok")];
+        let after = vec![share("f1", false, "tok")];
+        let d = diff_keyed(&before, &after, Tier::Authz);
+        assert_eq!(
+            d.len(),
+            2,
+            "expected a disappearance and an appearance: {d:?}"
+        );
+        assert!(
+            d.iter()
+                .any(|x| x.kind == Kind::Disappeared && x.subject.contains("password-protected"))
+        );
+        assert!(
+            d.iter()
+                .any(|x| x.kind == Kind::Appeared && x.subject.contains("public"))
+        );
     }
 
     /// The direction that means data loss. A positive-only suite — one that
@@ -1049,6 +1184,7 @@ mod tests {
             groups: vec![],
             collections: vec![],
             grants: vec![],
+            shares: vec![],
             authz: vec![],
             behavioural: vec![],
             informational: vec![],

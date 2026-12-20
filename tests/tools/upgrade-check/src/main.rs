@@ -98,6 +98,9 @@ struct Opts {
     /// `user:password`, repeatable — the subjects whose read access is probed
     /// against every resource.
     subjects: Vec<(String, String)>,
+    /// The password on the fixture's protected link. Absent records the
+    /// refusal half only, never a green verification.
+    share_password: Option<String>,
 }
 
 fn parse(args: &[String]) -> Result<Opts, String> {
@@ -143,6 +146,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 }
                 o.subjects.push((u.to_string(), p.to_string()));
             }
+            "--share-password" => o.share_password = Some(value()?),
             "--postgres-major" => {
                 o.postgres_major = Some(
                     value()?
@@ -174,6 +178,7 @@ fn provenance(o: &Opts) -> Provenance {
             major: o.postgres_major,
         },
         subjects: o.subjects.clone(),
+        share_password: o.share_password.clone(),
     }
 }
 

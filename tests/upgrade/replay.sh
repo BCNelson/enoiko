@@ -185,6 +185,13 @@ SUBJECTS=(
   --subject "$(upgrade_var "$DIR" up_carol_user):$(upgrade_var "$DIR" up_carol_pass)"
 )
 
+# The protected link's password, so a replay can test VERIFICATION and not
+# only refusal. An older fixture does not declare one; the checker then records
+# the refusal half alone rather than a green verification it did not perform.
+SHARE_PW=()
+_share_pw="$(upgrade_var "$DIR" up_share_password)"
+[ -n "$_share_pw" ] && SHARE_PW=(--share-password "$_share_pw")
+
 # ── re-record, instead of verifying ──
 #
 # The fixture's `db.sql` and `storage/` are generated ONCE — their value is
@@ -202,6 +209,8 @@ if [ -n "${UPGRADE_RERECORD:-}" ]; then
     --base-url "$SRV_BASE_URL" \
     --user "$ADMIN_USER" --password "$ADMIN_PASS" \
     "${SUBJECTS[@]}" \
+  "${SHARE_PW[@]}" \
+    "${SHARE_PW[@]}" \
     --fixture "$FIXTURE" \
     --recorded-at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --product-version "$(git describe --tags --always 2>/dev/null || echo unknown)" \
@@ -228,6 +237,7 @@ run_cli "$CHECKER_BIN" verify \
   --base-url "$SRV_BASE_URL" \
   --user "$ADMIN_USER" --password "$ADMIN_PASS" \
   "${SUBJECTS[@]}" \
+  "${SHARE_PW[@]}" \
   --expect "$DIR/expected.json" \
   --product-version "$(git describe --tags --always --dirty 2>/dev/null || echo unknown)" \
   --migration-head "$(upgrade_migration_head "$TARGET_URL")" \
