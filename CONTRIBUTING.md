@@ -84,6 +84,19 @@ is a discussion. For anything structural, open an issue or a note under
 reviewers to answer scope *first*, and hearing "this is out of scope" after a
 thousand lines is a waste of your evening and ours.
 
+**Prioritisation: votes inform, they do not decide.** A 👍 reaction on an issue
+is the vote — `+1` comments are noise and make the thread harder to read. The
+ranked list is
+[open enhancements by reaction](https://github.com/Enoiko/enoiko/issues?q=is%3Aopen+label%3Aenhancement+sort%3Areactions-%2B1-desc).
+
+Votes decide the ORDER of things that belong, not WHETHER they belong —
+[VISION.md](VISION.md) decides that, and
+[GOVERNANCE.md](GOVERNANCE.md) asks reviewers to settle scope first. Two
+consequences, stated here so they are not a surprise later: a popular request
+can still be declined as out of scope, and an unpopular one can still be built
+because it serves the ~10k-user target that today's voters do not yet
+represent.
+
 **The working language is English** — issues, pull requests, commit messages
 and chat. Several of us share other languages; using one in a thread quietly
 excludes everybody else from a decision they cannot read.
