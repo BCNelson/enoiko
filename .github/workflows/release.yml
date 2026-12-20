@@ -55,6 +55,46 @@ jobs:
           fi
           echo "base=${base}" >> "$GITHUB_OUTPUT"
 
+      - name: Collect the hand-written introduction, if any
+        id: intro
+        # Auto-generated notes list PULL REQUESTS. They cannot say why a
+        # release matters, and for this repo they cannot mention the ~600
+        # upstream OxiCloud cherry-picks in the range at all, because those
+        # arrived as commits rather than PRs. So prose is prepended, from
+        # whichever of two sources exists:
+        #
+        #   1. `docs/releases/<tag>.md` — committed, so it can be reviewed in
+        #      the PR that prepares the release;
+        #   2. the ANNOTATED TAG's own message — lighter, authored at
+        #      `git tag -a` time, nothing extra to commit.
+        #
+        # The tag message is read ONLY from a genuinely annotated tag.
+        # `%(contents)` on a LIGHTWEIGHT tag falls back to the tagged commit's
+        # own message, so without the `cat-file -t` guard a release tagged with
+        # a plain `git tag` would publish "Merge pull request #810 from ..." as
+        # its introduction. `v0.10.0` and `v0.10.1` are both lightweight, so
+        # this is the repo's normal case, not an edge one.
+        run: |
+          tag="${{ github.ref_name }}"
+          file="docs/releases/${tag}.md"
+          if [ -f "$file" ]; then
+            echo "intro from $file"
+            cp "$file" intro.md
+          elif [ "$(git cat-file -t "$tag" 2>/dev/null)" = "tag" ]; then
+            git tag -l --format='%(contents)' "$tag" > intro.md
+            echo "intro from the annotated tag message"
+          else
+            : > intro.md
+            echo "lightweight tag and no $file — publishing the generated notes alone"
+          fi
+          # `body_path` on an empty file would publish an empty heading block,
+          # so the next step is told whether to pass it at all.
+          if [ -s intro.md ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -62,6 +102,10 @@ jobs:
           # Empty when no previous tag exists, which the action treats as
           # "choose automatically" — the same behaviour as omitting it.
           previous_tag: ${{ steps.notes.outputs.base }}
+          # Prepended ABOVE "What's Changed" — the action documents `body` as
+          # pre-pended when `generate_release_notes` is on. Omitted entirely
+          # when there is no intro, so no empty block is published.
+          body_path: ${{ steps.intro.outputs.present == 'true' && 'intro.md' || '' }}
           # A PRERELEASE must not become the repository's headline release.
           #
           # `make_latest: true` was hardcoded, and no `prerelease` key was
