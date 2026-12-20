@@ -57,6 +57,12 @@ backup_seed_scenario() {
   bash "$COMMON/spawn-db.sh" >/dev/null 2>&1 || {
     echo "[backup] spawn-db failed" >&2; return 1
   }
+  # Before anything is seeded: every caller of this function goes on to run
+  # `backup create`, which shells out to pg_dump, and a client older than the
+  # server aborts rather than dumping. Checked here so the message names the
+  # mismatch instead of arriving as "pg_dump exited with exit status: 1" after
+  # a seed and a boot.
+  srv_guard_pg_dump || return 1
   backup_boot "$storage" "$DATABASE_URL" "$log" || return 1
   backup_hurl "$HERE/tempbook1.hurl" || {
     echo "[backup] seeding failed" >&2; return 1

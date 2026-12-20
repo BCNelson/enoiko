@@ -1397,10 +1397,13 @@ jobs:
   # fixture whose whole purpose is to be exercised on every change guards
   # nothing if nothing exercises it.
   #
-  # Neither pins `ubuntu-22.04`: that pin exists for Orange-OpenSource's
-  # prebuilt hurl `.deb` and its libxml2 ABI. The upgrade suite needs no hurl
-  # at run time (only `capture.sh` does, and capture is not a CI step); the
-  # backup suite does, so it installs it the same way `api-test` does.
+  # The `ubuntu-22.04` pin on the backup job exists for Orange-OpenSource's
+  # prebuilt hurl `.deb` and its libxml2 ABI, so it stays — and it is why that
+  # job has to fetch a Postgres 18 client from PGDG: 22.04 ships the 14 client,
+  # and pg_dump refuses to dump a newer server. The upgrade suite needs no hurl
+  # at run time (only `capture.sh` does, and capture is not a CI step) and no
+  # pg_dump either, since `replay.sh` LOADS a dump with `psql`, which has no
+  # such version rule.
 
   backup-test:
     name: Backup & restore chain
@@ -1428,6 +1431,23 @@ jobs:
             | jq -r "map(select(.tag_name | startswith(\"${HURL_MAJOR}.\"))) | first | .tag_name")
           curl -fLO "https://github.com/Orange-OpenSource/hurl/releases/download/${HURL_VERSION}/hurl_${HURL_VERSION}_amd64.deb"
           sudo apt-get install -y "./hurl_${HURL_VERSION}_amd64.deb" b3sum
+
+      # `spawn-db.sh` runs postgres:18.2-alpine, and pg_dump REFUSES to dump a
+      # server newer than itself: "server version: 18.2; pg_dump version:
+      # 14.25 — aborting because of server version mismatch". ubuntu-22.04
+      # ships the 14 client and that pin is not removable here (it exists for
+      # hurl's prebuilt `.deb`), so the client comes from PGDG instead.
+      #
+      # On PATH via $GITHUB_PATH rather than by absolute path, because
+      # `BackupService` invokes a BARE `pg_dump` (`Command::new("pg_dump")`).
+      # Prepending the versioned directory also settles which one wins:
+      # Debian's `pg_wrapper` otherwise resolves `pg_dump` through the default
+      # cluster's version, which is not necessarily the newest installed.
+      - name: Install the Postgres 18 client
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+          echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
 
       - name: Run the backup suite
         run: bash tests/backup/run.sh

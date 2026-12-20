@@ -125,6 +125,72 @@ EOF
   return 0
 }
 
+# `pg_dump` must be at least as new as the server it dumps.
+#
+# Postgres enforces this absolutely: pg_dump refuses a server newer than
+# itself and says so, rather than producing a partial dump. The failure is
+# therefore safe — but it arrives in the MIDDLE of a chain, as
+# "backup failed: Internal Error: pg_dump exited with exit status: 1", by which
+# point a database has been seeded and a server booted for nothing.
+#
+# Not hypothetical: `docker-compose.test.yml` runs postgres:18.2-alpine while
+# ubuntu-22.04 ships the 14 client, so CI failed exactly this way. The same
+# mismatch is waiting for anyone whose distro client is older than the test
+# container, which is most of them.
+#
+# Checked against the SERVER rather than against a pinned number, so bumping
+# the compose image cannot leave a stale expectation behind.
+srv_guard_pg_dump() {
+  local url="${DATABASE_URL:?srv_guard_pg_dump needs a guarded DATABASE_URL}"
+
+  command -v pg_dump >/dev/null 2>&1 || {
+    echo "[$SRV_LOG_TAG] pg_dump is not on PATH." >&2
+    return 1
+  }
+
+  local server_num
+  server_num="$(psql "$url" -tAc 'SHOW server_version_num' 2>/dev/null | tr -d '[:space:]')"
+  if [ -z "$server_num" ]; then
+    # Not fatal: the caller may be about to create the database this URL
+    # names. A version that cannot be read is not a version that disagrees.
+    echo "[$SRV_LOG_TAG] could not read server_version_num — skipping the pg_dump check" >&2
+    return 0
+  fi
+  local server_major=$(( server_num / 10000 ))
+
+  # `pg_dump (PostgreSQL) 18.2 (Ubuntu …)` → 18
+  local dump_major
+  dump_major="$(pg_dump --version 2>/dev/null | sed -E 's/.*PostgreSQL\) ([0-9]+).*/\1/')"
+  case "$dump_major" in
+    '' | *[!0-9]*)
+      echo "[$SRV_LOG_TAG] could not parse pg_dump --version — skipping the check" >&2
+      return 0
+      ;;
+  esac
+
+  if [ "$dump_major" -lt "$server_major" ]; then
+    cat >&2 <<EOF
+[$SRV_LOG_TAG] pg_dump $dump_major cannot dump a PostgreSQL $server_major server.
+
+  pg_dump refuses to dump a server newer than itself, so this would fail
+  mid-chain after seeding a database and booting a server for nothing.
+
+  The test container is postgres:18.2 (tests/common/docker-compose.test.yml).
+  Install a matching client and put it FIRST on PATH — the backup CLI invokes
+  a bare \`pg_dump\`, so PATH order is what decides:
+
+      sudo apt-get install -y postgresql-client-$server_major
+      export PATH=/usr/lib/postgresql/$server_major/bin:\$PATH
+
+  macOS, with Homebrew:
+      brew install postgresql@$server_major
+      export PATH="\$(brew --prefix postgresql@$server_major)/bin:\$PATH"
+EOF
+    return 1
+  fi
+  return 0
+}
+
 # Make sure a database is REACHABLE, provisioning one only if it is not.
 #
 # `spawn-db.sh` begins with `down -v`, so calling it unconditionally destroys

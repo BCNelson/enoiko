@@ -147,6 +147,53 @@ db_refuses "a database that is not a test one" "postgres://u:p@localhost:5433/pr
 db_accepts "a name that merely contains the discriminator" \
   "postgres://u:p@localhost:5433/notoxicloud_testish_prod"
 
+
+# ─────────────────────────────────────────────────────────────
+# The pg_dump VERSION guard
+# ─────────────────────────────────────────────────────────────
+# pg_dump refuses to dump a server newer than itself. CI hit this exactly:
+# `docker-compose.test.yml` runs postgres:18.2-alpine while ubuntu-22.04 ships
+# the 14 client, so the chain died with "server version: 18.2; pg_dump
+# version: 14.25" AFTER seeding a database and booting a server.
+#
+# BOTH tools are stubbed, so these cases need no database and this scenario
+# keeps its "no DB required" contract. The real versions on the machine are
+# irrelevant to the comparison being tested — and on a developer box they are
+# usually matched, which is why the mismatch only ever showed up in CI.
+
+pgdump_case() {
+  local label="$1" server="$2" client="$3" want="$4"
+  local stubs
+  stubs="$(mktemp -d /tmp/enoiko-guardtest-pg.XXXXXX)"
+  printf '#!/usr/bin/env bash\necho %s\n' "$server" > "$stubs/psql"
+  printf '#!/usr/bin/env bash\necho "pg_dump (PostgreSQL) %s"\n' "$client" > "$stubs/pg_dump"
+  chmod +x "$stubs/psql" "$stubs/pg_dump"
+
+  local got=accept
+  ( PATH="$stubs:$PATH" DATABASE_URL="postgres://u:p@localhost:5433/oxicloud_test" \
+      srv_guard_pg_dump >/dev/null 2>&1 ) || got=refuse
+
+  if [ "$got" = "$want" ]; then
+    LOG+="  $want: $label"$'\n'
+  else
+    LOG+="  WRONG ($got, wanted $want): $label"$'\n'
+    fail=1
+  fi
+  rm -rf "$stubs"
+}
+
+LOG+="  — pg_dump versus the server it must dump —"$'\n'
+# THE regression, with CI's exact numbers.
+pgdump_case "client 14 against an 18 server" 180002 "14.25 (Ubuntu 14.25-1.pgdg22.04+1)" refuse
+pgdump_case "client 18 against an 18 server" 180002 "18.4 (Homebrew)" accept
+# Newer is explicitly fine: only OLDER is refused by Postgres, so only older
+# may be refused here. Getting this backwards would block every developer who
+# keeps a current client against the pinned test container.
+pgdump_case "client 19 against an 18 server" 180002 "19.0" accept
+# A version string this cannot parse must DEGRADE, not block: refusing on an
+# unreadable version turns an unfamiliar build of pg_dump into a hard stop.
+pgdump_case "an unparseable client version" 180002 "not-a-version" accept
+
 if [ "$fail" -ne 0 ]; then
   echo "GUARD HAS HOLES — every case, so the direction of the drift is visible:"
   printf '%s' "$LOG"
