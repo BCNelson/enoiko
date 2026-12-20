@@ -94,7 +94,7 @@ fn request_field_input(field: &str) -> Option<RuleInput> {
 // ─── Keys, overrides, status ─────────────────────────────────────────────
 
 /// `<feed>/<id>@<revision>`. The audit `reason` on a match.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, utoipa::ToSchema)]
 pub struct RuleKey {
     pub feed: String,
     pub id: String,
@@ -114,7 +114,7 @@ impl fmt::Display for RuleKey {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OverrideState {
     Disabled,
@@ -130,7 +130,7 @@ pub struct RuleOverride {
 }
 
 /// Per-rule outcome of a load, kept for the admin panel and startup log.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RuleStatus {
     /// Evaluated on every request in this mode.
@@ -152,11 +152,13 @@ pub enum RuleStatus {
     CompileError { error: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct RuleReport {
     pub key: RuleKey,
     pub title: String,
     pub affects: String,
+    /// As the bundle wrote them: `{"cve": "…"}`, `{"ghsa": "…"}`, a URL.
+    #[schema(value_type = Vec<Object>)]
     pub references: Vec<serde_json::Value>,
     pub declared_mode: RuleMode,
     #[serde(flatten)]
@@ -510,6 +512,29 @@ impl ActiveRuleSet {
         self.rules.len()
     }
 
+    /// The lowest release that retires every rule this set evaluates —
+    /// what the admin banner tells the operator to upgrade to. `None` when
+    /// nothing is active, or when an active rule's `affects` has no
+    /// exclusive upper bound (see [`super::version::upgrade_target`]).
+    pub fn upgrade_target(&self) -> Option<String> {
+        let ranges: Vec<_> = self
+            .feeds
+            .iter()
+            .flat_map(|(_, _, reports)| reports)
+            .filter(|r| {
+                matches!(
+                    r.status,
+                    RuleStatus::Active { .. } | RuleStatus::NeedsReview { .. }
+                )
+            })
+            .filter_map(|r| parse_affects(&r.affects).ok())
+            .collect();
+        if ranges.is_empty() {
+            return None;
+        }
+        super::version::upgrade_target(&ranges).map(|v| v.to_string())
+    }
+
     pub fn rules(&self) -> &[CompiledRule] {
         &self.rules
     }
@@ -790,6 +815,30 @@ mod tests {
                 "{uri}"
             );
         }
+    }
+
+    /// The banner names one version to upgrade to. A disabled rule no
+    /// longer protects anything, so its range must not push the target up.
+    #[test]
+    fn upgrade_target_counts_only_rules_being_enforced() {
+        let mut a = rule("A", &[RuleInput::Method], r#"request.method == "PUT""#);
+        a.affects = ">=0.1.0, <1.2.0".into();
+        let mut b = rule("B", &[RuleInput::Method], r#"request.method == "MOVE""#);
+        b.affects = ">=0.1.0, <1.5.0".into();
+        let both = set(vec![a.clone(), b.clone()]);
+        assert_eq!(both.upgrade_target().as_deref(), Some("1.5.0"));
+
+        let overrides = HashMap::from([(
+            "B".to_string(),
+            RuleOverride {
+                revision: 1,
+                state: OverrideState::Disabled,
+            },
+        )]);
+        let compiled = compile_bundle(&bundle(vec![a, b]), &release("1.0.0"), &overrides).unwrap();
+        let only_a = ActiveRuleSet::from_bundles(vec![compiled]);
+        assert_eq!(only_a.upgrade_target().as_deref(), Some("1.2.0"));
+        assert_eq!(ActiveRuleSet::empty().upgrade_target(), None);
     }
 
     #[test]

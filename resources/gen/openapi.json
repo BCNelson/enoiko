@@ -3245,7 +3245,14 @@
         "operationId": "get_security_rules",
         "responses": {
           "200": {
-            "description": "Feeds, active rules, overrides"
+            "description": "Feeds, active rules, overrides",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecurityRulesStatus"
+                }
+              }
+            }
           },
           "401": {
             "description": "Authentication required"
@@ -3414,7 +3421,14 @@
         },
         "responses": {
           "200": {
-            "description": "Bundle verified; `applied` is false if it was already current"
+            "description": "Bundle verified; `applied` is false if it was already current",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadBundleResponse"
+                }
+              }
+            }
           },
           "400": {
             "description": "Bundle rejected (bad signature, serial regression, …)"
@@ -20721,6 +20735,7 @@
           "storage_cache_recommended",
           "opaque_migration_recommended",
           "geoip_database_stale",
+          "security_rules_active",
           "notification_sink_missing",
           "content_cache",
           "thumbnail_cache"
@@ -20800,6 +20815,18 @@
           },
           "registration_enabled": {
             "type": "boolean"
+          },
+          "security_rules_active": {
+            "type": "integer",
+            "description": "Emergency security rules the request filter is enforcing right now,\nin block or log mode. `0` is the normal state; anything else means\nthis build has a known vulnerability that an upgrade fixes, and\ndrives the admin-only \"emergency rules active\" banner. Disabled\nrules are not counted: they no longer protect anything.\n\nAdmin-only on purpose, never an ops banner: those reach every\nsession, share visitors included, and \"this instance is unpatched\"\nis a map for an attacker.",
+            "minimum": 0
+          },
+          "security_rules_upgrade_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The lowest release that retires every active rule — the highest\nexclusive upper bound among their `affects` ranges. `null` when no\nrule is active, or when one has no such bound, so no single\nversion can be named."
           },
           "server_version": {
             "type": "string"
@@ -21879,6 +21906,103 @@
           "magic_link",
           "ocm",
           "oidc"
+        ]
+      },
+      "FeedError": {
+        "type": "object",
+        "required": [
+          "reason",
+          "message",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "FeedHealth": {
+        "type": "object",
+        "properties": {
+          "last_error": {
+            "$ref": "#/components/schemas/FeedError",
+            "description": "Absent once a check succeeds again."
+          },
+          "last_success_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "FeedStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/FeedHealth"
+          },
+          {
+            "type": "object",
+            "required": [
+              "name",
+              "url",
+              "key_fingerprints",
+              "stale",
+              "rules"
+            ],
+            "properties": {
+              "accepted_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              },
+              "issued_at": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "key_fingerprints": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "name": {
+                "type": "string"
+              },
+              "rules": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/RuleReport"
+                }
+              },
+              "serial": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "minimum": 0
+              },
+              "stale": {
+                "type": "boolean"
+              },
+              "url": {
+                "type": "string"
+              }
+            }
+          }
         ]
       },
       "FileChangeItemDto": {
@@ -24135,6 +24259,13 @@
           }
         }
       },
+      "OverrideState": {
+        "type": "string",
+        "enum": [
+          "disabled",
+          "log"
+        ]
+      },
       "OverrideStateDto": {
         "type": "string",
         "enum": [
@@ -25207,6 +25338,190 @@
           "owner"
         ]
       },
+      "RuleKey": {
+        "type": "object",
+        "description": "`<feed>/<id>@<revision>`. The audit `reason` on a match.",
+        "required": [
+          "feed",
+          "id",
+          "revision"
+        ],
+        "properties": {
+          "feed": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "RuleMode": {
+        "type": "string",
+        "enum": [
+          "block",
+          "log"
+        ]
+      },
+      "RuleReport": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RuleStatus"
+          },
+          {
+            "type": "object",
+            "required": [
+              "key",
+              "title",
+              "affects",
+              "references",
+              "declared_mode"
+            ],
+            "properties": {
+              "affects": {
+                "type": "string"
+              },
+              "declared_mode": {
+                "$ref": "#/components/schemas/RuleMode"
+              },
+              "key": {
+                "$ref": "#/components/schemas/RuleKey"
+              },
+              "references": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                },
+                "description": "As the bundle wrote them: `{\"cve\": \"…\"}`, `{\"ghsa\": \"…\"}`, a URL."
+              },
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "RuleStatus": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Evaluated on every request in this mode.",
+            "required": [
+              "mode",
+              "status"
+            ],
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/RuleMode"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "active"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Disabled by an admin override for this revision.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "disabled"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An override names an older revision. The new revision is enforced\nuntil an admin reviews it — leaving a fixed rule off silently is\nthe worse failure.",
+            "required": [
+              "mode",
+              "override_revision",
+              "status"
+            ],
+            "properties": {
+              "mode": {
+                "$ref": "#/components/schemas/RuleMode"
+              },
+              "override_revision": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "needs_review"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "This instance's version is outside `affects`.",
+            "required": [
+              "status"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": [
+                  "not_affected"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The rule needs an engine feature this build doesn't have.",
+            "required": [
+              "reason",
+              "status"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "unsupported"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The rule failed to compile; the rest of the bundle still loads.",
+            "required": [
+              "error",
+              "status"
+            ],
+            "properties": {
+              "error": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string",
+                "enum": [
+                  "compile_error"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "Per-rule outcome of a load, kept for the admin panel and startup log."
+      },
       "RunStatus": {
         "type": "string",
         "description": "Mirror of the `TEXT` values allowed in `jobs.recoverable_runs.status`.\n\nTerminal set = `{Completed, Failed, Cancelled}`. Non-terminal set\n(the one the exclusivity partial unique index scopes) =\n`{Running, Paused, CancelRequested}`.\n\n`CancelRequested` IS non-terminal — the run is still shutting down.\nA second trigger arriving during cancel MUST NOT spawn a parallel\nrun; the trigger endpoint returns the surviving row instead.\n\n`Cancelled` IS terminal — admin explicitly abandoned the run. Distinct\nfrom `Failed` because it's user-driven, not a handler error. Distinct\nfrom `Paused` because it's not resumable. Runs land in `Cancelled` via\ntwo paths: (1) admin cancel on a Running row (sets\n`params.cancel_intent = \"terminate\"` alongside the CancelRequested\nflip; engine post-processes handler's Paused return → Cancelled), or\n(2) admin cancel on an already-Paused row (direct DB flip).",
@@ -25957,6 +26272,52 @@
           "unknown"
         ]
       },
+      "SecurityRulesStatus": {
+        "type": "object",
+        "description": "What the admin panel renders.",
+        "required": [
+          "instance_version",
+          "upstream_disabled_by_operator",
+          "upstream_has_no_key",
+          "active_rule_count",
+          "feeds",
+          "overrides"
+        ],
+        "properties": {
+          "active_rule_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "feeds": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedStatus"
+            }
+          },
+          "instance_version": {
+            "type": "string"
+          },
+          "overrides": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StoredOverride"
+            }
+          },
+          "upgrade_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release that retires every active rule, as on the dashboard\n(`ActiveRuleSet::upgrade_target`). Absent when none can be named."
+          },
+          "upstream_disabled_by_operator": {
+            "type": "boolean"
+          },
+          "upstream_has_no_key": {
+            "type": "boolean"
+          }
+        }
+      },
       "SelectThemeDto": {
         "type": "object",
         "required": [
@@ -26674,6 +27035,45 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "StoredOverride": {
+        "type": "object",
+        "required": [
+          "feed",
+          "rule_id",
+          "revision",
+          "state",
+          "reason",
+          "set_by",
+          "set_at"
+        ],
+        "properties": {
+          "feed": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rule_id": {
+            "type": "string"
+          },
+          "set_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "set_by": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "$ref": "#/components/schemas/OverrideState"
           }
         }
       },
@@ -27503,6 +27903,18 @@
           }
         },
         "additionalProperties": false
+      },
+      "UploadBundleResponse": {
+        "type": "object",
+        "required": [
+          "applied"
+        ],
+        "properties": {
+          "applied": {
+            "type": "boolean",
+            "description": "`false` when the bundle verified but this serial was already held."
+          }
+        }
       },
       "UploadPreflightRequest": {
         "type": "object",

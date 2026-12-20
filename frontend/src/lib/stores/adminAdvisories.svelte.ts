@@ -48,13 +48,24 @@ interface AdminAdvisoryState {
 	 *  configured — the feature is simply off. Drives the "update the
 	 *  geolocation database" banner. */
 	geoipDatabaseStale: boolean;
+	/** `security_rules_active` from the dashboard DTO: emergency security
+	 *  rules being enforced right now. Non-zero means this build has a
+	 *  known vulnerability an upgrade fixes. Drives the emergency-rules
+	 *  banner. Also refreshed by the Security rules tab after each change,
+	 *  so disabling the last rule clears the banner without a reload. */
+	securityRulesActive: number;
+	/** `security_rules_upgrade_to`: the release that retires every active
+	 *  rule, or `null` when none can be named. */
+	securityRulesUpgradeTo: string | null;
 }
 
 const state = $state<AdminAdvisoryState>({
 	cacheRecommended: false,
 	notificationSinkMissing: false,
 	opaqueMigrationRecommended: false,
-	geoipDatabaseStale: false
+	geoipDatabaseStale: false,
+	securityRulesActive: 0,
+	securityRulesUpgradeTo: null
 });
 
 /** Reactive accessor — subscribe from a Svelte component via
@@ -84,4 +95,10 @@ export function setGeoipDatabaseStale(value: boolean): void {
 /** Mirror the `opaque_migration_recommended` flag — see field doc. */
 export function setOpaqueMigrationRecommended(value: boolean): void {
 	if (state.opaqueMigrationRecommended !== value) state.opaqueMigrationRecommended = value;
+}
+
+/** Mirror the emergency-rules state — see the field docs. */
+export function setSecurityRules(active: number, upgradeTo: string | null): void {
+	if (state.securityRulesActive !== active) state.securityRulesActive = active;
+	if (state.securityRulesUpgradeTo !== upgradeTo) state.securityRulesUpgradeTo = upgradeTo;
 }

@@ -357,6 +357,26 @@
         place-self: start end;
     }
 
+    /* Emergency security rules (`AdminSecurityRulesPanel`). The rule's id
+       and title lead; affects and status each stack a sub-line, so they
+       take full rows; the actions sit last, at the trailing edge. */
+    .section-page .section-table--secrules tbody tr {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-areas:
+            'rule'
+            'status'
+            'affects'
+            'actions';
+    }
+
+    .section-page .section-table--secrules tbody td[data-area='rule'] {
+        min-width: 0;
+    }
+
+    .section-page .section-table--secrules tbody td[data-area='actions'] {
+        justify-self: end;
+    }
+
     /* Credentials (app passwords). The list had no card mode at all: at
        phone width a six-column table overflowed sideways while the sessions
        table beside it collapsed into cards. Moving it onto `DataTable` made

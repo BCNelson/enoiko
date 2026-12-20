@@ -62,6 +62,35 @@ pub fn parse_affects(raw: &str) -> Result<VersionReq, String> {
     Ok(req)
 }
 
+/// The first version outside `affects`, when the range has an upper bound.
+///
+/// `">=0.4.0, <0.5.3"` → `0.5.3`; `"<=0.5.2"` → none, because the next
+/// release is not knowable from the range alone. A range with no upper
+/// bound never retires, which `parse_affects` already refuses for `*` but
+/// not for `">=0.4.0"`, so `None` stays a real answer.
+pub fn fixed_in(range: &VersionReq) -> Option<Version> {
+    range
+        .comparators
+        .iter()
+        .filter(|c| c.op == semver::Op::Less)
+        .map(|c| Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0)))
+        .min()
+}
+
+/// The lowest version that clears every range: the highest `fixed_in`.
+/// `None` when any range has no upper bound — naming a version that still
+/// leaves one rule applying would send the admin to the wrong upgrade.
+pub fn upgrade_target<'a>(ranges: impl IntoIterator<Item = &'a VersionReq>) -> Option<Version> {
+    let mut target: Option<Version> = None;
+    for r in ranges {
+        let v = fixed_in(r)?;
+        if target.as_ref().is_none_or(|t| v > *t) {
+            target = Some(v);
+        }
+    }
+    target
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,5 +125,29 @@ mod tests {
     fn rejects_unbounded_and_malformed_ranges() {
         assert!(parse_affects("*").is_err());
         assert!(parse_affects("not a range").is_err());
+    }
+
+    #[test]
+    fn fixed_in_is_the_exclusive_upper_bound() {
+        let v = |r: &str| fixed_in(&parse_affects(r).unwrap()).map(|v| v.to_string());
+        assert_eq!(v(">=0.4.0, <0.5.3").as_deref(), Some("0.5.3"));
+        assert_eq!(v("<1.2").as_deref(), Some("1.2.0"));
+        // An inclusive bound names the last affected release, not the fix.
+        assert_eq!(v("<=0.5.2"), None);
+        assert_eq!(v(">=0.4.0"), None);
+    }
+
+    #[test]
+    fn upgrade_target_clears_every_range_or_names_none() {
+        let a = parse_affects(">=0.4.0, <0.5.3").unwrap();
+        let b = parse_affects("<0.6.1").unwrap();
+        let open = parse_affects(">=0.4.0").unwrap();
+        assert_eq!(
+            upgrade_target([&a, &b]).map(|v| v.to_string()).as_deref(),
+            Some("0.6.1")
+        );
+        // One open range means no single version clears them all.
+        assert_eq!(upgrade_target([&a, &open]), None);
+        assert_eq!(upgrade_target(std::iter::empty()), None);
     }
 }

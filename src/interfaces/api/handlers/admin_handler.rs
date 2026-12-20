@@ -1712,6 +1712,8 @@ pub async fn get_dashboard_stats(
                 .is_method_allowed(AuthMethod::Password)
                 && state.core.config.opaque.mode == OpaqueMode::Off
         },
+        security_rules_active: state.security_rules.load().len(),
+        security_rules_upgrade_to: state.security_rules.load().upgrade_target(),
         // Stale geo database. Asks the service for the loaded file's own
         // build date, so this says nothing when the feature is off.
         geoip_database_stale: state.ip_geolocation.as_ref().is_some_and(|g| {

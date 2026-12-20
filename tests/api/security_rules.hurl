@@ -88,6 +88,28 @@ jsonpath "$.rule" == "hurl-test/OXI-2026-TEST"
 jsonpath "$.request_id" isString
 
 
+# ─── 6b. An active rule raises the admin emergency banner ────
+# The banner is driven by these dashboard fields; a regression that
+# dropped them, or counted from the wrong set, would leave an instance
+# with a known vulnerability looking healthy. The fixture rule's
+# `affects` is `<99999.0.0`, so that is the release that retires it.
+# Files run with --jobs 1 and no other scenario loads rules, so the
+# count is this file's alone.
+GET {{base_url}}/api/admin/dashboard
+Authorization: Bearer {{admin_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.security_rules_active" == 1
+jsonpath "$.security_rules_upgrade_to" == "99999.0.0"
+
+GET {{base_url}}/api/admin/security-rules
+Authorization: Bearer {{admin_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.active_rule_count" == 1
+jsonpath "$.upgrade_to" == "99999.0.0"
+
+
 # ─── 7. Encoding tricks fold to the same path ────────────────
 # Regression pin: rules see the NORMALISED path. `%2e%2e` and `//`
 # must not walk around a path match.
@@ -135,6 +157,16 @@ HTTP 200
 [Asserts]
 jsonpath "$.feeds[?(@.name == 'hurl-test')].rules[?(@.key.id == 'OXI-2026-TEST')].status" == "disabled"
 jsonpath "$.overrides[?(@.rule_id == 'OXI-2026-TEST')].reason" == "hurl: false positive drill"
+# A disabled rule protects nothing, so it must not keep the banner up
+# or name an upgrade.
+jsonpath "$.active_rule_count" == 0
+jsonpath "$.upgrade_to" not exists
+
+GET {{base_url}}/api/admin/dashboard
+Authorization: Bearer {{admin_token}}
+HTTP 200
+[Asserts]
+jsonpath "$.security_rules_active" == 0
 
 
 # ─── 11. Force log-only → matches but doesn't block ──────────

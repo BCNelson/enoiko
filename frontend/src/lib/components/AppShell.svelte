@@ -408,6 +408,12 @@
 				label: t('admin.jobs.tab', 'Background tasks'),
 				icon: 'cogs',
 				section: 'admin-jobs'
+			},
+			{
+				href: '/admin/security',
+				label: t('admin.security_rules.tab', 'Security rules'),
+				icon: 'shield-alt',
+				section: 'admin-security'
 			}
 		);
 		return links;
@@ -1729,6 +1735,37 @@
 		     above, and it stays silent when no database is configured —
 		     nagging about something never installed is how a banner earns a
 		     permanent dismissal. -->
+		<!-- Emergency security rules. First and `critical`, because unlike
+		     the advisories below this one means a known vulnerability is
+		     being held off by a filter right now. Admin-only by the same
+		     gate, and NEVER an ops banner: those reach every session, share
+		     visitors included, and "this instance is unpatched" is a map
+		     for an attacker. -->
+		{#if isAdminSection && isAdmin && adminAdvisories().securityRulesActive > 0}
+			<Banner
+				severity="critical"
+				title={adminAdvisories().securityRulesActive === 1
+					? t('admin.security_rules.banner_title_one', 'An emergency security rule is active')
+					: t(
+							'admin.security_rules.banner_title',
+							{ count: adminAdvisories().securityRulesActive },
+							'{{count}} emergency security rules are active'
+						)}
+				body={adminAdvisories().securityRulesUpgradeTo
+					? t(
+							'admin.security_rules.banner_body_version',
+							{ version: adminAdvisories().securityRulesUpgradeTo },
+							'This version has a known vulnerability that a request filter is holding off. Upgrade to {{version}} or later to resolve it.'
+						)
+					: t(
+							'admin.security_rules.banner_body',
+							'This version has a known vulnerability that a request filter is holding off. Upgrade to resolve it — see Admin › Security rules for the affected versions.'
+						)}
+				role="status"
+				testid="admin-security-rules-advisory"
+				ariaLabel={t('admin.security_rules.banner_aria', 'Emergency security rules are active')}
+			/>
+		{/if}
 		{#if isAdminSection && isAdmin && adminAdvisories().geoipDatabaseStale}
 			<Banner
 				severity="warning"

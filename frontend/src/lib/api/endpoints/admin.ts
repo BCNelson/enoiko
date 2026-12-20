@@ -419,6 +419,12 @@ export interface AdminDashboard {
 	 *  operator can act on. False when no database is configured — the
 	 *  feature is simply off. */
 	geoip_database_stale: boolean;
+	/** Emergency security rules being enforced (block or log). `0` is the
+	 *  normal state; anything else drives the admin emergency banner. */
+	security_rules_active: number;
+	/** The release that retires every active rule; absent or `null` when
+	 *  none can be named. */
+	security_rules_upgrade_to?: string | null;
 	/** Live occupancy of the moka in-memory file-content cache.
 	 *  Always present (the content cache runs unconditionally).
 	 *  Entries here are ASSEMBLED files (<10 MB each), NOT chunks —

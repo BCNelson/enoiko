@@ -374,6 +374,21 @@ pub struct DashboardStatsDto {
     /// and nagging an operator to update something they never installed is
     /// how banners get dismissed permanently.
     pub geoip_database_stale: bool,
+    /// Emergency security rules the request filter is enforcing right now,
+    /// in block or log mode. `0` is the normal state; anything else means
+    /// this build has a known vulnerability that an upgrade fixes, and
+    /// drives the admin-only "emergency rules active" banner. Disabled
+    /// rules are not counted: they no longer protect anything.
+    ///
+    /// Admin-only on purpose, never an ops banner: those reach every
+    /// session, share visitors included, and "this instance is unpatched"
+    /// is a map for an attacker.
+    pub security_rules_active: usize,
+    /// The lowest release that retires every active rule — the highest
+    /// exclusive upper bound among their `affects` ranges. `null` when no
+    /// rule is active, or when one has no such bound, so no single
+    /// version can be named.
+    pub security_rules_upgrade_to: Option<String>,
     /// `true` when neither outbound alert path is usable:
     /// * **Email** — needs BOTH `OXICLOUD_JOBS_NOTIFY_EMAIL_TO`
     ///   (non-empty recipients) AND `OXICLOUD_SMTP_HOST`. Setting

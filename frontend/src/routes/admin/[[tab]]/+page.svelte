@@ -101,13 +101,15 @@
 	import ContentSection from '$lib/components/ContentSection.svelte';
 	import IPGeoLoc from '$lib/components/IPGeoLoc.svelte';
 	import AdminJobsPanel from '$lib/components/AdminJobsPanel.svelte';
+	import AdminSecurityRulesPanel from '$lib/components/AdminSecurityRulesPanel.svelte';
 	import AdminDrivePoliciesPanel from '$lib/components/AdminDrivePoliciesPanel.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
 	import {
 		setCacheRecommended,
 		setNotificationSinkMissing,
 		setOpaqueMigrationRecommended,
-		setGeoipDatabaseStale
+		setGeoipDatabaseStale,
+		setSecurityRules
 	} from '$lib/stores/adminAdvisories.svelte';
 	import ActionMenu, { type ActionMenuItem } from '$lib/components/ActionMenu.svelte';
 	import ConfirmButton from '$lib/components/ConfirmButton.svelte';
@@ -216,7 +218,10 @@
 		// doing to the server right now" — distinct from "state the
 		// server is in", which is where /admin/dashboard reads.
 		| 'maintenance'
-		| 'jobs';
+		| 'jobs'
+		// Emergency security rules: the signed request filter's feeds,
+		// rules and per-rule overrides.
+		| 'security';
 
 	const VALID_TABS: readonly Tab[] = [
 		'dashboard',
@@ -230,7 +235,8 @@
 		'storage',
 		'notification',
 		'maintenance',
-		'jobs'
+		'jobs',
+		'security'
 	];
 
 	function parseTab(raw: string | undefined): Tab {
@@ -322,6 +328,8 @@
 				return t('admin.maintenance_tab', 'Maintenance');
 			case 'jobs':
 				return t('admin.jobs.tab', 'Background tasks');
+			case 'security':
+				return t('admin.security_rules.tab', 'Security rules');
 		}
 	});
 
@@ -460,6 +468,10 @@
 			setNotificationSinkMissing(dashboard.notification_sink_missing === true);
 			setOpaqueMigrationRecommended(dashboard.opaque_migration_recommended === true);
 			setGeoipDatabaseStale(dashboard.geoip_database_stale === true);
+			setSecurityRules(
+				dashboard.security_rules_active ?? 0,
+				dashboard.security_rules_upgrade_to ?? null
+			);
 		} catch (e) {
 			dashboardError = errorMessage(e);
 		}
@@ -2195,7 +2207,9 @@
 		storage: false,
 		notification: false,
 		maintenance: false,
-		jobs: false
+		jobs: false,
+		// Self-loading, like `policies`.
+		security: false
 	});
 
 	$effect(() => {
@@ -4720,6 +4734,9 @@
 		<AdminDrivePoliciesPanel />
 	{:else if tab === 'jobs'}
 		<AdminJobsPanel />
+	{:else if tab === 'security'}
+		<!-- Self-contained like the two above: loads its own status. -->
+		<AdminSecurityRulesPanel />
 	{:else if !pluginsAvailable}
 		<!-- Same glyph as the sidebar's Plugins entry. `box` said "a parcel",
 		     which is not what this page is about — and an empty state is

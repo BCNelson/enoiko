@@ -16,7 +16,9 @@ use serde::Deserialize;
 
 use crate::common::di::AppState;
 use crate::infrastructure::services::security_rules::engine::OverrideState;
-use crate::infrastructure::services::security_rules_feed_service::SecurityRulesError;
+use crate::infrastructure::services::security_rules_feed_service::{
+    SecurityRulesError, SecurityRulesStatus,
+};
 use crate::interfaces::api::policy_router::GatedRouter;
 use crate::interfaces::{errors::AppError, middleware::auth::AuthUser};
 
@@ -54,6 +56,12 @@ pub struct UploadBundleRequest {
     pub signature: String,
 }
 
+#[derive(Debug, serde::Serialize, utoipa::ToSchema)]
+pub struct UploadBundleResponse {
+    /// `false` when the bundle verified but this serial was already held.
+    pub applied: bool,
+}
+
 fn map_error(e: SecurityRulesError) -> AppError {
     match e {
         SecurityRulesError::Denied(d) => d.into(),
@@ -79,10 +87,9 @@ macro_rules! auth_or_500 {
 
 #[utoipa::path(get, path = "/api/admin/security-rules", tag = "admin",
     responses(
-        (status = 200, description = "Feeds, active rules, overrides"),
+        (status = 200, description = "Feeds, active rules, overrides", body = SecurityRulesStatus),
         (status = 401, description = "Authentication required"),
-        (status = 403, description = "Administrator required")),
-    security(("bearerAuth" = [])))]
+        (status = 403, description = "Administrator required")))]
 pub async fn get_security_rules(
     State(state): State<Arc<AppState>>,
     caller: AuthUser,
@@ -108,8 +115,7 @@ pub async fn get_security_rules(
         (status = 400, description = "Reason missing"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Administrator required"),
-        (status = 404, description = "Unknown feed or rule")),
-    security(("bearerAuth" = [])))]
+        (status = 404, description = "Unknown feed or rule")))]
 pub async fn set_rule_override(
     State(state): State<Arc<AppState>>,
     caller: AuthUser,
@@ -144,8 +150,7 @@ pub async fn set_rule_override(
         (status = 204, description = "Override removed (or there was none)"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Administrator required"),
-        (status = 404, description = "Unknown feed")),
-    security(("bearerAuth" = [])))]
+        (status = 404, description = "Unknown feed")))]
 pub async fn clear_rule_override(
     State(state): State<Arc<AppState>>,
     caller: AuthUser,
@@ -170,12 +175,11 @@ pub async fn clear_rule_override(
     request_body = UploadBundleRequest,
     params(("feed" = String, Path)),
     responses(
-        (status = 200, description = "Bundle verified; `applied` is false if it was already current"),
+        (status = 200, description = "Bundle verified; `applied` is false if it was already current", body = UploadBundleResponse),
         (status = 400, description = "Bundle rejected (bad signature, serial regression, …)"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Administrator required"),
-        (status = 404, description = "Unknown feed")),
-    security(("bearerAuth" = [])))]
+        (status = 404, description = "Unknown feed")))]
 pub async fn upload_bundle(
     State(state): State<Arc<AppState>>,
     caller: AuthUser,
@@ -202,5 +206,5 @@ pub async fn upload_bundle(
         )
         .await
         .map_err(map_error)?;
-    Ok(Json(serde_json::json!({ "applied": applied })))
+    Ok(Json(UploadBundleResponse { applied }))
 }

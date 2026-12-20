@@ -106,6 +106,7 @@ import { copyFiles, copyFolders } from '$lib/api/endpoints/batch';
 import { session } from '$lib/stores/session.svelte';
 import { serverConfig } from '$lib/stores/serverConfig.svelte';
 import AppShell from './AppShell.svelte';
+import { setSecurityRules } from '$lib/stores/adminAdvisories.svelte';
 
 const m = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
 const children = createRawSnippet(() => ({
@@ -449,4 +450,41 @@ it('hides the search bar when features.search is false but keeps the slot', () =
 	expect(screen.queryByTestId('appshell-search-input')).toBeNull();
 	expect(screen.queryByTestId('appshell-search-toggle-btn')).toBeNull();
 	expect(screen.queryByTestId('appshell-user-menu-btn')).toBeTruthy();
+});
+
+// Emergency security rules mean a known vulnerability is being held off by
+// a filter. The banner names the upgrade that ends it, and is admin-only:
+// it must never reach a non-admin session, where "this instance is
+// unpatched" is a map for an attacker.
+it('shows the emergency-rules banner to admins on admin routes only', async () => {
+	const prevUrl = pageState.url;
+	pageState.url = new URL('http://localhost/admin/security');
+	setSecurityRules(2, '1.5.0');
+	try {
+		const { unmount } = render(AppShell, { props: { children } });
+		const banner = await screen.findByTestId('admin-security-rules-advisory');
+		expect(banner.textContent).toContain('2');
+		expect(banner.textContent).toContain('1.5.0');
+		unmount();
+
+		// One rule reads as one, not "1 … rules are".
+		setSecurityRules(1, null);
+		const one = render(AppShell, { props: { children } });
+		expect((await screen.findByTestId('admin-security-rules-advisory')).textContent).toContain(
+			'An emergency security rule is active'
+		);
+		one.unmount();
+
+		// Same state, non-admin caller: nothing.
+		session.me = {
+			full: {
+				user: { id: '2', username: 'u', email: 'u@x.test', role: 'user', is_external: false }
+			}
+		} as never;
+		render(AppShell, { props: { children } });
+		expect(screen.queryByTestId('admin-security-rules-advisory')).toBeNull();
+	} finally {
+		setSecurityRules(0, null);
+		pageState.url = prevUrl;
+	}
 });

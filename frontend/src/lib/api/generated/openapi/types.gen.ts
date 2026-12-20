@@ -1756,6 +1756,25 @@ export type DashboardStatsDto = {
      */
     opaque_migration_recommended: boolean;
     registration_enabled: boolean;
+    /**
+     * Emergency security rules the request filter is enforcing right now,
+     * in block or log mode. `0` is the normal state; anything else means
+     * this build has a known vulnerability that an upgrade fixes, and
+     * drives the admin-only "emergency rules active" banner. Disabled
+     * rules are not counted: they no longer protect anything.
+     *
+     * Admin-only on purpose, never an ops banner: those reach every
+     * session, share visitors included, and "this instance is unpatched"
+     * is a map for an attacker.
+     */
+    security_rules_active: number;
+    /**
+     * The lowest release that retires every active rule — the highest
+     * exclusive upper bound among their `affects` ranges. `null` when no
+     * rule is active, or when one has no such bound, so no single
+     * version can be named.
+     */
+    security_rules_upgrade_to?: string | null;
     server_version: string;
     /**
      * `true` when the active storage backend is remote (S3 / Azure)
@@ -2707,6 +2726,31 @@ export type FeaturesDto = {
  * source of truth for the three canonical values.
  */
 export type FederationKindDto = 'magic_link' | 'ocm' | 'oidc';
+
+export type FeedError = {
+    at: string;
+    message: string;
+    reason: string;
+};
+
+export type FeedHealth = {
+    /**
+     * Absent once a check succeeds again.
+     */
+    last_error?: FeedError;
+    last_success_at?: string | null;
+};
+
+export type FeedStatus = FeedHealth & {
+    accepted_at?: string | null;
+    issued_at?: string | null;
+    key_fingerprints: Array<string>;
+    name: string;
+    rules: Array<RuleReport>;
+    serial?: number | null;
+    stale: boolean;
+    url: string;
+};
 
 /**
  * One row: a file, and the one person-and-time this row is about.
@@ -4541,6 +4585,8 @@ export type OutgoingResourceItemDto = {
     resource_type: ResourceTypeDto;
 };
 
+export type OverrideState = 'disabled' | 'log';
+
 export type OverrideStateDto = 'disabled' | 'log';
 
 /**
@@ -5335,6 +5381,52 @@ export type RestoreFromTrashRequest = {
 export type RoleDto = 'viewer' | 'commenter' | 'contributor' | 'editor' | 'owner';
 
 /**
+ * `<feed>/<id>@<revision>`. The audit `reason` on a match.
+ */
+export type RuleKey = {
+    feed: string;
+    id: string;
+    revision: number;
+};
+
+export type RuleMode = 'block' | 'log';
+
+export type RuleReport = RuleStatus & {
+    affects: string;
+    declared_mode: RuleMode;
+    key: RuleKey;
+    /**
+     * As the bundle wrote them: `{"cve": "…"}`, `{"ghsa": "…"}`, a URL.
+     */
+    references: Array<{
+        [key: string]: unknown;
+    }>;
+    title: string;
+};
+
+/**
+ * Per-rule outcome of a load, kept for the admin panel and startup log.
+ */
+export type RuleStatus = {
+    mode: RuleMode;
+    status: 'active';
+} | {
+    status: 'disabled';
+} | {
+    mode: RuleMode;
+    override_revision: number;
+    status: 'needs_review';
+} | {
+    status: 'not_affected';
+} | {
+    reason: string;
+    status: 'unsupported';
+} | {
+    error: string;
+    status: 'compile_error';
+};
+
+/**
  * Mirror of the `TEXT` values allowed in `jobs.recoverable_runs.status`.
  *
  * Terminal set = `{Completed, Failed, Cancelled}`. Non-terminal set
@@ -5932,6 +6024,23 @@ export type SearchSuggestionsDto = {
  * so a new variant is a compile error there.
  */
 export type SearchTypeFilter = 'all' | 'folder' | 'image' | 'video' | 'audio' | 'document' | 'archive' | 'code' | 'font' | 'unknown';
+
+/**
+ * What the admin panel renders.
+ */
+export type SecurityRulesStatus = {
+    active_rule_count: number;
+    feeds: Array<FeedStatus>;
+    instance_version: string;
+    overrides: Array<StoredOverride>;
+    /**
+     * The release that retires every active rule, as on the dashboard
+     * (`ActiveRuleSet::upgrade_target`). Absent when none can be named.
+     */
+    upgrade_to?: string | null;
+    upstream_disabled_by_operator: boolean;
+    upstream_has_no_key: boolean;
+};
 
 export type SelectThemeDto = {
     theme_id: string;
@@ -6620,6 +6729,16 @@ export type StorageSettingsDto = {
     total_bytes_stored: number;
 };
 
+export type StoredOverride = {
+    feed: string;
+    reason: string;
+    revision: number;
+    rule_id: string;
+    set_at: string;
+    set_by: string;
+    state: OverrideState;
+};
+
 export type SubjectDto = {
     id: string;
     type: SubjectTypeDto;
@@ -7137,6 +7256,13 @@ export type UploadBundleRequest = {
      * `bundle.json.sig`, base64-encoded (DER or raw r‖s inside).
      */
     signature: string;
+};
+
+export type UploadBundleResponse = {
+    /**
+     * `false` when the bundle verified but this serial was already held.
+     */
+    applied: boolean;
 };
 
 /**
@@ -8953,8 +9079,10 @@ export type GetSecurityRulesResponses = {
     /**
      * Feeds, active rules, overrides
      */
-    200: unknown;
+    200: SecurityRulesStatus;
 };
+
+export type GetSecurityRulesResponse = GetSecurityRulesResponses[keyof GetSecurityRulesResponses];
 
 export type ClearRuleOverrideData = {
     body?: never;
@@ -9060,8 +9188,10 @@ export type UploadBundleResponses = {
     /**
      * Bundle verified; `applied` is false if it was already current
      */
-    200: unknown;
+    200: UploadBundleResponse;
 };
+
+export type UploadBundleResponse2 = UploadBundleResponses[keyof UploadBundleResponses];
 
 export type ListSessionsData = {
     body?: never;

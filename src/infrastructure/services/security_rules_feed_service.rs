@@ -70,13 +70,16 @@ struct Accepted {
     persisted: bool,
 }
 
-#[derive(Default, Clone, Serialize)]
+#[derive(Default, Clone, Serialize, utoipa::ToSchema)]
 pub struct FeedHealth {
     pub last_success_at: Option<DateTime<Utc>>,
+    /// Absent once a check succeeds again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = FeedError)]
     pub last_error: Option<FeedError>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 pub struct FeedError {
     pub reason: String,
     pub message: String,
@@ -107,17 +110,21 @@ pub enum SecurityRulesError {
 }
 
 /// What the admin panel renders.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct SecurityRulesStatus {
     pub instance_version: String,
     pub upstream_disabled_by_operator: bool,
     pub upstream_has_no_key: bool,
     pub active_rule_count: usize,
+    /// The release that retires every active rule, as on the dashboard
+    /// (`ActiveRuleSet::upgrade_target`). Absent when none can be named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upgrade_to: Option<String>,
     pub feeds: Vec<FeedStatus>,
     pub overrides: Vec<StoredOverride>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct FeedStatus {
     pub name: String,
     pub url: String,
@@ -733,6 +740,7 @@ impl SecurityRulesFeedService {
             upstream_disabled_by_operator: self.notices.upstream_disabled_by_operator,
             upstream_has_no_key: self.notices.upstream_has_no_key,
             active_rule_count: set.len(),
+            upgrade_to: set.upgrade_target(),
             feeds,
             overrides: st.overrides.clone(),
         }

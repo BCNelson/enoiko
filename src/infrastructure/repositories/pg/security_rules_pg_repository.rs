@@ -24,7 +24,7 @@ pub struct StoredBundle {
     pub last_success_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
 pub struct StoredOverride {
     pub feed: String,
     pub rule_id: String,

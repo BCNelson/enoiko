@@ -98,6 +98,10 @@ jsonpath "$.opaque_migration_recommended" isBoolean
 # the reason only the TYPE is pinned here. Asserting `false` would turn a
 # working advisory into a failing test in January.
 jsonpath "$.geoip_database_stale" isBoolean
+# Emergency security rules: present on every dashboard. Only the type is
+# pinned: security_rules.hurl leaves its fixture rule active, so the value
+# depends on file order. The values are pinned there.
+jsonpath "$.security_rules_active" isInteger
 # Values matching tests/common/server.env:
 #   - active backend is local_main (first entry) → not remote → false
 jsonpath "$.storage_cache_recommended" == false
