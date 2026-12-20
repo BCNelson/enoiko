@@ -87,20 +87,46 @@ merely documented.
 
 ## Re-recording
 
+Two different operations, and the cheap one is almost always the one you want.
+
+**The expectations only** — when the recorded SHAPE grows (a new fact, a new
+check, a new detector), but the instance itself is unchanged:
+
 ```bash
-rm -rf tests/upgrade/fixture2-encrypted/{db.sql,storage,expected.json,digests.txt}
+UPGRADE_RERECORD=1 tests/upgrade/replay.sh fixture2-encrypted
+```
+
+It boots from the COMMITTED `db.sql` and `storage/` and rewrites
+`expected.json` and `digests.txt` from that — two files, a handful of lines,
+the same ids. Deliberately manual: it accepts whatever the current binary
+reports as correct, so a genuine regression would be written down as the new
+expectation. Run it when the SHAPE changed, never when a VALUE did.
+
+**The whole fixture** — only when the SCENARIO must change (the seed gained a
+step, a new resource kind, a different file):
+
+```bash
+rm -rf tests/upgrade/fixture2-encrypted/{db.sql,storage,expected.json}
 tests/upgrade/capture.sh fixture2-encrypted
 tests/upgrade/replay.sh  fixture2-encrypted   # prove it before committing it
 ```
 
-`key.b64`, `fixture.vars` and this README are **inputs** and survive;
-`capture.sh` refuses to overwrite the outputs rather than silently replacing a
-committed artifact. Encryption is applied before the seed uploads anything —
-the captured tree is only encrypted if the entry was encrypted while writing.
+This re-seeds, which means **new UUIDs for every entity** and, for the
+encrypted fixture, entirely new ciphertext (a fresh nonce per encryption) that
+git cannot dedupe against the old. `db.sql` was rewritten eight times while
+this suite was being built, for want of the mode above — that is what the split
+exists to prevent. It also makes the fixture data *today's* binary wrote, which
+is the weakness `docs/plan/upgrade-safety.md` already admits about recording
+with the current binary. So prefer leaving it alone.
 
-Record from a **clean tree**: the header stamps `git describe`, and
-`check-fixtures.sh` reports `-dirty` provenance on every run because a fixture
-recorded with uncommitted code cannot say which build wrote it.
+`fixture.vars` and this README are **inputs** and survive; `capture.sh` refuses
+to overwrite the three outputs rather than replacing a committed artifact
+silently.
 
-Re-record only when the scenario itself must change, and re-record
-`fixture1-plain` with it.
+Record from a **clean tree**: the header stamps `git describe`, so uncommitted
+changes leave `-dirty` in the provenance of a fixture whose whole purpose is to
+say which release wrote it. `capture.sh` warns when that happens.
+
+A new release does not replace this fixture — it adds another, and the point is
+that the old ones keep being replayed. Say in the commit message why a replaced
+generation no longer serves.

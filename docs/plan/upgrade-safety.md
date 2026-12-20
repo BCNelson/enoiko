@@ -1,9 +1,21 @@
 # Upgrade safety: prove an existing instance survives a new binary
 
-**Status:** designed and **phases 1–3 shipped** on 2026-12-19. Phase 4
-(behavioural tiers) is started — `search_hit` exists; the rest remain. Successor
-to `docs/plan/backup-and-restore.md`, whose §4 left the expectations manifest
-(`expected.json`) open; this plan builds it for a different subject.
+**Status: IMPLEMENTED** — all four phases shipped, green in CI on 2026-12-20
+(PR #61). Successor to `docs/plan/backup-and-restore.md`, whose §4 left the
+expectations manifest (`expected.json`) open; this plan builds it for a
+different subject.
+
+This document stays as the reference for how the suite is designed and why each
+assertion is the shape it is. Work that touches the fixtures, the checker or
+either harness should cross-check against it before diverging — in particular
+§ Which ETags may be pinned, § Nothing time-dependent goes in the fixture, and
+§ Re-recording.
+
+Ciphered backup bundles are **out of scope here** and deliberately deferred:
+`BackupService::encryption()` returns `None` unconditionally, so a bundle taken
+from an encrypted instance holds plaintext. That contradicts
+`backup-and-restore.md` §88 and is a backup feature, not an upgrade-test gap —
+see [§ What this plan does not cover](#what-this-plan-does-not-cover).
 
 **What exists now**, across two fixtures and five scenarios:
 
@@ -11,7 +23,7 @@ to `docs/plan/backup-and-restore.md`, whose §4 left the expectations manifest
 |---|---|
 | `fixture1-plain` | 2 drives, 5 folders, 6 files, 14 objects, 3.0 MB |
 | `fixture2-encrypted` | the same scenario, OXCPT-encrypted under a committed throwaway key |
-| recorded per fixture | 14 grants, 3 groups, 6 collections, 66 authz probes, a 9-detector deep sweep |
+| recorded per fixture | 15 grants, 3 groups, 6 collections, 2 public links, 66 authz probes, 9 behavioural checks, a 10-detector deep sweep |
 | coverage | all five `grant_role` values, all three subject types (`user`, `group`, `token`), six resource kinds, both denial shapes (403 and 404) |
 | the red half | 7 damage cases, each of which must be caught **and named correctly** |
 | scenarios | `fixtures`, `plain`, `encrypted`, `no-key`, `red` |
@@ -541,17 +553,79 @@ because a cleanup step once computed `rm -rf /tmp`.
    — because a fixture nothing exercises guards nothing.
    **SHIPPED.**
 2. **AuthZ, shares, credentials.** The matrix above, app passwords and a device
-   code, the 403-versus-404 denial shapes. **SHIPPED bar two cases** — an
-   app password lacking `Scope::Admin`, and a password-protected share.
+   code, the 403-versus-404 denial shapes. **SHIPPED**, including the two cases
+   that were outstanding — an app password lacking `Scope::Admin` and a
+   password-protected link — both of which turned out to be about the SCOPE
+   axis rather than the grant axis, and so invisible to the matrix:
+
+   - a grant answers "may this caller act on THIS resource", a scope answers
+     "may this KIND of caller reach this surface at all". An upgrade can
+     preserve every `role_grants` row and still widen every credential ever
+     minted. Probed with an app password because scopes are fixed at MINT, so
+     the admin who mints `oxicloud:files:ro` is refused the admin surface
+     *through that credential* while remaining an admin by session — the one
+     thing in this fixture that can express "allowed to the account, denied to
+     the credential". The endpoint pair is read off the published policy
+     (`admin:ro` on `GET /api/admin/users`, `files:ro` on
+     `GET /api/files/{id}`), not guessed.
+   - public links were recorded **nowhere**: the seed made one "so
+     `storage.shares` is populated" and nothing read it back, so a migration
+     could have dropped every share row with the suite green. A link is also
+     the one grant-like thing no `AuthzCase` reaches, being a token rather
+     than a subject.
+
    `max_downloads` was dropped by decision (2026-12-19) as not worth the
    fixture weight.
 3. **The encrypted fixture** and the `no-key` negative. **SHIPPED**, and it
    grew two product changes: `ErrorKind::StorageKeyUnavailable` and a
    boot-time key probe (both below).
-4. **Behavioural and informational tiers** — `etag_stable`,
-   `conditional_304`, `thumbnail_present`, `share_token_resolves`,
-   `trash_restorable`; search hits and usage bytes as informational. Extend the
-   CI job's scenario list as each new one becomes green.
+4. **Behavioural and informational tiers.** **SHIPPED**, and smaller than
+   planned because two of the five candidates were already covered elsewhere.
+
+   Nine checks are recorded. What they are, and why each exists rather than
+   being implied by the strict inventory:
+
+   | check | catches what the bytes cannot say |
+   |---|---|
+   | `search_hit` | the index stopped resolving a known file |
+   | `scope_ceiling_refuses_admin` / `..._allows_files` | a credential's ceiling widened, or became a wall |
+   | `share_token_resolves` | an open link stopped resolving |
+   | `share_password_required` / `..._verifies` | a protected link fails open, or its verifier rejects everything |
+   | `conditional_304` / `conditional_200_on_stale_etag` | the ETag is identical but the COMPARISON changed — or the server 304s everything and serves stale bodies forever |
+   | `range_across_chunk_boundary` | offset arithmetic in manifest reassembly, which a full download cannot exercise |
+
+   Each pair is deliberate: a refusal check alone passes for something that
+   refuses everything, which is the trap `tests/api/external_users.hurl`
+   already pins against.
+
+   **Dropped as redundant**, having checked rather than assumed:
+   `etag_stable` (the strict tier already compares every surface's ETag value)
+   and a download-integrity check (`FileFact.sha256` is taken from the
+   DOWNLOADED bytes, not the stored `blob_hash`, so reassembly of the
+   8-chunk file is already verified on every run).
+
+   **Dropped as unsuitable:** `trash_restorable`, which mutates during a
+   verify walk and would disturb the inventory the walk just recorded.
+
+   **`thumbnail_present` became `FileFact.thumbnails`** (Ed's suggestion,
+   2026-12-20), which is better than what was planned: it needs no
+   pre-existing derived blob, because the question is whether the same source
+   still yields the same thumbnail. Status, ETag and the body's sha256 are
+   recorded as three separately named fields, so a diff says whether the
+   identity moved, the bytes moved, or the endpoint stopped answering. The
+   ETag is `ThumbnailService::thumbnail_content_id`, so a change in it means
+   the derivation or the pipeline's output moved; the body hash catches what
+   it cannot — same identity, different bytes. Determinism was demonstrated,
+   not hoped: `UPGRADE_RERECORD` works on a scratch copy, so the committed
+   fixture holds no thumbnail and the replay regenerates it in a separate
+   process, byte-identical. Only `blue-image.png` yields one; the PDF and the
+   video both answer 204, and recording that is the point — "this file type
+   stopped being thumbnailable" is a regression worth seeing.
+
+   The **informational tier existed and had never been used**: no difference
+   anywhere was constructed with `Tier::Informational`. It now carries the
+   three provenance fields that were recorded and read by nothing —
+   see [§ Provenance](#provenance-recorded-and-now-read).
 
 A `Vault` drive, when it exists, can carry **behavioural assertions only**: the
 server never holds the plaintext, so a `sha256` of the served bytes is
@@ -842,12 +916,15 @@ end-to-end assertion in `no-key.sh` is what catches it — and that assertion wa
   the list views, without the UI requesting them by default. Parked by Ed
   2026-12-19. Note `ResourceKind` is shared with trash, recent, favourites and
   folder DTOs, so widening it touches their matches too.
-- **`BackupService::encryption()` is a stub** (`backup_service.rs:551`)
-  returning `BundleEncryption::None` unconditionally, so a bundle taken from an
-  encrypted instance mislabels itself. The contents genuinely are plaintext, so
-  it is the field that is wrong rather than the data — but it means
-  `manifest.encryption` is currently an assertion about a constant. Separate
-  bug; worth an issue, not part of this plan.
+- **`BackupService::encryption()` returns a constant**
+  (`backup_service.rs:551`). Investigated properly on 2026-12-20, and the
+  earlier wording here ("mislabels itself", "the field is wrong") was not
+  right: the value is CORRECT for what `BundleEncryption` documents, since
+  every bundle genuinely does hold plaintext. What is actually wrong is the
+  method's comment, which claims to mirror the backend chain; an unreachable
+  `Kek` variant; and an operator having no way to tell from a manifest whether
+  the SOURCE was encrypted. Scope and the restore trap are in
+  [§ What this plan does not cover](#what-this-plan-does-not-cover).
 - **Old-tag fixtures: declined**, 2026-12-19 — *don't look at the past*. 43
   release tags exist and building `v0.9.3` would give value immediately rather
   than at the next upgrade, but the cost is a build against an old toolchain
@@ -858,3 +935,112 @@ end-to-end assertion in `no-key.sh` is what catches it — and that assertion wa
   `playbook2` rather than replacing it, because the point is that old ones keep
   being exercised — applies here for the same reason. But a storage tree is
   larger than a bundle, so the answer to "how many" may differ.
+
+## Provenance: recorded, and now read
+
+Sixteen keys are written into every `expected.json`. Three of them were
+compared by **nothing** until 2026-12-20 — `fixture`, `migration_head` and
+`product_version` — which is data shaped like coverage, the failure mode this
+whole plan kept turning up elsewhere. `Tier::Informational` was the other half
+of the same gap: it had a `fails() == false` rule and a label and had never
+once been constructed.
+
+The three unread fields are what that tier is for:
+
+| field | tier | why not equality |
+|---|---|---|
+| `fixture` | **Strict** | pairing is by directory, so a mismatch takes a hand-written command — but when it happens, every other difference is noise about the wrong subject |
+| `migration_head` | **backward → Strict**, forward → Informational | an upgrade APPLIES migrations, so an equality check would reject every genuine upgrade. Backward means the binary predates the fixture: a downgrade the suite cannot validate, and it should say so rather than emit a hundred differences with one cause |
+| `product_version` | **Informational** | changing is the entire point; reported because a verify report that does not say which binary produced it is hard to use six months later |
+
+The keys that remain uncompared are correct as they are: `recorded_at` differs
+by design, and `postgres.server_version_num` is deliberately not compared where
+the major is, so a patch bump (18.2 → 18.4) does not fail an upgrade test.
+
+## Re-recording: generated once, re-read cheaply
+
+A fixture's `db.sql` and `storage/` are generated **once**. Their whole value is
+being data an earlier binary wrote, and re-seeding makes them data *today's*
+binary wrote — which is precisely the weakness this plan already admits about
+recording with the current binary.
+
+That was not how it started. `db.sql` was rewritten eight times while the suite
+was being built, because `expected.json`'s SHAPE kept growing — grants, groups,
+collections, behavioural, digests, the detector set — and each addition sent the
+work back to `capture.sh`, which re-seeds. Every re-seed means new UUIDs for
+every entity, and for `fixture2-encrypted` entirely new ciphertext (a fresh
+nonce per encryption), so git can dedupe none of it: 11.4 MB across the branch
+against a 5.9 MB floor.
+
+So the two operations are separate:
+
+| | generated |
+|---|---|
+| `db.sql`, `storage/` | once, ever — `capture.sh` |
+| `expected.json`, `digests.txt` | whenever the recorded shape grows — `UPGRADE_RERECORD=1 replay.sh <fixture>`, which boots from the COMMITTED data |
+
+A re-record now touches two files and a handful of lines instead of rewriting
+3 MB and every id. It is deliberately manual: re-recording accepts whatever the
+current binary reports as correct, so a genuine regression would be written down
+as the new expectation. Run it when the SHAPE changed, never when a VALUE did.
+
+## What CI caught that a Mac cannot
+
+Both suites passed locally and failed in CI twice, for reasons no amount of
+local running would have found. Worth stating, because `just pre-pull-request`
+green on macOS is weaker evidence than it looks:
+
+- **`mktemp -t NAME` yields nothing on GNU.** BSD/macOS treats NAME as a prefix
+  and appends a suffix; GNU requires `XXXXXX` and fails with "too few X's in
+  template", printing nothing. `replay.sh` and `capture.sh` each held an empty
+  `$LOG`, the redirect died, and the server never started — reported as
+  "server did not come up; last lines of :" with the empty path as the only
+  clue. Every scenario failed that way. Fixed three ways: a
+  `upgrade_mktemp_log` helper beside the directory one, `srv_boot` refusing an
+  empty log path up front, and a grep in `guard-test.sh` — because on a Mac the
+  broken call works, so no runtime test can catch it.
+- **The dev-pool guard admitted the one spelling that matters.** The
+  workflow-wide `DATABASE_URL` names no port, and a URL with no port IS port
+  5432, so a guard testing for the literal `:5432/` let the suite issue
+  `CREATE DATABASE` against the dev pool. The port is now resolved rather than
+  pattern-matched. No damage: local runs fall back to 5433 and CI had nothing
+  on 5432 — luck, not design.
+- **`pg_dump` cannot dump a newer server.** The test container is
+  postgres:18.2 and ubuntu-22.04 ships the 14 client, so the backup chain died
+  after seeding a database and booting a server. The job now installs
+  `postgresql-client-18` from PGDG (verified published for jammy before relying
+  on it), and `srv_guard_pg_dump` compares client to SERVER rather than to a
+  pinned number, so bumping the compose image cannot leave a stale expectation.
+
+Fourteen cases in `tests/backup/guard-test.sh` now cover these, and both suites
+preflight their client dependency at the entry point in the style
+`tests/webdav/run-litmus.sh` uses — a missing tool named in one line rather
+than discovered fourteen minutes in.
+
+## What this plan does not cover
+
+- **Ciphered backup bundles.** `BackupService::encryption()` returns
+  `BundleEncryption::None` unconditionally, and that value is *correct* for
+  what the field documents ("whether the copied blob bytes are ciphertext"):
+  `EncryptedBlobBackend::local_blob_path` returns `None`, so `copy_one` falls
+  through to the decrypting stream and every bundle holds plaintext.
+  `BundleEncryption::Kek { key_fp }` is therefore unreachable, and
+  `backup-and-restore.md` §1250's "encrypted bundle, key absent or wrong" row
+  describes a state that cannot occur.
+
+  This contradicts §88 ("a bundle copies the **stored** form … verification
+  requires the encryption key"). The code went the other way, and the property
+  has since become load-bearing: `backup check --deep` re-hashes every object
+  against its name with no key, no server and no database, which is what makes
+  a detached bundle auditable.
+
+  Deferred by decision (Ed, 2026-12-20): **close upgrade safety first, then
+  cover encrypted backup.** The trap to design for, noted here so it is not
+  discovered during implementation: a ciphertext bundle restored through the
+  normal import path is encrypted AGAIN, because the importer writes
+  plaintext-shaped bytes into an encrypting backend. Restore needs a
+  stored-form write that bypasses the wrapper, and on that path the
+  content-address cannot be verified on write — the hash is of plaintext and
+  the bytes are not. Getting it wrong yields a bundle that restores
+  "successfully" into unreadable double-wrapped objects, which is a data-loss
+  shape.
