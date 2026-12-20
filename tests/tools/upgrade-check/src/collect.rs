@@ -205,6 +205,56 @@ impl Instance {
         Ok((user.to_string(), pass.to_string()))
     }
 
+    /// What `GET …/thumbnail/preview` answers for this file: status, ETag and
+    /// the sha256 of the bytes.
+    ///
+    /// Recorded for EVERY file, including the ones that have no thumbnail —
+    /// `204` is itself the answer, and "this file type stopped being
+    /// thumbnailable" is a regression worth seeing. An absent entry therefore
+    /// means the probe did not run, never "no thumbnail".
+    ///
+    /// One size rather than all three: `icon`, `preview` and `large` share a
+    /// pipeline, so a second size mostly re-measures the first at triple the
+    /// cost. `preview` is the one the grid actually requests.
+    ///
+    /// This can GENERATE, which makes it the walk's second deliberate
+    /// mutation after minting an app password. It is symmetric — record and
+    /// verify both do it — and it creates a derived blob the consistency
+    /// sweep then audits, which is a feature rather than a hazard: a
+    /// thumbnail written with a broken ref-count would now be caught by the
+    /// sweep that runs after this.
+    fn thumbnail_identity(&self, file_id: &str) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+
+        let Ok(res) = self
+            .client
+            .get(format!("{}/api/files/{}/thumbnail/preview", self.base, file_id))
+            .bearer_auth(&self.token)
+            .send()
+        else {
+            return out;
+        };
+
+        out.insert("status".to_string(), res.status().as_u16().to_string());
+        if let Some(e) = res
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(unquote)
+        {
+            out.insert("etag".to_string(), e);
+        }
+        if let Ok(bytes) = res.bytes() {
+            // A 204 carries no body; hashing nothing would record the hash of
+            // the empty string for every unthumbnailable file, which reads
+            // like a real value. Absent is the honest answer.
+            if !bytes.is_empty() {
+                out.insert("sha256".to_string(), hex(&Sha256::digest(&bytes)));
+            }
+        }
+        out
+    }
+
     fn propfind_etag(&self, path: &str, auth: DavAuth<'_>) -> Option<String> {
         let body = r#"<?xml version="1.0"?>
 <d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>"#;
@@ -1322,6 +1372,8 @@ fn collect_file(inst: &Instance, dto: &Value, dav: Option<&DavContext>) -> Falli
         }
     }
 
+    let thumbnails = inst.thumbnail_identity(&id);
+
     Ok(FileFact {
         id,
         path,
@@ -1334,6 +1386,7 @@ fn collect_file(inst: &Instance, dto: &Value, dav: Option<&DavContext>) -> Falli
             .to_string(),
         sha256,
         etags,
+        thumbnails,
     })
 }
 

@@ -273,6 +273,28 @@ srv_guard_server_env() {
 srv_boot() {
   local storage="$1" db_url="$2" log="$3"
 
+  # An empty log path is a CALLER bug, and it has to be named as one.
+  #
+  # `mktemp -t NAME` yields nothing on GNU (it demands `XXXXXX`), so a caller
+  # that used it handed an empty path, the redirect below failed with
+  # `line 315: : No such file or directory`, and this function then reported
+  # "server did not come up; last lines of :" followed by
+  # `tail: cannot open ''`. Every scenario in the upgrade suite failed that
+  # way on its first CI run, and the message blames the BINARY for what is a
+  # one-character fault in the harness.
+  #
+  # Checked before anything is started, so the diagnosis costs nothing.
+  if [ -z "$log" ]; then
+    echo "[$SRV_LOG_TAG] srv_boot needs a log path; got an empty one." >&2
+    echo "[$SRV_LOG_TAG] (a caller using \`mktemp -t NAME\` gets this on Linux" >&2
+    echo "[$SRV_LOG_TAG]  — GNU mktemp requires XXXXXX. Use upgrade_mktemp_log.)" >&2
+    return 1
+  fi
+  if ! : > "$log" 2>/dev/null; then
+    echo "[$SRV_LOG_TAG] srv_boot cannot write its log at '$log'." >&2
+    return 1
+  fi
+
   # `BUILD_TARGET` so CI can run against the `enoiko-release` artifact the
   # `build` job already produced, the way `tests/api/run.sh` does. Locally it
   # is `debug`, which is what every harness here builds.

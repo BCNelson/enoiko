@@ -61,7 +61,7 @@ srv_guard_db || exit 2
 
 SCRATCH_DB=""
 SCRATCH_STORAGE=""
-LOG="$(mktemp -t enoiko-upgrade-log)"
+LOG="$(upgrade_mktemp_log log)"
 
 cleanup() {
   srv_stop

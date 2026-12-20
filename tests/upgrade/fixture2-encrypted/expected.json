@@ -1,7 +1,7 @@
 {
   "fixture": "fixture2-encrypted",
-  "recorded_at": "2026-12-20T08:41:29Z",
-  "product_version": "v0.10.2-test1-132-g8e656440",
+  "recorded_at": "2026-12-20T09:36:27Z",
+  "product_version": "v0.10.2-test1-133-g85960dd0",
   "migration_head": "20261215120000",
   "postgres": {
     "major": 18
@@ -80,6 +80,9 @@
         "nextcloud": "f952ee2ac630ce01-1797728922",
         "rest": "f952ee2ac630ce01-1797728922",
         "webdav": "f952ee2ac630ce01-1797728922"
+      },
+      "thumbnails": {
+        "status": "204"
       }
     },
     {
@@ -93,6 +96,9 @@
         "nextcloud": "95d42b25a2d39f24-1797728922",
         "rest": "95d42b25a2d39f24-1797728922",
         "webdav": "95d42b25a2d39f24-1797728922"
+      },
+      "thumbnails": {
+        "status": "204"
       }
     },
     {
@@ -106,6 +112,9 @@
         "nextcloud": "b310b3a554d4b5b6-1797728922",
         "rest": "b310b3a554d4b5b6-1797728922",
         "webdav": "b310b3a554d4b5b6-1797728922"
+      },
+      "thumbnails": {
+        "status": "204"
       }
     },
     {
@@ -117,6 +126,9 @@
       "sha256": "02a4555366406bca83cdb31463d2728c9ba82fdb1f4284084fdb8d2ddfc7953f",
       "etags": {
         "rest": "81dfe93b01f8e5f1-1797728922"
+      },
+      "thumbnails": {
+        "status": "204"
       }
     },
     {
@@ -130,6 +142,11 @@
         "nextcloud": "af17f03eecb3bd5c-1797728922",
         "rest": "af17f03eecb3bd5c-1797728922",
         "webdav": "af17f03eecb3bd5c-1797728922"
+      },
+      "thumbnails": {
+        "etag": "thumb-af17f03eecb3bd5c2d34e3afb7fd0f1005e92375c8b9e52b6ca4f691f6200db3-preview-Jpeg",
+        "sha256": "48650adbde0dc298f1472b106adf0fab3b7e468d232c37e716b7c9ffe7ad9f75",
+        "status": "200"
       }
     },
     {
@@ -143,6 +160,9 @@
         "nextcloud": "f952ee2ac630ce01-1797728922",
         "rest": "f952ee2ac630ce01-1797728922",
         "webdav": "f952ee2ac630ce01-1797728922"
+      },
+      "thumbnails": {
+        "status": "204"
       }
     }
   ],

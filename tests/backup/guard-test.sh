@@ -194,6 +194,49 @@ pgdump_case "client 19 against an 18 server" 180002 "19.0" accept
 # unreadable version turns an unfamiliar build of pg_dump into a hard stop.
 pgdump_case "an unparseable client version" 180002 "not-a-version" accept
 
+
+# ─────────────────────────────────────────────────────────────
+# Portability traps the local platform cannot show you
+# ─────────────────────────────────────────────────────────────
+# `mktemp -t NAME` is portable only by accident: BSD/macOS treats NAME as a
+# prefix and appends a suffix, while GNU REQUIRES `XXXXXX` and fails with
+# "too few X's in template", printing NOTHING. A caller then holds an empty
+# path.
+#
+# Every scenario of the upgrade suite failed that way on its first CI run —
+# both replays and all seven damage cases — reporting "server did not come up"
+# while the real fault was one missing suffix in the harness. A grep is the
+# only check that can catch this on a Mac, because on a Mac the call works.
+LOG+="  — mktemp templates —"$'\n'
+# Only a template with NO `XXXXXX` is broken: GNU accepts `-t foo.XXXXXX`
+# (deprecated, but it resolves against $TMPDIR and returns a path), and macOS
+# treats the whole thing as a prefix. It is the missing suffix that yields
+# nothing. This file is excluded because it necessarily contains the string it
+# is looking for.
+if bad=$(grep -rn "mktemp -t [^ ]*" "$REPO/tests" --include="*.sh" 2>/dev/null |
+           grep -v "XXX" | grep -v "guard-test.sh:" |
+           # Comments and error messages NAME the trap on purpose — the
+           # helper's docstring and `srv_boot`'s own diagnostic both quote it.
+           grep -vE ':[[:space:]]*#' | grep -v 'echo '); then
+  LOG+="  FOUND \`mktemp -t\`, which yields an EMPTY path on GNU:"$'\n'
+  while IFS= read -r line; do LOG+="    $line"$'\n'; done <<< "$bad"
+  fail=1
+else
+  LOG+="  none: every template carries its own XXXXXX"$'\n'
+fi
+
+# And the guard that names it when it happens anyway. Without this, an empty
+# log path surfaces as `line NNN: : No such file or directory` followed by
+# `tail: cannot open ''` — which reads like the binary failed to start.
+if ( SRV_STARTUP_JOBS=disabled SRV_PORT=8099 SRV_STORAGE_PATH=/tmp \
+       srv_boot /tmp "postgres://u:p@localhost:5433/oxicloud_test" "" \
+       >/dev/null 2>&1 ); then
+  LOG+="  ACCEPTED an empty log path"$'\n'
+  fail=1
+else
+  LOG+="  refuses an empty log path"$'\n'
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "GUARD HAS HOLES — every case, so the direction of the drift is visible:"
   printf '%s' "$LOG"

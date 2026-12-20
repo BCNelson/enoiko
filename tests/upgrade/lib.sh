@@ -302,6 +302,25 @@ upgrade_mktemp_dir() {
   mktemp -d "/tmp/enoiko-upgrade-$1.XXXXXX"
 }
 
+# The same, for a FILE — and for the same reason, which CI had to teach twice.
+#
+# `mktemp -t NAME` is portable only by accident. BSD/macOS treats NAME as a
+# prefix and appends its own suffix; GNU REQUIRES the template to contain
+# `XXXXXX` and fails outright without it. So `mktemp -t enoiko-upgrade-log`
+# worked here and produced an EMPTY string on Linux, after which the server's
+# output was redirected to nothing and `srv_boot` reported "server did not
+# come up; last lines of :" — the empty path being the only clue, in a message
+# that reads like the binary failed.
+#
+# Every scenario in the suite died that way on the first CI run: both replays
+# and all seven damage cases, all at "could not run (exit 2)".
+#
+# `upgrade_mktemp_dir` already existed for the directory half of this trap.
+# One helper for each, so the next caller cannot reintroduce it.
+upgrade_mktemp_log() {
+  mktemp "/tmp/enoiko-upgrade-$1.XXXXXX"
+}
+
 # A token for the fixture's admin, for the endpoints the shell drives itself.
 upgrade_login() {
   local user="$1" pass="$2"

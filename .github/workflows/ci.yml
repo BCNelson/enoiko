@@ -1445,9 +1445,20 @@ jobs:
       # cluster's version, which is not necessarily the newest installed.
       - name: Install the Postgres 18 client
         run: |
+          # PGDG is NOT configured on the runner. The `pgdg22.04` in the
+          # pre-installed client's version string says only that IT was built
+          # from PGDG at image-build time — the repo itself is absent, so a
+          # bare install fails with "E: Unable to locate package
+          # postgresql-client-18". `apt.postgresql.org.sh` is Postgres's own
+          # installer; it adds the key and the sources list for this release.
           sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-client-18
           echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
+          # Fail here, loudly, rather than in the middle of the chain: the
+          # whole point of this step is that pg_dump can dump an 18 server.
+          /usr/lib/postgresql/18/bin/pg_dump --version
 
       - name: Run the backup suite
         run: bash tests/backup/run.sh

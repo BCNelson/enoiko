@@ -116,6 +116,22 @@ pub struct FileFact {
     /// `FileDto::etag`, so they must agree with each other as well as with the
     /// recorded value — a divergence between surfaces is its own regression.
     pub etags: BTreeMap<String, String>,
+
+    /// What `GET …/thumbnail/{size}` answers: its status, its ETag and the
+    /// sha256 of the bytes it served.
+    ///
+    /// A derived artefact needs no fixture of its own to be checkable — the
+    /// question is whether the SAME source still yields the SAME thumbnail.
+    /// The ETag is `ThumbnailService::thumbnail_content_id`, which is an
+    /// uploaded preview's own hash, else a derived thumbnail's own hash, else
+    /// a source-keyed form, so a change in it means either the derivation or
+    /// the pipeline's output moved. The body hash catches the case the ETag
+    /// cannot: identical identity, different bytes.
+    ///
+    /// Empty in a fixture recorded before this field existed — "not
+    /// verifiable", never "no thumbnails".
+    #[serde(default)]
+    pub thumbnails: BTreeMap<String, String>,
 }
 
 /// The product's own audit of itself: `consistency_batch?deep=true`.
@@ -507,6 +523,21 @@ impl Keyed for FileFact {
                 v,
             ));
         }
+        // Same reasoning, per aspect: "thumbnails changed" would leave the
+        // reader to work out whether the identity moved, the bytes moved, or
+        // the endpoint stopped answering — three quite different faults.
+        for (aspect, field) in [
+            ("status", "thumb:status"),
+            ("etag", "thumb:etag"),
+            ("sha256", "thumb:sha256"),
+        ] {
+            let v = self
+                .thumbnails
+                .get(aspect)
+                .cloned()
+                .unwrap_or_else(|| "<absent>".into());
+            out.push((field, v));
+        }
         out
     }
 }
@@ -740,6 +771,7 @@ mod tests {
             mime: "text/plain".into(),
             sha256: sha.into(),
             etags,
+            thumbnails: BTreeMap::new(),
         }
     }
 

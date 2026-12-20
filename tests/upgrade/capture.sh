@@ -46,7 +46,7 @@ done
 srv_guard_db || exit 1
 
 SEED_STORAGE=""
-LOG="$(mktemp -t enoiko-upgrade-capture-log)"
+LOG="$(upgrade_mktemp_log capture-log)"
 
 cleanup() {
   srv_stop
