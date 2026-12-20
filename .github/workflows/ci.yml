@@ -1451,9 +1451,18 @@ jobs:
           # bare install fails with "E: Unable to locate package
           # postgresql-client-18". `apt.postgresql.org.sh` is Postgres's own
           # installer; it adds the key and the sources list for this release.
+          # The repo added explicitly rather than through
+          # `apt.postgresql.org.sh`: that script is official but interactive,
+          # and pulls in `postgresql-common` (and its perl dependencies) just
+          # to drop two files. Verified that `jammy-pgdg` publishes
+          # postgresql-client-18 before relying on it.
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc]" \
+            "https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y postgresql-common
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-client-18
           echo "/usr/lib/postgresql/18/bin" >> "$GITHUB_PATH"
           # Fail here, loudly, rather than in the middle of the chain: the
