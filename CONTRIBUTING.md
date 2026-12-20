@@ -138,6 +138,27 @@ can still be declined as out of scope, and an unpopular one can still be built
 because it serves the ~10k-user target that today's voters do not yet
 represent.
 
+**Tests and benchmarks never touch port 5432.** That port is where your own
+development Postgres lives (`docker compose up -d postgres`, per the README).
+A suite that connects there can drop schemas, wipe tables and leave a fixture
+behind in the database you were working in — and the damage is indistinguishable
+from a bug in whatever you were debugging.
+
+The test Postgres runs on **5433** — `tests/common/spawn-db.sh` brings it up
+from `tests/common/docker-compose.test.yml` as the `postgres-test` service, with
+user, password and database all `oxicloud_test`. Every suite that needs a
+database already calls that script; use it rather than starting your own, and
+the port is right by construction. CI connects on 5432 because its Postgres is
+a disposable service container with nothing to lose — locally, 5432 is yours.
+
+A second guard backs the convention up, because a convention alone is not
+enough: `TEST_DB_DISCRIMINATOR` requires the connection URL to contain
+`oxicloud_test`, and the integration helpers refuse to run against anything
+else. If you point a suite at a database called `enoiko_dev`, it stops rather
+than doing as it is told. New test fixtures and benchmarks must keep that
+property — take the URL from `test_db_url()` instead of building one, and
+neither the port nor the guard can be got wrong by accident.
+
 **The working language is English** — issues, pull requests, commit messages
 and chat. Several of us share other languages; using one in a thread quietly
 excludes everybody else from a decision they cannot read.
