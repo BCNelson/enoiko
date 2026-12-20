@@ -1,0 +1,143 @@
+name: Image Security Audit
+
+# `cargo audit` covers Rust crates only. The published image also ships the
+# Alpine userland, musl and ffmpeg — a large attack surface that nothing else
+# here watches. See issue #68.
+#
+# It matters more than it looks because `Dockerfile:170` pins the runtime base
+# to an exact patch, `alpine:3.24.0`. That is good for reproducibility and bad
+# for patching: Alpine security updates arrive only when someone bumps that
+# line, so without a scan the CVEs accumulate silently in the artefact users
+# actually run.
+#
+# The target is the PUBLISHED image, not one built here: it audits what people
+# are running, and costs a pull instead of a full Rust release build. There is
+# no `latest` tag — the registry publishes `main` and release tags — so `main`
+# is the default, being the image built from the default branch.
+on:
+  schedule:
+    # 05:00 UTC — after load-nightly (03:00) and the cargo audit (04:00), so the
+    # three never contend for a runner.
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      image:
+        description: 'Image ref to scan (default: the main-branch image)'
+        required: false
+        default: 'ghcr.io/enoiko/enoiko:main'
+
+permissions:
+  contents: read
+
+jobs:
+  image-audit:
+    name: Trivy — published image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+      # Only the scheduled/dispatched run files an issue; see the audit job in
+      # ci.yml for the same lock-and-refresh pattern, proven in issue #66.
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Resolve the image to scan
+        id: target
+        run: echo "image=${{ inputs.image || 'ghcr.io/enoiko/enoiko:main' }}" >> "$GITHUB_OUTPUT"
+
+      # Fixed HIGH/CRITICAL only. `ignore-unfixed` is deliberate rather than
+      # lenient: a finding with no upstream fix cannot be actioned by
+      # rebuilding, so including it makes the job permanently red, and a job
+      # that is always red is a job nobody reads. Unfixed findings are still
+      # reported, by the non-failing step below.
+      - name: Scan for fixed HIGH/CRITICAL
+        uses: aquasecurity/trivy-action@0.36.0
+        with:
+          image-ref: ${{ steps.target.outputs.image }}
+          format: table
+          output: trivy.out
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+          trivyignores: .trivyignore
+
+      # Runs even when the gate above passed, so an operator can see what is
+      # outstanding-but-unfixable without that blocking the build.
+      - name: Report unfixed findings (informational)
+        if: always()
+        uses: aquasecurity/trivy-action@0.36.0
+        with:
+          image-ref: ${{ steps.target.outputs.image }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: '0'
+
+      - name: Describe the findings
+        if: failure()
+        env:
+          IMAGE: ${{ steps.target.outputs.image }}
+        run: |
+          {
+            echo "> [!IMPORTANT]"
+            echo "> **This is fixed by REBUILDING and republishing, not by a code change.**"
+            echo "> The usual remedy is bumping the \`alpine:3.24.0\` pin in \`Dockerfile\`"
+            echo "> (line 170) or the \`apk\` packages above it, then publishing again."
+            echo
+            echo "Trivy found fixed HIGH/CRITICAL vulnerabilities in \`$IMAGE\`."
+            echo "\`cargo audit\` cannot see these — they are Alpine packages, musl or"
+            echo "ffmpeg, not Rust crates."
+            echo
+            echo '```'
+            tail -c 60000 trivy.out
+            echo '```'
+            echo
+            echo "Findings that are not actionable belong in \`.trivyignore\` with a"
+            echo "reason, the same convention \`.cargo/audit.toml\` uses. Unfixed"
+            echo "findings are excluded from the gate by design and listed in the run."
+            echo
+            echo "_Image \`$IMAGE\` · refreshed $(date -u '+%Y-%m-%d %H:%M UTC') by"
+            echo "[run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})._"
+            echo "_This issue is rewritten by each run, so it shows the CURRENT findings._"
+          } > image-issue.md
+
+      # The lock. Without it a persisting finding files a fresh issue nightly;
+      # a week to rebuild would leave seven identical ones. Keyed on a label
+      # used by nothing else, and deliberately NOT the cargo audit's label, so
+      # the two audits never overwrite each other's issue.
+      - name: Find an open image-audit issue
+        id: existing
+        if: failure() && github.repository == 'Enoiko/enoiko'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+                  --label security-audit-image --state open --limit 1 \
+                  --json number --jq '.[0].number // empty')
+          echo "number=$num" >> "$GITHUB_OUTPUT"
+          if [ -n "$num" ]; then
+            echo "::notice::refreshing existing issue #$num instead of filing another"
+          fi
+
+      - name: Refresh the open issue
+        if: failure() && steps.existing.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue edit "${{ steps.existing.outputs.number }}" \
+            --repo "$GITHUB_REPOSITORY" --body-file image-issue.md
+
+      - name: Open an issue
+        if: |
+          failure() && github.repository == 'Enoiko/enoiko' &&
+          steps.existing.outputs.number == ''
+        uses: peter-evans/create-issue-from-file@v6
+        with:
+          title: "Image security audit: fixed HIGH/CRITICAL in the published image"
+          content-filepath: image-issue.md
+          labels: |
+            security-audit-image
+            dependencies

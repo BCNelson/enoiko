@@ -1,0 +1,18 @@
+# Vulnerabilities accepted for the published container image, scanned nightly
+# by .github/workflows/image-audit.yml.
+#
+# Same convention as .cargo/audit.toml: one entry per CVE, each with a reason
+# stating WHY it does not apply here — not merely that it is noisy. An entry
+# with no reason is indistinguishable from a mute, and a reviewer cannot tell
+# a considered exception from someone silencing a red build.
+#
+# An entry here is a PRE-APPROVED EXCEPTION, so it keeps applying if the same
+# CVE returns in a later base image. Re-read the reason when bumping the
+# Alpine pin rather than assuming it still holds.
+#
+# Findings with no upstream fix are already excluded by the job
+# (`ignore-unfixed: true`) because rebuilding cannot clear them; they do not
+# need an entry here. Add one only for a FIXED vulnerability you are choosing
+# not to act on, and say when that choice expires.
+#
+# Format: one CVE id per line.
