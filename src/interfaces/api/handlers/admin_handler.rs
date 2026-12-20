@@ -65,7 +65,9 @@ struct AdminUsersPageResponse {
 /// CRUD would let admins configure mounts that silently don't work).
 pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
     use super::admin_external_mounts as ext_mounts;
-    let mut router = GatedRouter::new().merge(super::admin_appearance_handler::routes());
+    let mut router = GatedRouter::new()
+        .merge(super::admin_appearance_handler::routes())
+        .merge(super::admin_security_rules_handler::routes());
 
     // External file mounts — CRUD registered only when the feature
     // is enabled server-side. Matches the pattern used for the

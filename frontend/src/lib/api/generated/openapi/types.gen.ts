@@ -4541,6 +4541,8 @@ export type OutgoingResourceItemDto = {
     resource_type: ResourceTypeDto;
 };
 
+export type OverrideStateDto = 'disabled' | 'log';
+
 /**
  * A DTO to represent pagination information
  */
@@ -6231,6 +6233,14 @@ export type SessionsPageDto = {
     sessions: Array<SessionSummaryDto>;
 };
 
+export type SetOverrideRequest = {
+    /**
+     * Why — required, shown in the panel and the audit log.
+     */
+    reason: string;
+    state: OverrideStateDto;
+};
+
 /**
  * DTO for the one-time initial admin setup endpoint (`/api/setup`).
  * Available only when the system is not yet initialized (no admin exists).
@@ -7116,6 +7126,17 @@ export type UpdateUserRoleDto = {
  */
 export type UpgradeToInternalDto = {
     password?: string | null;
+};
+
+export type UploadBundleRequest = {
+    /**
+     * `bundle.json`, base64-encoded so the exact signed bytes survive.
+     */
+    bundle: string;
+    /**
+     * `bundle.json.sig`, base64-encoded (DER or raw r‖s inside).
+     */
+    signature: string;
 };
 
 /**
@@ -8909,6 +8930,138 @@ export type ClearSearchCacheResponses = {
 };
 
 export type ClearSearchCacheResponse = ClearSearchCacheResponses[keyof ClearSearchCacheResponses];
+
+export type GetSecurityRulesData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/admin/security-rules';
+};
+
+export type GetSecurityRulesErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+};
+
+export type GetSecurityRulesResponses = {
+    /**
+     * Feeds, active rules, overrides
+     */
+    200: unknown;
+};
+
+export type ClearRuleOverrideData = {
+    body?: never;
+    path: {
+        feed: string;
+        rule_id: string;
+    };
+    query?: never;
+    url: '/api/admin/security-rules/{feed}/rules/{rule_id}/override';
+};
+
+export type ClearRuleOverrideErrors = {
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+    /**
+     * Unknown feed
+     */
+    404: unknown;
+};
+
+export type ClearRuleOverrideResponses = {
+    /**
+     * Override removed (or there was none)
+     */
+    204: void;
+};
+
+export type ClearRuleOverrideResponse = ClearRuleOverrideResponses[keyof ClearRuleOverrideResponses];
+
+export type SetRuleOverrideData = {
+    body: SetOverrideRequest;
+    path: {
+        feed: string;
+        rule_id: string;
+    };
+    query?: never;
+    url: '/api/admin/security-rules/{feed}/rules/{rule_id}/override';
+};
+
+export type SetRuleOverrideErrors = {
+    /**
+     * Reason missing
+     */
+    400: unknown;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+    /**
+     * Unknown feed or rule
+     */
+    404: unknown;
+};
+
+export type SetRuleOverrideResponses = {
+    /**
+     * Override set for the rule's current revision
+     */
+    204: void;
+};
+
+export type SetRuleOverrideResponse = SetRuleOverrideResponses[keyof SetRuleOverrideResponses];
+
+export type UploadBundleData = {
+    body: UploadBundleRequest;
+    path: {
+        feed: string;
+    };
+    query?: never;
+    url: '/api/admin/security-rules/{feed}/upload';
+};
+
+export type UploadBundleErrors = {
+    /**
+     * Bundle rejected (bad signature, serial regression, …)
+     */
+    400: unknown;
+    /**
+     * Authentication required
+     */
+    401: unknown;
+    /**
+     * Administrator required
+     */
+    403: unknown;
+    /**
+     * Unknown feed
+     */
+    404: unknown;
+};
+
+export type UploadBundleResponses = {
+    /**
+     * Bundle verified; `applied` is false if it was already current
+     */
+    200: unknown;
+};
 
 export type ListSessionsData = {
     body?: never;

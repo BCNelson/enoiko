@@ -1528,7 +1528,16 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
         //    surfaces) is wrapped. New protocol routers added later
         //    only have to be merged before this point to get tracing
         //    for free — no second site to remember to update.
+        //
+        // The emergency security-rules filter sits just inside TraceLayer:
+        // it runs after request-id/trace (block lines carry both from the
+        // span) and before routing and every auth layer, on every surface
+        // merged above. Empty rule set (the normal state) = one atomic load.
         app = app
+            .layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                interfaces::middleware::security_rules::security_rules_layer,
+            ))
             .layer(TraceLayer::new_for_http().make_span_with(ClientIpMakeSpan))
             .layer(PropagateRequestIdLayer::x_request_id())
             .layer(SetRequestIdLayer::x_request_id(UuidRequestId));

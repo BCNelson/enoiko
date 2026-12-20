@@ -1019,7 +1019,13 @@ mod integration_tests {
 
         let report = report.expect("restore must succeed");
         assert_eq!(report.target_database, target);
-        assert_eq!(report.bundle_head, "20261215120000");
+        // The bundle was dumped from a fully migrated database, so its head
+        // is the newest embedded migration. Derived rather than written out:
+        // a literal here fails every PR that adds a migration.
+        assert_eq!(
+            report.bundle_head,
+            RestoreCapabilities::current().migration_head.to_string()
+        );
     }
 
     /// Pre-flight refuses before creating anything. The database must not

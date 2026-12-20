@@ -2916,6 +2916,32 @@ impl AppServiceFactory {
                 .with_forced_default(self.config.themes.force_default),
         );
 
+        // 8b. Emergency security rules. The holder is always present (empty
+        //     = no-op filter); the feed service resolves configured feeds and
+        //     refuses the boot on a feed the operator configured but that
+        //     can't work, rather than run silently unprotected.
+        let security_rules =
+            Arc::new(crate::infrastructure::services::security_rules::SecurityRules::new());
+        let security_rules_feed = {
+            use crate::infrastructure::services::security_rules::feed::resolve_feeds;
+            let (feeds, notices) = resolve_feeds(&self.config.security_rules)
+                .unwrap_or_else(|e| panic!("emergency security rules: {e}"));
+            Arc::new(
+                crate::infrastructure::services::security_rules_feed_service::SecurityRulesFeedService::new(
+                    security_rules.clone(),
+                    feeds,
+                    notices,
+                    Some(crate::infrastructure::repositories::pg::security_rules_pg_repository::SecurityRulesPgRepository::new(
+                        maintenance_pool.clone(),
+                    )),
+                    self.config.security_rules.poll_interval,
+                ),
+            )
+        };
+        // Apply the last accepted bundles BEFORE the server accepts
+        // requests, so a restart is never an unprotected window.
+        security_rules_feed.load_persisted().await;
+
         // 9. Assemble final AppState
         let mut app_state = AppState {
             theme_service,
@@ -2980,6 +3006,8 @@ impl AppServiceFactory {
             registration_enabled,
             backend_write_gate: backend_write_gate.clone(),
             ops_banner_service: ops_banner_service.clone(),
+            security_rules,
+            security_rules_feed: security_rules_feed.clone(),
             migration_progress: Arc::new(std::sync::RwLock::new(None)),
             rotation_progress: Arc::new(std::sync::RwLock::new(None)),
             drive_repo: drive_repo.clone(),
@@ -3298,6 +3326,14 @@ impl AppServiceFactory {
         .register(&app_state.core.job_registry)
         .await;
         }
+
+        // Emergency security rules feed poll. Registered only when a feed
+        // is configured (see `SecurityRulesFeedService::register`).
+        let _ = app_state
+            .security_rules_feed
+            .clone()
+            .register(&app_state.core.job_registry)
+            .await;
 
         // Ops banner expiry sweep. Removes banners whose
         // `expires_at` has passed; fires every 10 minutes. Lives
@@ -4832,6 +4868,19 @@ pub struct AppState {
     /// `application::services::ops_banner_service` for the design.
     pub ops_banner_service:
         Arc<crate::application::services::ops_banner_service::OpsBannerService>,
+
+    /// Emergency security rules — the active set the request filter
+    /// evaluates. Always present; empty is the normal state and costs
+    /// the middleware one atomic load. The feed job swaps new sets in.
+    /// See `infrastructure::services::security_rules`.
+    pub security_rules:
+        Arc<crate::infrastructure::services::security_rules::SecurityRules>,
+    /// Feed polling + admin operations (overrides, upload, status) for
+    /// the emergency security rules. Always present; with no feeds
+    /// configured its job is not registered.
+    pub security_rules_feed: Arc<
+        crate::infrastructure::services::security_rules_feed_service::SecurityRulesFeedService,
+    >,
 
     /// Typed-reason backend write-lock gate. One holder at a time;
     /// variants cover migration, backup, rotation, and the

@@ -6,6 +6,7 @@ pub mod locale;
 pub mod policy;
 pub mod rate_limit;
 pub mod security_headers;
+pub mod security_rules;
 pub mod server_status;
 pub mod trace_span;
 pub mod trusted_proxy;

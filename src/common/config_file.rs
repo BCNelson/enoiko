@@ -264,6 +264,14 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_MAX_MB"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_TIMEOUT_SECS"),
     // ── [integrations] ─────────────────────────────────────────────────────────
+    ("integrations", "OXICLOUD_SECURITY_RULES_FEEDS"),
+    ("integrations", "OXICLOUD_SECURITY_RULES_POLL_SECONDS"),
+    ("integrations", "OXICLOUD_SECURITY_RULES_UPSTREAM_ENABLED"),
+    (
+        "integrations",
+        "OXICLOUD_SECURITY_RULES_UPSTREAM_PUBLIC_KEYS",
+    ),
+    ("integrations", "OXICLOUD_SECURITY_RULES_UPSTREAM_URL"),
     ("integrations", "OXICLOUD_SMTP_FROM"),
     ("integrations", "OXICLOUD_SMTP_HOST"),
     ("integrations", "OXICLOUD_SMTP_MOCK"),

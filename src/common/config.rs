@@ -3417,6 +3417,92 @@ fn parse_scheduled_job(raw: &str) -> Result<ScheduledJob, String> {
     })
 }
 
+/// Emergency security rule feeds — `OXICLOUD_SECURITY_RULES_*`.
+///
+/// The upstream feed is on by default; turning it off is an explicit
+/// operator choice, logged at startup. Forks and patched builds add their
+/// own feeds through `OXICLOUD_SECURITY_RULES_FEEDS`, a JSON array:
+///
+/// ```text
+/// OXICLOUD_SECURITY_RULES_FEEDS='[{"name":"acme","url":"https://acme.example/rules/bundle.json",
+///                                  "public_keys":["MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE..."]}]'
+/// ```
+///
+/// A malformed value refuses the boot: an operator who configured a feed
+/// must not end up silently unprotected. Keys and URLs are validated when
+/// the feed service is built (`security_rules::feed::resolve_feeds`).
+#[derive(Debug, Clone)]
+pub struct SecurityRulesConfig {
+    /// `OXICLOUD_SECURITY_RULES_UPSTREAM_ENABLED` (default `true`).
+    pub upstream_enabled: bool,
+    /// `OXICLOUD_SECURITY_RULES_UPSTREAM_URL` — override the built-in URL.
+    pub upstream_url: Option<String>,
+    /// `OXICLOUD_SECURITY_RULES_UPSTREAM_PUBLIC_KEYS` — comma-separated
+    /// base64 SPKI keys replacing the built-in ones (at most two).
+    pub upstream_public_keys: Option<Vec<String>>,
+    /// `OXICLOUD_SECURITY_RULES_FEEDS` — additional feeds.
+    pub extra_feeds: Vec<SecurityRulesFeedConfig>,
+    /// `OXICLOUD_SECURITY_RULES_POLL_SECONDS` (default 300, minimum 60).
+    pub poll_interval: std::time::Duration,
+}
+
+impl Default for SecurityRulesConfig {
+    fn default() -> Self {
+        Self {
+            upstream_enabled: true,
+            upstream_url: None,
+            upstream_public_keys: None,
+            extra_feeds: Vec::new(),
+            poll_interval: std::time::Duration::from_secs(300),
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityRulesFeedConfig {
+    pub name: String,
+    pub url: String,
+    pub public_keys: Vec<String>,
+}
+
+impl SecurityRulesConfig {
+    fn apply_env(&mut self) {
+        if let Ok(raw) = env::var("OXICLOUD_SECURITY_RULES_UPSTREAM_ENABLED") {
+            self.upstream_enabled = raw.trim().parse::<bool>().unwrap_or_else(|e| {
+                panic!("OXICLOUD_SECURITY_RULES_UPSTREAM_ENABLED={raw:?}: {e}")
+            });
+        }
+        self.upstream_url = env::var("OXICLOUD_SECURITY_RULES_UPSTREAM_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if let Ok(raw) = env::var("OXICLOUD_SECURITY_RULES_UPSTREAM_PUBLIC_KEYS")
+            && !raw.trim().is_empty()
+        {
+            self.upstream_public_keys = Some(
+                raw.split(',')
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+                    .collect(),
+            );
+        }
+        if let Ok(raw) = env::var("OXICLOUD_SECURITY_RULES_FEEDS")
+            && !raw.trim().is_empty()
+        {
+            self.extra_feeds = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("OXICLOUD_SECURITY_RULES_FEEDS is not valid: {e}"));
+        }
+        if let Ok(raw) = env::var("OXICLOUD_SECURITY_RULES_POLL_SECONDS") {
+            let secs: u64 = raw
+                .trim()
+                .parse()
+                .unwrap_or_else(|e| panic!("OXICLOUD_SECURITY_RULES_POLL_SECONDS={raw:?}: {e}"));
+            self.poll_interval = std::time::Duration::from_secs(secs.max(60));
+        }
+    }
+}
+
 /// The outbound webhook transport — `OXICLOUD_WEBHOOK_*`.
 ///
 /// Deliberately NOT scoped to jobs. This is a destination, in the same
@@ -4042,6 +4128,9 @@ pub struct AppConfig {
     /// Outbound webhook destination. See [`WebhookConfig`].
     pub webhook: WebhookConfig,
 
+    /// Emergency security rule feeds. See [`SecurityRulesConfig`].
+    pub security_rules: SecurityRulesConfig,
+
     /// Which job findings are worth sending there. See
     /// [`JobsNotifyConfig`].
     pub jobs_notify: JobsNotifyConfig,
@@ -4265,6 +4354,7 @@ impl Default for AppConfig {
             startup_jobs: parse_startup_jobs(DEFAULT_STARTUP_JOBS),
             scheduled_jobs: parse_scheduled_jobs(DEFAULT_SCHEDULED_JOBS),
             webhook: WebhookConfig::default(),
+            security_rules: SecurityRulesConfig::default(),
             jobs_notify: JobsNotifyConfig::default(),
             reuse_port: false,
             video_thumbnails: VideoThumbnailConfig::default(),
@@ -4436,6 +4526,7 @@ impl AppConfig {
             config.jobs_notify.email_to = parse_notify_emails(&raw)
                 .unwrap_or_else(|e| panic!("OXICLOUD_JOBS_NOTIFY_EMAIL_TO: {e}"));
         }
+        config.security_rules.apply_env();
         // The webhook transport is not jobs-scoped — see `WebhookConfig`.
         config.webhook.url = non_empty_url(env::var("OXICLOUD_WEBHOOK_URL"));
         if let Ok(raw) = env::var("OXICLOUD_WEBHOOK_FORMAT") {

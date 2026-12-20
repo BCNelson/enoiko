@@ -44,3 +44,4 @@ pub mod wopi_handler;
 pub type ApiResult<T> = Result<T, (axum::http::StatusCode, String)>;
 
 pub mod admin_appearance_handler;
+pub mod admin_security_rules_handler;

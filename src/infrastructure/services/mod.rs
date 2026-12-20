@@ -85,6 +85,8 @@ pub mod rt_ticket_store;
 pub mod s3_blob_backend;
 pub mod satellites_consistency_service;
 pub mod search_index;
+pub mod security_rules;
+pub mod security_rules_feed_service;
 pub mod session_cleanup_service;
 pub mod session_liveness_gauges;
 pub mod share_ring;

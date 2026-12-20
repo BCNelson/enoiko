@@ -3236,6 +3236,213 @@
         }
       }
     },
+    "/api/admin/security-rules": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "get_security_rules",
+        "responses": {
+          "200": {
+            "description": "Feeds, active rules, overrides"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-enoiko-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:ro"
+          ]
+        }
+      }
+    },
+    "/api/admin/security-rules/{feed}/rules/{rule_id}/override": {
+      "put": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "set_rule_override",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetOverrideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Override set for the rule's current revision"
+          },
+          "400": {
+            "description": "Reason missing"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "404": {
+            "description": "Unknown feed or rule"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-enoiko-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      },
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "clear_rule_override",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rule_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Override removed (or there was none)"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "404": {
+            "description": "Unknown feed"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-enoiko-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
+    "/api/admin/security-rules/{feed}/upload": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "description": "Requires the deployment administrator role; enforced by the compiled policy declared on the `/api/admin` nest.",
+        "operationId": "upload_bundle",
+        "parameters": [
+          {
+            "name": "feed",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadBundleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Bundle verified; `applied` is false if it was already current"
+          },
+          "400": {
+            "description": "Bundle rejected (bad signature, serial regression, …)"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Administrator required"
+          },
+          "404": {
+            "description": "Unknown feed"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-enoiko-policy": {
+          "principal": "user",
+          "role": "admin",
+          "scope": [
+            "admin:rw"
+          ]
+        }
+      }
+    },
     "/api/admin/sessions": {
       "get": {
         "tags": [
@@ -23928,6 +24135,13 @@
           }
         }
       },
+      "OverrideStateDto": {
+        "type": "string",
+        "enum": [
+          "disabled",
+          "log"
+        ]
+      },
       "PaginationDto": {
         "type": "object",
         "description": "A DTO to represent pagination information",
@@ -25980,6 +26194,23 @@
           }
         }
       },
+      "SetOverrideRequest": {
+        "type": "object",
+        "required": [
+          "state",
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why — required, shown in the panel and the audit log."
+          },
+          "state": {
+            "$ref": "#/components/schemas/OverrideStateDto"
+          }
+        },
+        "additionalProperties": false
+      },
       "SetupAdminDto": {
         "type": "object",
         "description": "DTO for the one-time initial admin setup endpoint (`/api/setup`).\nAvailable only when the system is not yet initialized (no admin exists).",
@@ -27254,6 +27485,24 @@
             ]
           }
         }
+      },
+      "UploadBundleRequest": {
+        "type": "object",
+        "required": [
+          "bundle",
+          "signature"
+        ],
+        "properties": {
+          "bundle": {
+            "type": "string",
+            "description": "`bundle.json`, base64-encoded so the exact signed bytes survive."
+          },
+          "signature": {
+            "type": "string",
+            "description": "`bundle.json.sig`, base64-encoded (DER or raw r‖s inside)."
+          }
+        },
+        "additionalProperties": false
       },
       "UploadPreflightRequest": {
         "type": "object",

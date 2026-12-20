@@ -97,6 +97,10 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         handlers::admin_appearance_handler::get_appearance,
         handlers::admin_appearance_handler::reload_themes,
         handlers::admin_appearance_handler::select_theme,
+        handlers::admin_security_rules_handler::get_security_rules,
+        handlers::admin_security_rules_handler::set_rule_override,
+        handlers::admin_security_rules_handler::clear_rule_override,
+        handlers::admin_security_rules_handler::upload_bundle,
         // Auth handlers (public, protected, OIDC)
         handlers::auth_handler::register,
         handlers::auth_handler::login,
