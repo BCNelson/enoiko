@@ -1,6 +1,16 @@
 name: CI
 
 on:
+  # Daily, for the security audit ONLY. Every other job gates on a path
+  # filter that needs a base commit to diff against, and a scheduled run has
+  # none — so `changes` skips and everything downstream skips with it.
+  #
+  # The audit needs this because advisories are published continuously while
+  # CI only runs on a push: across a quiet weekend an instance can become
+  # vulnerable with nothing reporting it. 04:00 UTC, offset from
+  # load-nightly's 03:00 so the two do not contend.
+  schedule:
+    - cron: '0 4 * * *'
   # The merge QUEUE builds a temporary `gh-readonly-queue/main/...` branch and
   # fires `merge_group`. Without this trigger nothing runs there, so a
   # required check never reports, and the queue entry waits out
@@ -29,6 +39,10 @@ jobs:
 
   # Detect which parts of the codebase changed
   changes:
+    # Not on a schedule: `dorny/paths-filter` needs a base commit to diff
+    # against and a cron run has none, so its outputs would be meaningless.
+    # Skipping here is what makes the scheduled run audit-only.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
@@ -887,13 +901,23 @@ jobs:
   rust-audit:
     name: Security Audit
     needs: changes
+    # `always()` because the SCHEDULED run has no `changes` job to depend on —
+    # it is gated off, so without this the audit would skip with it.
+    #
     # Full suite on a merge group — see the `merge_group:` note at the top.
     if: |
-      github.event_name == 'merge_group' ||
-      (needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust_audit == 'true')
+      always() && (
+        github.event_name == 'schedule' ||
+        github.event_name == 'merge_group' ||
+        needs.changes.outputs.backend == 'true' ||
+        needs.changes.outputs.rust_audit == 'true'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Only the scheduled run opens an issue; a PR reports through its own
+      # failed check, where the author is already looking.
+      issues: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -901,7 +925,60 @@ jobs:
       - name: Install cargo-audit
         run: cargo install cargo-audit --version 0.23.0 --locked
       - name: Audit locked dependencies
-        run: cargo audit --file Cargo.lock
+        id: audit
+        # Retried: the advisory database is cloned from github.com on every
+        # run and that fetch fails transiently — it took main red once with
+        # "Transport handshake failed", which is not a finding and must not
+        # open an issue. Three attempts, then a real failure.
+        #
+        # `--file Cargo.lock` from the repo root, so `.cargo/audit.toml` is
+        # read: 17 advisories are ignored there with a documented reason each,
+        # and an audit that bypassed the file would report every one of them
+        # every night.
+        run: |
+          for attempt in 1 2 3; do
+            if cargo audit --file Cargo.lock 2>&1 | tee audit.out; then
+              exit 0
+            fi
+            if ! grep -qi 'could not fetch advisory database\|handshake\|timed out' audit.out; then
+              echo "::error::cargo audit reported findings"
+              exit 1
+            fi
+            echo "advisory DB fetch failed (attempt $attempt) — retrying"
+            sleep $((attempt * 15))
+          done
+          echo "::error::could not fetch the advisory database after 3 attempts"
+          exit 1
+      - name: Describe the findings
+        if: failure() && github.event_name == 'schedule'
+        run: |
+          {
+            echo "A scheduled \`cargo audit\` found something that was not there"
+            echo "when CI last ran on a push. Advisories are published continuously;"
+            echo "this job exists to notice them between commits."
+            echo
+            echo '```'
+            tail -c 60000 audit.out
+            echo '```'
+            echo
+            echo "Ignores live in \`.cargo/audit.toml\`, each with a reason. If this"
+            echo "finding is not actionable, add it there rather than muting the job —"
+            echo "and note that a stale ignore is a pre-approved exception for a"
+            echo "vulnerability that may return."
+            echo
+            echo "_Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}_"
+          } > audit-issue.md
+      - name: Open an issue
+        # Scheduled only, and not on forks — a fork with issues disabled would
+        # fail the step and mask the audit result that caused it.
+        if: failure() && github.event_name == 'schedule' && github.repository == 'Enoiko/enoiko'
+        uses: peter-evans/create-issue-from-file@v6
+        with:
+          title: "Security audit: new finding on main"
+          content-filepath: audit-issue.md
+          labels: |
+            dependencies
+            rust
 
   build:
     name: Build
