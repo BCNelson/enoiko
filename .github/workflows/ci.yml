@@ -948,9 +948,16 @@ jobs:
         # which is always 0. The audit would have passed every night with
         # findings in the output and nothing would ever have been reported.
         # Redirect to the file and `cat` it, so the status is cargo's own.
+        #
+        # `--color never` overrides this workflow's `CARGO_TERM_COLOR: always`
+        # for this step alone. That setting is right for the Actions log, which
+        # renders colour, but `audit.out` is pasted verbatim into a GitHub
+        # issue, where the escapes render as literal `^[[0m^[[1m^[[32m` noise —
+        # issue #66 from the first rehearsal is the evidence. It also makes
+        # `gh run view --log` readable for this step.
         run: |
           for attempt in 1 2 3; do
-            if cargo audit --file Cargo.lock > audit.out 2>&1; then
+            if cargo audit --color never --file Cargo.lock > audit.out 2>&1; then
               cat audit.out
               exit 0
             fi
