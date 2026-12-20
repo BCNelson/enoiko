@@ -1005,6 +1005,42 @@ jobs:
             echo "_This issue is rewritten by each nightly run, so it shows the CURRENT"
             echo "findings rather than the night it first broke._"
           } > audit-issue.md
+      - name: Close the open issue once the audit is clean
+        # The other half of the loop. Without it the robot files issues and
+        # never resolves them: the label fills with advisories that were fixed
+        # weeks ago, and within a few months nobody reads it — the same decay
+        # the duplicate-lock exists to prevent, only slower.
+        #
+        # A pass is ambiguous on purpose and closing is right either way: it
+        # means the advisory was fixed, OR that it was accepted into
+        # `.cargo/audit.toml` with a stated reason. Both are resolutions, and
+        # the second was a deliberate human act.
+        #
+        # ONLY on main. A dispatch can name any branch, and a branch whose
+        # audit happens to pass must never close an issue describing a real
+        # finding on main — the inverse of the rehearsal banner, and the more
+        # damaging direction of the two.
+        #
+        # Comment, then close: a silently closed issue is as confusing as a
+        # silently opened one, and the comment is what makes a reopen informed.
+        if: |
+          success() && github.repository == 'Enoiko/enoiko' &&
+          github.ref_name == 'main' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+                  --label security-audit --state open --limit 1 \
+                  --json number --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            echo "audit clean, no open issue — nothing to close"
+            exit 0
+          fi
+          gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body \
+            "\`cargo audit\` is clean as of [run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) on \`main\`, so this is resolved — either the advisory was fixed or it was accepted into \`.cargo/audit.toml\` with a reason. Closing automatically; reopen if that reading is wrong."
+          gh issue close "$num" --repo "$GITHUB_REPOSITORY"
+          echo "::notice::audit clean — closed issue #$num"
       - name: Find an open audit issue
         # The LOCK. Without it the job files a fresh issue every night a
         # finding persists — a week to fix an advisory would leave seven
@@ -1034,7 +1070,17 @@ jobs:
         # Body REPLACED, not commented on: a daily comment is the same pile-up
         # in a different shape. The Actions run history is the record of which
         # nights failed; the issue is the record of what is wrong NOW.
-        if: failure() && steps.existing.outputs.number != ''
+        #
+        # The event and repository conditions are repeated rather than inferred
+        # from `existing` having produced a number. They are redundant TODAY —
+        # `existing` is gated, so a PR leaves the output empty and this cannot
+        # fire. But that makes this step correct only because an upstream step
+        # skips, so widening `existing` later would silently let a PR write to
+        # the tracker. Each step states its own preconditions.
+        if: |
+          failure() && github.repository == 'Enoiko/enoiko' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+          steps.existing.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
