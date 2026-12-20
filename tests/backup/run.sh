@@ -16,10 +16,23 @@
 # which is why they run first: a broken guard or a damaged committed bundle
 # should be named as such, not discovered later as a restore regression.
 #
-# The rest each provision their own (`spawn-db.sh` does `down -v` first), so
-# they are independent and the order among them is for reading rather than
-# correctness. Those WIPE the test database on 5433 — nothing else may be using
-# it while they run.
+# The rest each provision their own, so they are independent and the order
+# among them is for reading rather than correctness. Two different ways,
+# because they want different things:
+#
+#   chain, chain-zip  seed their own data, so `spawn-db.sh` unconditionally —
+#                     `down -v` first. These WIPE the test database on 5433,
+#                     and nothing else may be using it while they run.
+#   playbook1         restores a committed bundle into a fresh database and
+#                     seeds nothing, so `srv_ensure_db` provisions only when
+#                     nothing is listening — it must not wipe a green database
+#                     someone kept with BACKUP_KEEP_GREEN=1.
+#
+# The independence claim was false for `playbook1` until `srv_ensure_db`
+# existed: it guarded its URL and assumed a server was already up, which held
+# only because this list puts `chain` first. `run.sh playbook1` alone — the
+# invocation the usage below advertises — died with a pool timeout on a clean
+# machine.
 # =============================================================
 set -uo pipefail
 

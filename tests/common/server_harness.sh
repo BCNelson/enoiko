@@ -125,6 +125,44 @@ EOF
   return 0
 }
 
+# Make sure a database is REACHABLE, provisioning one only if it is not.
+#
+# `spawn-db.sh` begins with `down -v`, so calling it unconditionally destroys
+# whatever is there. That is right for a scenario that seeds its own data and
+# wrong for one that only needs a server to restore INTO — notably
+# `BACKUP_KEEP_GREEN=1 restore.sh`, whose whole point is a database left behind
+# for inspection.
+#
+# So: probe first, spawn only on absence. Idempotent, and safe to call from a
+# scenario that may or may not be the first to run.
+#
+# Why this exists at all: `restore.sh` guarded its URL and then assumed a
+# server was already up, which held only because `run.sh` happens to order
+# `chain` before `playbook1`. `run.sh playbook1` on a clean machine — the
+# invocation run.sh's own usage advertises for validating the committed
+# fixture — died with a pool timeout, and the comment claiming the scenarios
+# "each provision their own" was false for exactly this one.
+srv_ensure_db() {
+  local url="${DATABASE_URL:?srv_ensure_db needs a guarded DATABASE_URL}"
+  local hostport="${url#*://}"
+  hostport="${hostport##*@}"
+  hostport="${hostport%%/*}"
+  local host="${hostport%%:*}"
+  local port="${hostport##*:}"
+  [ "$port" = "$host" ] && port=5432
+
+  if nc -z "$host" "$port" 2>/dev/null; then
+    echo "[$SRV_LOG_TAG] database already reachable on $host:$port"
+    return 0
+  fi
+
+  echo "[$SRV_LOG_TAG] nothing on $host:$port — provisioning"
+  bash "$COMMON/spawn-db.sh" >/dev/null 2>&1 || {
+    echo "[$SRV_LOG_TAG] spawn-db failed" >&2
+    return 1
+  }
+}
+
 # Port and storage root for a server a suite boots.
 #
 # `tests/common/server.env` deliberately omits `OXICLOUD_SERVER_PORT` and

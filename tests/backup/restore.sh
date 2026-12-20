@@ -28,6 +28,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 backup_guard_db || exit 1
+# Restoring needs a server to restore INTO, and this scenario seeds nothing —
+# so it provisions only if nothing is listening, rather than `down -v`-ing a
+# green database someone kept with BACKUP_KEEP_GREEN=1.
+srv_ensure_db || exit 1
 
 cd "$REPO"
 
