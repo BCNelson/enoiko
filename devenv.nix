@@ -3,7 +3,11 @@
 {
   languages.rust = {
     enable = true;
-    channel = "stable";   # edition 2024 needs a recent stable (CLAUDE.md: Rust 1.93+)
+    channel = "stable";
+    # Pinned, not "latest stable at lock time": the old lock's stable (1.96)
+    # could not build `--features dev`, since wasmtime under `plugins`
+    # needs 1.97. Bump this and `nix flake update rust-overlay` together.
+    version = "1.99.1";
     components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" "rust-src" ];
     # wasm32 std for building the WASM plugin fixtures and the vendored BLAKE3
     # module (scripts/build-plugin-hello.sh, scripts/build-wasm.sh). Only needed
