@@ -260,7 +260,8 @@ upgrade_is_encrypted() {
 # against. `server_version_num` is 160004 for 16.4; the major is the first
 # component.
 upgrade_pg_version_num() {
-  psql "${1:-$DATABASE_URL}" -tAq -c "SELECT current_setting('server_version_num')" 2>/dev/null
+  LC_ALL=C psql "${1:-$DATABASE_URL}" -tAq \
+    -c "SELECT current_setting('server_version_num')" 2>/dev/null
 }
 
 upgrade_pg_major() {

@@ -150,7 +150,11 @@ srv_guard_pg_dump() {
   }
 
   local server_num
-  server_num="$(psql "$url" -tAc 'SHOW server_version_num' 2>/dev/null | tr -d '[:space:]')"
+  # LC_ALL=C for the same reason as below: the value is a number, but a
+  # NOTICE or a warning on the same stream is translated, and this reads what
+  # comes back rather than showing it.
+  server_num="$(LC_ALL=C psql "$url" -tAc 'SHOW server_version_num' 2>/dev/null |
+    tr -d '[:space:]')"
   if [ -z "$server_num" ]; then
     # Not fatal: the caller may be about to create the database this URL
     # names. A version that cannot be read is not a version that disagrees.
@@ -160,8 +164,15 @@ srv_guard_pg_dump() {
   local server_major=$(( server_num / 10000 ))
 
   # `pg_dump (PostgreSQL) 18.2 (Ubuntu …)` → 18
+  #
+  # `LC_ALL=C` because this PARSES the output: the version banner and every
+  # diagnostic around it are translated, so a developer with a French or
+  # German locale would feed this regex a sentence it was not written for.
+  # Any command whose output is read rather than shown gets the same
+  # treatment.
   local dump_major
-  dump_major="$(pg_dump --version 2>/dev/null | sed -E 's/.*PostgreSQL\) ([0-9]+).*/\1/')"
+  dump_major="$(LC_ALL=C pg_dump --version 2>/dev/null |
+    sed -E 's/.*PostgreSQL\) ([0-9]+).*/\1/')"
   case "$dump_major" in
     '' | *[!0-9]*)
       echo "[$SRV_LOG_TAG] could not parse pg_dump --version — skipping the check" >&2

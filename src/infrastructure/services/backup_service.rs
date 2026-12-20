@@ -221,20 +221,74 @@ impl BackupService {
             // produce every table the code expects, empty.
             cmd.arg(format!("--exclude-table-data={table}"));
         }
-        let status = cmd
+        // `LC_ALL=C`, so what pg_dump says is the same on every machine.
+        //
+        // Its diagnostics are translated: the same failure reads "database
+        // does not exist" under one locale and "n'existe pas" under another.
+        // That matters here because the message below is CAPTURED and travels
+        // — into a job record, an audit line, a CI log an operator greps six
+        // months later — so leaving it to the deployment's locale makes a
+        // diagnostic that cannot be matched on or compared between hosts.
+        //
+        // `LC_ALL` rather than `LANG`: LANG is only the fallback, and an
+        // operator with `LC_MESSAGES` set would still get a translated
+        // stderr. LC_ALL outranks both.
+        //
+        // This does NOT touch the dump's contents — the SQL is not localised,
+        // and `-F c` is binary either way.
+        cmd.env("LC_ALL", "C");
+
+        // stderr is CAPTURED, not inherited.
+        //
+        // `pg_dump exited with exit status: 1` on its own names no cause, and
+        // every cause looks identical: a client too old for the server, a
+        // database that vanished mid-dump, a permission denied, a bad
+        // connection string. pg_dump always says which on stderr — inheriting
+        // it sent that to whatever terminal happened to be attached, which is
+        // nowhere useful when the caller is a job, a test harness, or a CI
+        // step that reports only the error value.
+        //
+        // Both real failures seen so far were diagnosed by guessing rather
+        // than by reading: a 14-client against an 18 server in CI, and a
+        // concurrent `spawn-db.sh --volumes` wiping the database under a test.
+        // The message now carries the answer.
+        // `spawn` + `wait_with_output`, NOT `output()`: the latter forces both
+        // streams to pipes and silently discards an explicitly configured
+        // stdout, which sent the whole dump into a buffer and left the file
+        // empty. The test that says "the dump must contain something" caught
+        // it immediately, which is the only reason this comment is here rather
+        // than a corrupt bundle in production.
+        let child = cmd
             .stdout(std::process::Stdio::from(file))
-            .status()
-            .await
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .map_err(|e| {
                 DomainError::internal_error(
                     "Backup",
                     format!("pg_dump could not be started ({e}) — is it on PATH?"),
                 )
             })?;
-        if !status.success() {
+        let output = child.wait_with_output().await.map_err(|e| {
+            DomainError::internal_error("Backup", format!("waiting for pg_dump: {e}"))
+        })?;
+        if !output.status.success() {
+            let why = String::from_utf8_lossy(&output.stderr);
+            let why = why.trim();
+            // Trimmed to the first few lines: pg_dump can emit one per
+            // offending object, and a thousand-line message in a job record
+            // helps nobody. The first lines carry the cause.
+            let head: Vec<&str> = why.lines().take(4).collect();
             return Err(DomainError::internal_error(
                 "Backup",
-                format!("pg_dump exited with {status}"),
+                if head.is_empty() {
+                    format!("pg_dump exited with {} and said nothing", output.status)
+                } else {
+                    format!(
+                        "pg_dump exited with {}: {}",
+                        output.status,
+                        head.join(" | ")
+                    )
+                },
             ));
         }
         std::fs::metadata(path)
