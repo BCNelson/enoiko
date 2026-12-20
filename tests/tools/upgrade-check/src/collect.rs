@@ -391,6 +391,130 @@ fn collect_behavioural(inst: &Instance, files: &[FileFact]) -> Vec<BehaviouralFa
     }
 
     out.extend(collect_credential_scopes(inst, probe_file));
+    out.extend(collect_transfer_behaviour(inst, files));
+    out
+}
+
+/// Two things about SERVING a file that its bytes cannot tell you.
+///
+/// Every file is already downloaded and its sha256 compared, so a blob that
+/// stopped reassembling is caught. These are the paths that stay broken with
+/// the bytes perfectly intact:
+///
+///   * a CONDITIONAL request. `If-None-Match` must still produce 304. The
+///     recorded ETag can be identical while the server's COMPARISON changed —
+///     quoting, weak-versus-strong, or the header it reads — and every client
+///     silently re-downloads everything forever. Nothing about the ETag's
+///     value can see that, and the strict tier compares exactly that value.
+///
+///   * a RANGE request, deliberately across a chunk boundary. A full read
+///     walks the manifest from zero; a ranged read has to find the chunk an
+///     offset falls in and skip into it. An upgrade that disturbs that
+///     arithmetic breaks video seeking and resumable downloads while every
+///     full download stays byte-perfect — and this fixture carries a 2.6 MB
+///     six-chunk file precisely so there IS a boundary to cross.
+///
+/// Both are read-only, so they can run during the walk without disturbing the
+/// inventory it just recorded.
+fn collect_transfer_behaviour(inst: &Instance, files: &[FileFact]) -> Vec<BehaviouralFact> {
+    let mut out = Vec::new();
+
+    // The largest file is the multi-chunk one, by construction: `capture.sh`
+    // refuses to record a fixture in which nothing has more than one chunk.
+    // Taken by size rather than by name so renaming the fixture file cannot
+    // quietly turn this into a single-chunk probe.
+    let Some(big) = files.iter().max_by_key(|f| f.size) else {
+        return out;
+    };
+
+    if let Some(etag) = big.etags.get("rest") {
+        let status = inst
+            .client
+            .get(format!("{}/api/files/{}", inst.base, big.id))
+            .bearer_auth(&inst.token)
+            // Quoted, as HTTP requires — the recorded value is stored
+            // unquoted. Sending it bare is the classic way to "prove" 304 is
+            // broken when it is the test that is wrong.
+            .header(reqwest::header::IF_NONE_MATCH, format!("\"{etag}\""))
+            .send()
+            .ok()
+            .map(|r| r.status());
+
+        out.push(BehaviouralFact {
+            check: "conditional_304".to_string(),
+            detail: format!("If-None-Match on {}", big.name),
+            ok: status == Some(StatusCode::NOT_MODIFIED),
+        });
+
+        // The other half. A server that answers 304 to EVERY conditional
+        // request passes the check above and serves stale content forever —
+        // the worst outcome of the three, because a client that caches a
+        // wrong body never asks again. So a STALE validator must still get a
+        // fresh body.
+        //
+        // The bogus value is shaped like an ETag this product emits
+        // (`<hash16>-<epoch>`) rather than being obvious nonsense, so a server
+        // that rejects malformed validators outright cannot pass by accident.
+        let stale = inst
+            .client
+            .get(format!("{}/api/files/{}", inst.base, big.id))
+            .bearer_auth(&inst.token)
+            .header(
+                reqwest::header::IF_NONE_MATCH,
+                "\"0000000000000000-1000000000\"",
+            )
+            .send()
+            .ok()
+            .map(|r| r.status());
+
+        out.push(BehaviouralFact {
+            check: "conditional_200_on_stale_etag".to_string(),
+            detail: format!("stale If-None-Match on {}", big.name),
+            ok: stale == Some(StatusCode::OK),
+        });
+    }
+
+    // A boundary to cross. FastCDC's ceiling is 1 MB, so 768 KiB sits inside
+    // the first chunk of any multi-chunk file and the window reaches past it;
+    // for this fixture's 770 KB first chunk that straddles the seam exactly.
+    // Clamped so a smaller fixture file still produces a legal range.
+    let span = 64 * 1024u64;
+    if big.size > 768 * 1024 + span {
+        let start = 768 * 1024u64;
+        let end = start + span - 1;
+
+        let ranged = inst
+            .client
+            .get(format!("{}/api/files/{}", inst.base, big.id))
+            .bearer_auth(&inst.token)
+            .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+            .send()
+            .ok();
+
+        // Correct LENGTH and correct BYTES. A server that ignores `Range` and
+        // returns the whole file answers 200 with the right bytes at the
+        // wrong offset, so the status is checked too; one that returns 206
+        // with the file's FIRST bytes passes a length check alone.
+        let ok = match ranged {
+            Some(r) if r.status() == StatusCode::PARTIAL_CONTENT => {
+                let got = r.bytes().map(|b| b.to_vec()).unwrap_or_default();
+                match inst.download(&big.id) {
+                    Ok((whole, _)) if (end as usize) < whole.len() => {
+                        got.len() as u64 == span && got == whole[start as usize..=end as usize]
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+
+        out.push(BehaviouralFact {
+            check: "range_across_chunk_boundary".to_string(),
+            detail: format!("bytes={start}-{end} of {}", big.name),
+            ok,
+        });
+    }
+
     out
 }
 

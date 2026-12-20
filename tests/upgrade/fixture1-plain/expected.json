@@ -1,10 +1,9 @@
 {
   "fixture": "fixture1-plain",
-  "recorded_at": "2026-12-20T01:08:09Z",
-  "product_version": "v0.10.2-test1-129-g8f8cc20b6-dirty",
+  "recorded_at": "2026-12-20T08:41:12Z",
+  "product_version": "v0.10.2-test1-132-g8e656440",
   "migration_head": "20261215120000",
   "postgres": {
-    "server_version_num": 180002,
     "major": 18
   },
   "drives": [
@@ -790,6 +789,21 @@
     {
       "check": "scope_ceiling_allows_files",
       "detail": "app password at files:ro -> GET /api/files/{id}",
+      "ok": true
+    },
+    {
+      "check": "conditional_304",
+      "detail": "If-None-Match on free_video_over_1MB.mp4",
+      "ok": true
+    },
+    {
+      "check": "conditional_200_on_stale_etag",
+      "detail": "stale If-None-Match on free_video_over_1MB.mp4",
+      "ok": true
+    },
+    {
+      "check": "range_across_chunk_boundary",
+      "detail": "bytes=786432-851967 of free_video_over_1MB.mp4",
       "ok": true
     },
     {
