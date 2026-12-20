@@ -612,6 +612,93 @@ pub fn diff(before: &Observation, after: &Observation) -> Vec<Difference> {
     out.extend(diff_authz(&before.authz, &after.authz));
     out.extend(diff_consistency(&before.consistency, &after.consistency));
     out.extend(diff_postgres(before, after));
+    out.extend(diff_provenance(before, after));
+    out
+}
+
+/// The three fields that were recorded and never read.
+///
+/// `fixture`, `migration_head` and `product_version` were written into every
+/// expectation and compared by nothing — data shaped like coverage. Two of
+/// them deserve a check and the third deserves to be REPORTED, which is what
+/// `Tier::Informational` was built for and had never once been used for: no
+/// difference anywhere was constructed with it.
+///
+/// What each one means:
+///
+///   * `fixture` — the identity of the pair. The scripts match expectation to
+///     data by directory, so a mismatch takes a hand-written command, but
+///     when it happens every other difference is noise about the wrong
+///     subject. STRICT, and worth stopping on.
+///
+///   * `migration_head` — must never go BACKWARD. Equality is the wrong test:
+///     an upgrade applies migrations, so the head advancing is the normal
+///     case and comparing for equality would fail every real upgrade. Moving
+///     backward is different — the binary predates the fixture, so this is a
+///     downgrade, and a suite that cannot validate one should refuse rather
+///     than report a hundred differences whose cause is that.
+///
+///   * `product_version` — changing is the entire point, so it can only ever
+///     be informational. Reported because a verify report that does not say
+///     which binary it ran is hard to use six months later.
+fn diff_provenance(before: &Observation, after: &Observation) -> Vec<Difference> {
+    let mut out = Vec::new();
+
+    if !before.fixture.is_empty()
+        && !after.fixture.is_empty()
+        && before.fixture != after.fixture
+    {
+        out.push(Difference {
+            tier: Tier::Strict,
+            kind: Kind::Changed {
+                field: "fixture".into(),
+                before: before.fixture.clone(),
+                after: after.fixture.clone(),
+            },
+            subject: "the expectation and the data are not a pair".into(),
+        });
+    }
+
+    // sqlx versions are `YYYYMMDDHHMMSS`, so they order numerically. A
+    // non-numeric head (or an absent one) is not comparable and is left alone
+    // rather than guessed at.
+    match (
+        before.migration_head.parse::<u64>(),
+        after.migration_head.parse::<u64>(),
+    ) {
+        (Ok(was), Ok(now)) if now < was => out.push(Difference {
+            tier: Tier::Strict,
+            kind: Kind::Changed {
+                field: "migration head moved BACKWARD".into(),
+                before: was.to_string(),
+                after: now.to_string(),
+            },
+            subject: "this binary predates the fixture — a downgrade, not an upgrade".into(),
+        }),
+        (Ok(was), Ok(now)) if now > was => out.push(Difference {
+            tier: Tier::Informational,
+            kind: Kind::Changed {
+                field: "migration head".into(),
+                before: was.to_string(),
+                after: now.to_string(),
+            },
+            subject: "schema advanced".into(),
+        }),
+        _ => {}
+    }
+
+    if before.product_version != after.product_version {
+        out.push(Difference {
+            tier: Tier::Informational,
+            kind: Kind::Changed {
+                field: "product version".into(),
+                before: before.product_version.clone(),
+                after: after.product_version.clone(),
+            },
+            subject: "binary under test".into(),
+        });
+    }
+
     out
 }
 
@@ -1193,6 +1280,89 @@ mod tests {
     /// Absent must mean "not verifiable", never "broken" — the same rule the
     /// backup manifest's `blob_hash_sum` follows for bundles recorded before
     /// the field existed.
+    /// An Observation carrying nothing but provenance, for the four
+    /// `diff_provenance` branches.
+    fn prov(fixture: &str, head: &str, version: &str) -> Observation {
+        Observation {
+            fixture: fixture.into(),
+            recorded_at: "now".into(),
+            product_version: version.into(),
+            migration_head: head.into(),
+            postgres: Postgres {
+                server_version_num: None,
+                major: None,
+            },
+            drives: vec![],
+            folders: vec![],
+            files: vec![],
+            consistency: ConsistencyFact {
+                findings: BTreeMap::new(),
+                detector_count: 10,
+                deep: true,
+                errors: 0,
+            },
+            groups: vec![],
+            collections: vec![],
+            grants: vec![],
+            shares: vec![],
+            authz: vec![],
+            behavioural: vec![],
+            informational: vec![],
+        }
+    }
+
+    /// A newer schema is the NORMAL case and must not fail — comparing
+    /// migration heads for equality would reject every genuine upgrade, which
+    /// is why this field went unchecked for so long.
+    #[test]
+    fn an_advancing_migration_head_is_informational() {
+        let d = diff_provenance(
+            &prov("f1", "20261215120000", "v1"),
+            &prov("f1", "20261220090000", "v1"),
+        );
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].tier, Tier::Informational);
+        assert!(!d[0].tier.fails());
+    }
+
+    /// Backward is a DOWNGRADE: the binary predates the fixture, so the suite
+    /// cannot validate it and should say that rather than emit a hundred
+    /// differences whose single cause is this.
+    #[test]
+    fn a_retreating_migration_head_is_fatal() {
+        let d = diff_provenance(
+            &prov("f1", "20261220090000", "v1"),
+            &prov("f1", "20261215120000", "v1"),
+        );
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].tier, Tier::Strict);
+        assert!(d[0].tier.fails());
+        assert!(d[0].subject.contains("downgrade"));
+    }
+
+    /// Replaying one fixture's expectations against another's data makes every
+    /// other difference noise about the wrong subject.
+    #[test]
+    fn a_mismatched_fixture_pair_is_fatal() {
+        let d = diff_provenance(
+            &prov("fixture1-plain", "20261215120000", "v1"),
+            &prov("fixture2-encrypted", "20261215120000", "v1"),
+        );
+        assert!(d.iter().any(|x| x.tier == Tier::Strict), "{d:?}");
+    }
+
+    /// A new binary is the entire point, so it can only ever be reported.
+    #[test]
+    fn a_changed_product_version_never_fails() {
+        let d = diff_provenance(
+            &prov("f1", "20261215120000", "v0.10.1"),
+            &prov("f1", "20261215120000", "v0.10.2"),
+        );
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].tier, Tier::Informational);
+        assert!(!d[0].tier.fails());
+    }
+
     #[test]
     fn an_absent_postgres_version_is_not_a_finding() {
         let obs = |major: Option<i64>| Observation {

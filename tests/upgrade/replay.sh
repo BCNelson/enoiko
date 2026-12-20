@@ -239,6 +239,7 @@ run_cli "$CHECKER_BIN" verify \
   "${SUBJECTS[@]}" \
   "${SHARE_PW[@]}" \
   --expect "$DIR/expected.json" \
+  --fixture "$FIXTURE" \
   --product-version "$(git describe --tags --always --dirty 2>/dev/null || echo unknown)" \
   --migration-head "$(upgrade_migration_head "$TARGET_URL")" \
   "${PG_ARGS[@]}" \
