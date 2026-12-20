@@ -45,7 +45,8 @@ SRV_TEST_DISCRIMINATOR="oxicloud_test"
 # copy here would be one more place to update when the test port moves — and
 # the copy nobody remembers is the one a guard reads.
 SRV_DEFAULT_DB="$(
-  grep -m1 '^DATABASE_URL=' "$_srv_harness_here/server.env" | cut -d= -f2-
+  grep -m1 '^OXICLOUD_DB_CONNECTION_STRING=' "$_srv_harness_here/server.env" |
+    cut -d= -f2-
 )"
 
 # Resolve and validate the database this run may touch.
@@ -300,12 +301,18 @@ srv_boot() {
   # `default` must not export the variable at all, since an empty value is
   # itself "no startup jobs". Two named states, not one variable with a
   # sentinel.
+  #
+  # `env -u DATABASE_URL`: the SHELL side of this harness still uses
+  # `DATABASE_URL` as its own convention — `srv_guard_db` validates it and
+  # exports it, and every suite reads it — but the SERVER must not see it, or
+  # it logs the runtime deprecation warning on every boot. Unset for the child
+  # only, so the shell convention stays and the server gets one name.
   if [ "$SRV_STARTUP_JOBS" = "disabled" ]; then
-    DATABASE_URL="$db_url" OXICLOUD_DB_CONNECTION_STRING="$db_url" \
+    env -u DATABASE_URL OXICLOUD_DB_CONNECTION_STRING="$db_url" \
       OXICLOUD_JOBS_STARTUP="" \
       "$bin" --config "$COMMON/server.env" > "$log" 2>&1 &
   else
-    DATABASE_URL="$db_url" OXICLOUD_DB_CONNECTION_STRING="$db_url" \
+    env -u DATABASE_URL OXICLOUD_DB_CONNECTION_STRING="$db_url" \
       "$bin" --config "$COMMON/server.env" > "$log" 2>&1 &
   fi
   SRV=$!
