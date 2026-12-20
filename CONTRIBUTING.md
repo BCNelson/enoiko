@@ -56,11 +56,31 @@ These come up often enough to answer once. They are not preferences — changing
 any of them is a governance decision under [GOVERNANCE.md](GOVERNANCE.md), not
 something a pull request decides.
 
-**The frontend is SvelteKit with Svelte 5.** Proposals to move to React, Vue,
-Solid or anything else are declined. Not because the alternatives are bad, but
-because [VISION.md](VISION.md) treats divergence from upstream OxiCloud as a
-cost paid on every future cherry-pick, and a framework swap is the largest
-version of that cost for no stated gain.
+**The frontend is SvelteKit with Svelte 5 — changing it is possible, but not
+as a rewrite.** The objection is not loyalty to Svelte, and it is not
+divergence from upstream either (upstream has touched `frontend/src` once since
+the fork, so that cost is close to nil here). It is blast radius. A framework
+change touches every screen at once, and the regressions it introduces are
+exactly the kind nobody notices until a user does — a dialog that no longer
+traps focus, a drop target that stops accepting files, a theme that breaks on
+one browser.
+
+So a proposal needs three things, and the first is the one usually missing:
+
+1. **the problem.** What does SvelteKit fail to do that the alternative does?
+   "I know React better" is a real cost worth discussing, but it is a cost to
+   contributors, not a defect in the product.
+2. **an incremental path.** Screen by screen, with both frameworks running
+   side by side, and a way to stop halfway without leaving the app broken. A
+   big-bang branch that rewrites everything cannot be reviewed, cannot be
+   bisected when something regresses, and blocks every other frontend change
+   until it lands.
+3. **the regression net.** `tests/e2e/` is what makes this tractable at all;
+   a migration should extend that coverage first, so the suite can tell you
+   what the move broke rather than a user telling you weeks later.
+
+Meet those and it is a conversation. Skip them and the answer is no — not
+because the idea is bad, but because the risk is unmeasured.
 
 **Styling is BEM plus CSS custom properties, not Tailwind.** Every colour comes
 from a `var(--*)` token — Stylelint enforces this and will fail your build

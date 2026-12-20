@@ -556,8 +556,11 @@ a reader finds first is as likely to be the stale one.
 
 # What agents must NOT do
 - Edit `Cargo.lock` or `frontend/package-lock.json` by hand
-- Introduce a different JS framework (React, Vue, etc.) — the frontend is SvelteKit/Svelte 5.
-  Why, and what IS proposable (headless component libraries, not styled ones):
+- Introduce a different JS framework (React, Vue, etc.) — the frontend is
+  SvelteKit/Svelte 5. The PROJECT is not closed to changing it; an agent is, because
+  the constraint is blast radius: a framework change touches every screen at once and
+  its regressions surface in a browser, not a test run. It is a human decision needing
+  a named problem, an incremental path and extended e2e coverage first —
   `CONTRIBUTING.md` § "Settled questions"
 - Add a heavy runtime npm dependency without discussion — prefer vendoring + lazy-loading under `frontend/static/vendors/` (see maplibre-gl / pmtiles)
 - Use `any` in TypeScript
