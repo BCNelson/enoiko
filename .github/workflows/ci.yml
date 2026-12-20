@@ -968,6 +968,18 @@ jobs:
         if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           {
+            # A dispatch can name any branch, so an issue may come from a
+            # rehearsal rather than from main. Say so AT THE TOP and in the
+            # branch's own name: the alternative is a maintainer treating a
+            # deliberately-unmuted advisory as a live finding on main. A real
+            # nightly finding rewrites this body and the banner disappears
+            # with it, so the marker cannot go stale.
+            if [ "$GITHUB_REF_NAME" != "main" ]; then
+              echo "> [!WARNING]"
+              echo "> **Rehearsal on \`$GITHUB_REF_NAME\`, not a finding on \`main\`.**"
+              echo "> Dispatched by hand to exercise this path. Close it when done."
+              echo
+            fi
             echo "A scheduled \`cargo audit\` found something that was not there"
             echo "when CI last ran on a push. Advisories are published continuously;"
             echo "this job exists to notice them between commits."
@@ -981,7 +993,7 @@ jobs:
             echo "and note that a stale ignore is a pre-approved exception for a"
             echo "vulnerability that may return."
             echo
-            echo "_Refreshed $(date -u '+%Y-%m-%d %H:%M UTC') by"
+            echo "_Branch \`$GITHUB_REF_NAME\` · refreshed $(date -u '+%Y-%m-%d %H:%M UTC') by"
             echo "[run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})._"
             echo "_This issue is rewritten by each nightly run, so it shows the CURRENT"
             echo "findings rather than the night it first broke._"
