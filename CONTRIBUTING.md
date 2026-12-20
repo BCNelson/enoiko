@@ -50,13 +50,53 @@ Enhancement suggestions are welcome! Please include:
 6. Push to your branch
 7. Create a Pull Request to the `main` branch
 
+### Settled questions
+
+These come up often enough to answer once. They are not preferences — changing
+any of them is a governance decision under [GOVERNANCE.md](GOVERNANCE.md), not
+something a pull request decides.
+
+**The frontend is SvelteKit with Svelte 5.** Proposals to move to React, Vue,
+Solid or anything else are declined. Not because the alternatives are bad, but
+because [VISION.md](VISION.md) treats divergence from upstream OxiCloud as a
+cost paid on every future cherry-pick, and a framework swap is the largest
+version of that cost for no stated gain.
+
+**Styling is BEM plus CSS custom properties, not Tailwind.** Every colour comes
+from a `var(--*)` token — Stylelint enforces this and will fail your build
+otherwise. This answers most component-library proposals before they are made:
+a *styled* library (shadcn-svelte and friends) brings a second styling system
+into a codebase that already has one. A *headless* library — behaviour and
+accessibility, no styling opinion — is a reasonable thing to propose, because
+it composes with the tokens instead of competing with them.
+
+**`main` is always releasable.** Merge unfinished work behind one of the
+`OXICLOUD_ENABLE_*` flags, defaulting to off, rather than holding a branch open
+or merging something that cannot ship. This is what lets an urgent fix be
+released at any moment without dragging half-built features along with it, and
+it is why there are no long-lived release branches: one is cut from a tag if a
+shipped version ever needs patching, and deleted afterwards.
+
+**Propose by naming the problem, not the solution.** "We should use X" is hard
+to evaluate; "listing a folder of 5,000 files janks because Y, and X fixes it"
+is a discussion. For anything structural, open an issue or a note under
+`docs/plan/` before writing code — [GOVERNANCE.md](GOVERNANCE.md) asks
+reviewers to answer scope *first*, and hearing "this is out of scope" after a
+thousand lines is a waste of your evening and ours.
+
+**The working language is English** — issues, pull requests, commit messages
+and chat. Several of us share other languages; using one in a thread quietly
+excludes everybody else from a decision they cannot read.
+
 ### Development Guidelines
 
-Please follow the development guidelines in the [CLAUDE.md](CLAUDE.md) file, which include:
+Please follow the development guidelines in [AGENTS.md](AGENTS.md), which
+include:
 
 - Code style guidelines
 - Architecture principles
-- Testing requirements
+- Testing requirements — in particular, **a fix ships with the test that would
+  have caught the bug, in the same pull request**
 - Documentation standards
 
 ## Development Environment Setup

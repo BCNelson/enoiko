@@ -13,6 +13,12 @@ inspiring.
 It is not repeated here. A fact in two places drifts, and the copy a reader
 finds first is as likely to be the stale one.
 
+[`CONTRIBUTING.md`](CONTRIBUTING.md) § "Settled questions" is the same
+discipline aimed at humans: the handful of recurring proposals — framework
+swaps, Tailwind, long-lived release branches — answered once, with the reason.
+Read it before proposing a structural change, and point a contributor there
+rather than re-arguing it in a review.
+
 What is applied most often while writing code, with the full statement in
 `VISION.md`:
 
@@ -550,7 +556,9 @@ a reader finds first is as likely to be the stale one.
 
 # What agents must NOT do
 - Edit `Cargo.lock` or `frontend/package-lock.json` by hand
-- Introduce a different JS framework (React, Vue, etc.) — the frontend is SvelteKit/Svelte 5
+- Introduce a different JS framework (React, Vue, etc.) — the frontend is SvelteKit/Svelte 5.
+  Why, and what IS proposable (headless component libraries, not styled ones):
+  `CONTRIBUTING.md` § "Settled questions"
 - Add a heavy runtime npm dependency without discussion — prefer vendoring + lazy-loading under `frontend/static/vendors/` (see maplibre-gl / pmtiles)
 - Use `any` in TypeScript
 - Leave debug `console.log` statements in code
