@@ -54,7 +54,7 @@ jobs:
       # that is always red is a job nobody reads. Unfixed findings are still
       # reported, by the non-failing step below.
       - name: Scan for fixed HIGH/CRITICAL
-        uses: aquasecurity/trivy-action@0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.target.outputs.image }}
           format: table
@@ -68,7 +68,7 @@ jobs:
       # outstanding-but-unfixable without that blocking the build.
       - name: Report unfixed findings (informational)
         if: always()
-        uses: aquasecurity/trivy-action@0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ steps.target.outputs.image }}
           format: table
@@ -134,7 +134,7 @@ jobs:
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
           steps.existing.outputs.number == ''
-        uses: peter-evans/create-issue-from-file@v6
+        uses: peter-evans/create-issue-from-file@317443de07254248210a7c9e4ecd6633ed4822fa # v6
         with:
           title: "Image security audit: fixed HIGH/CRITICAL in the published image"
           content-filepath: image-issue.md
