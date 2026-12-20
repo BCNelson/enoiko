@@ -11,6 +11,11 @@ on:
   # load-nightly's 03:00 so the two do not contend.
   schedule:
     - cron: '0 4 * * *'
+  # Manual run of the SAME audit-only path, so the nightly behaviour can be
+  # exercised on demand instead of waiting for 04:00 and hoping. It files a
+  # real issue (or refreshes the open one) — that is the point of the
+  # rehearsal, not a side effect; close it afterwards.
+  workflow_dispatch:
   # The merge QUEUE builds a temporary `gh-readonly-queue/main/...` branch and
   # fires `merge_group`. Without this trigger nothing runs there, so a
   # required check never reports, and the queue entry waits out
@@ -39,10 +44,10 @@ jobs:
 
   # Detect which parts of the codebase changed
   changes:
-    # Not on a schedule: `dorny/paths-filter` needs a base commit to diff
-    # against and a cron run has none, so its outputs would be meaningless.
-    # Skipping here is what makes the scheduled run audit-only.
-    if: github.event_name != 'schedule'
+    # Not on a cron or a manual run: `dorny/paths-filter` needs a base commit
+    # to diff against and neither has one, so its outputs would be
+    # meaningless. Skipping here is what makes those runs audit-only.
+    if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       frontend: ${{ steps.filter.outputs.frontend }}
@@ -901,13 +906,15 @@ jobs:
   rust-audit:
     name: Security Audit
     needs: changes
-    # `always()` because the SCHEDULED run has no `changes` job to depend on —
-    # it is gated off, so without this the audit would skip with it.
+    # `always()` because a scheduled or manually-dispatched run has no
+    # `changes` job to depend on — it is gated off, so without this the audit
+    # would skip with it.
     #
     # Full suite on a merge group — see the `merge_group:` note at the top.
     if: |
       always() && (
         github.event_name == 'schedule' ||
+        github.event_name == 'workflow_dispatch' ||
         github.event_name == 'merge_group' ||
         needs.changes.outputs.backend == 'true' ||
         needs.changes.outputs.rust_audit == 'true'
@@ -950,7 +957,7 @@ jobs:
           echo "::error::could not fetch the advisory database after 3 attempts"
           exit 1
       - name: Describe the findings
-        if: failure() && github.event_name == 'schedule'
+        if: failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         run: |
           {
             echo "A scheduled \`cargo audit\` found something that was not there"
@@ -983,7 +990,9 @@ jobs:
         # the issue always shows the current findings instead of the day it
         # first broke. Close it when fixed; a recurrence opens a new one.
         id: existing
-        if: failure() && github.event_name == 'schedule' && github.repository == 'Enoiko/enoiko'
+        if: |
+          failure() && github.repository == 'Enoiko/enoiko' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1009,8 +1018,8 @@ jobs:
         # the step and mask the audit result that caused it), and only when the
         # lock is free.
         if: |
-          failure() && github.event_name == 'schedule' &&
-          github.repository == 'Enoiko/enoiko' &&
+          failure() && github.repository == 'Enoiko/enoiko' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
           steps.existing.outputs.number == ''
         uses: peter-evans/create-issue-from-file@v6
         with:
