@@ -966,17 +966,58 @@ jobs:
             echo "and note that a stale ignore is a pre-approved exception for a"
             echo "vulnerability that may return."
             echo
-            echo "_Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}_"
+            echo "_Refreshed $(date -u '+%Y-%m-%d %H:%M UTC') by"
+            echo "[run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})._"
+            echo "_This issue is rewritten by each nightly run, so it shows the CURRENT"
+            echo "findings rather than the night it first broke._"
           } > audit-issue.md
-      - name: Open an issue
-        # Scheduled only, and not on forks — a fork with issues disabled would
-        # fail the step and mask the audit result that caused it.
+      - name: Find an open audit issue
+        # The LOCK. Without it the job files a fresh issue every night a
+        # finding persists — a week to fix an advisory would leave seven
+        # identical issues, and the seventh is read by nobody.
+        # `create-issue-from-file` creates unconditionally and has no dedup of
+        # its own, so the check happens here.
+        #
+        # One issue at a time, keyed on a label used by nothing else. While it
+        # is open the nightly run REFRESHES it rather than adding another, so
+        # the issue always shows the current findings instead of the day it
+        # first broke. Close it when fixed; a recurrence opens a new one.
+        id: existing
         if: failure() && github.event_name == 'schedule' && github.repository == 'Enoiko/enoiko'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+                  --label security-audit --state open --limit 1 \
+                  --json number --jq '.[0].number // empty')
+          echo "number=$num" >> "$GITHUB_OUTPUT"
+          if [ -n "$num" ]; then
+            echo "::notice::refreshing existing issue #$num instead of filing another"
+          fi
+      - name: Refresh the open issue
+        # Body REPLACED, not commented on: a daily comment is the same pile-up
+        # in a different shape. The Actions run history is the record of which
+        # nights failed; the issue is the record of what is wrong NOW.
+        if: failure() && steps.existing.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue edit "${{ steps.existing.outputs.number }}" \
+            --repo "$GITHUB_REPOSITORY" --body-file audit-issue.md
+      - name: Open an issue
+        # Scheduled only, not on forks (a fork with issues disabled would fail
+        # the step and mask the audit result that caused it), and only when the
+        # lock is free.
+        if: |
+          failure() && github.event_name == 'schedule' &&
+          github.repository == 'Enoiko/enoiko' &&
+          steps.existing.outputs.number == ''
         uses: peter-evans/create-issue-from-file@v6
         with:
-          title: "Security audit: new finding on main"
+          title: "Security audit: finding on main"
           content-filepath: audit-issue.md
           labels: |
+            security-audit
             dependencies
             rust
 
