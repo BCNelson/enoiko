@@ -104,6 +104,33 @@ jobs:
             echo "_This issue is rewritten by each run, so it shows the CURRENT findings._"
           } > image-issue.md
 
+      - name: Close the open issue once the image is clean
+        # Mirrors the cargo audit in ci.yml. A clean scan means the image was
+        # rebuilt on a patched base, or the finding was accepted into
+        # `.trivyignore` with a reason — both resolutions.
+        #
+        # No `ref_name` condition here, unlike the cargo audit: this workflow
+        # scans a REGISTRY IMAGE, so the branch it runs from does not change
+        # what was scanned. What matters is the image, and a dispatch naming a
+        # different image must not close an issue about the default one.
+        if: |
+          success() && github.repository == 'Enoiko/enoiko' &&
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+                  --label security-audit-image --state open --limit 1 \
+                  --json number --jq '.[0].number // empty')
+          if [ -z "$num" ]; then
+            echo "image clean, no open issue — nothing to close"
+            exit 0
+          fi
+          gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body \
+            "No fixed HIGH/CRITICAL findings remain in \`ghcr.io/enoiko/enoiko:main\` as of [run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}), so this is resolved — either the image was rebuilt on a patched base or the finding was accepted into \`.trivyignore\` with a reason. Closing automatically; reopen if that reading is wrong."
+          gh issue close "$num" --repo "$GITHUB_REPOSITORY"
+          echo "::notice::image clean — closed issue #$num"
+
       # The lock. Without it a persisting finding files a fresh issue nightly;
       # a week to rebuild would leave seven identical ones. Keyed on a label
       # used by nothing else, and deliberately NOT the cargo audit's label, so
@@ -123,7 +150,11 @@ jobs:
           fi
 
       - name: Refresh the open issue
-        if: failure() && steps.existing.outputs.number != ''
+        # Repository condition repeated rather than inherited from `existing`
+        # having produced a number — see the same note in ci.yml.
+        if: |
+          failure() && github.repository == 'Enoiko/enoiko' &&
+          steps.existing.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
