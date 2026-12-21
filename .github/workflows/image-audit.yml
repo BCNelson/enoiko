@@ -51,6 +51,9 @@ jobs:
       # Only the scheduled/dispatched run files an issue; see the audit job in
       # ci.yml for the same lock-and-refresh pattern, proven in issue #66.
       issues: write
+      # Needed to dispatch `docker-publish.yml` for the self-healing rebuild
+      # below. Nothing else in this workflow writes to Actions.
+      actions: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -183,6 +186,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --body-file image-issue.md
 
       - name: Open an issue
+        id: opened
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
           steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:latest' &&
@@ -194,3 +198,65 @@ jobs:
           labels: |
             security-audit-image
             dependencies
+
+      # ── self-healing: rebuild the release so `:latest` stops being vulnerable ──
+      #
+      # For this class of finding the fix is a REBUILD, not a code change:
+      # `Dockerfile:30` runs `apk --no-cache upgrade`, so rebuilding the same
+      # release source against today's packages clears the drift. Measured on
+      # 2026-12-20: a 13-December image carried 6 fixed HIGH/CRITICAL findings
+      # that a fresh build of the same source did not.
+      #
+      # ONCE PER FINDING, not once per night. It is gated on `Open an issue`
+      # having run, which the lock restricts to the FIRST detection — a
+      # refresh on night two does not re-dispatch. So a finding Alpine has not
+      # actually backported (a `first_patched_version` living in a newer branch
+      # than 3.24) gets exactly one automated attempt and then waits for a
+      # human, instead of burning a two-architecture build every night forever.
+      - name: Is a publish already running?
+        id: busy
+        if: steps.opened.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # `docker-publish`'s concurrency group is keyed by REF, so a dispatch
+          # on main does not serialise against a release push on a tag. Without
+          # this check a cron firing mid-release would push the same tags
+          # concurrently with the release itself.
+          n=$(gh run list --repo "$GITHUB_REPOSITORY" \
+                --workflow docker-publish.yml --limit 20 \
+                --json status --jq '[.[] | select(.status != "completed")] | length')
+          echo "count=$n" >> "$GITHUB_OUTPUT"
+          [ "$n" != "0" ] && echo "::notice::a publish is already in flight — not dispatching a rebuild"
+          exit 0
+
+      - name: Rebuild and republish the current release
+        if: steps.opened.outcome == 'success' && steps.busy.outputs.count == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Derived, never hardcoded: a literal version would keep rebuilding
+          # an OLD release over `:latest` once the next one ships. `isLatest`
+          # is GitHub's headline-release flag, which `release.yml` sets only
+          # for a hyphen-free tag — so this can never pick a prerelease.
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 \
+                  --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          if [ -z "$tag" ]; then
+            echo "::warning::no stable release found — nothing to rebuild"
+            exit 0
+          fi
+          echo "::notice::rebuilding $tag to refresh its base packages"
+          gh workflow run docker-publish.yml --repo "$GITHUB_REPOSITORY" \
+            -f version="$tag"
+          # Recorded on the issue so the rebuild is not invisible: it moves
+          # `:latest` AND the version tag, which is a deliberate policy — a
+          # version names the application, not the filesystem, and byte-exact
+          # consumers pin by digest.
+          num="${{ steps.existing.outputs.number }}"
+          if [ -z "$num" ]; then
+            num=$(gh issue list --repo "$GITHUB_REPOSITORY" \
+                    --label security-audit-image --state open --limit 1 \
+                    --json number --jq '.[0].number // empty')
+          fi
+          [ -n "$num" ] && gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body \
+            "A rebuild of \`$tag\` has been dispatched automatically — \`apk --no-cache upgrade\` at build time should clear findings whose fix Alpine has published. It republishes \`$tag\` **and** \`:latest\`; pin by digest if you need byte-exact images. If the next scan still reports these, Alpine has not backported the fix to this base and it needs a decision rather than another rebuild."
