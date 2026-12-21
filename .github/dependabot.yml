@@ -65,6 +65,20 @@ updates:
       actions-security:
         applies-to: security-updates
         patterns: ["*"]
+        # Majors are EXCLUDED FROM THE GROUP, not from the security stream.
+        #
+        # `ignore` cannot help here: it suppresses version updates only, so a
+        # security fix that requires a major still arrives — correctly, since
+        # the policy is "majors are declined unless a security fix needs one".
+        # But without this the major is BUNDLED with the patch and minor fixes
+        # and the whole PR becomes unmergeable: PR #53 carried eight safe
+        # updates alongside `@sveltejs/kit` 2 -> 3, so taking any of them meant
+        # taking a framework migration.
+        #
+        # Restricting the group leaves majors UNGROUPED, so each arrives as its
+        # own PR and is judged on its own blast radius while the safe fixes
+        # merge immediately.
+        update-types: ["patch", "minor"]
       actions:
         patterns: ["*"]
     ignore:
@@ -121,6 +135,8 @@ updates:
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
+        # Majors excluded from the GROUP, not the stream — see `actions-security`.
+        update-types: ["patch", "minor"]
       # Patch and minor together: these are the ones worth taking without
       # reading a changelog.
       cargo-minor-patch:
@@ -151,6 +167,8 @@ updates:
       frontend-security:
         applies-to: security-updates
         patterns: ["*"]
+        # Majors excluded from the GROUP, not the stream — see `actions-security`.
+        update-types: ["patch", "minor"]
       frontend-minor-patch:
         update-types: ["minor", "patch"]
     ignore:
@@ -193,6 +211,8 @@ updates:
       docs-security:
         applies-to: security-updates
         patterns: ["*"]
+        # Majors excluded from the GROUP, not the stream — see `actions-security`.
+        update-types: ["patch", "minor"]
       docs:
         patterns: ["*"]
     ignore:
@@ -221,6 +241,8 @@ updates:
       e2e-security:
         applies-to: security-updates
         patterns: ["*"]
+        # Majors excluded from the GROUP, not the stream — see `actions-security`.
+        update-types: ["patch", "minor"]
       e2e:
         patterns: ["*"]
     ignore:
@@ -245,6 +267,8 @@ updates:
       fake-idp-security:
         applies-to: security-updates
         patterns: ["*"]
+        # Majors excluded from the GROUP, not the stream — see `actions-security`.
+        update-types: ["patch", "minor"]
       fake-idp:
         patterns: ["*"]
     ignore:
