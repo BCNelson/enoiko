@@ -11,9 +11,21 @@ name: Image Security Audit
 # actually run.
 #
 # The target is the PUBLISHED image, not one built here: it audits what people
-# are running, and costs a pull instead of a full Rust release build. There is
-# no `latest` tag — the registry publishes `main` and release tags — so `main`
-# is the default, being the image built from the default branch.
+# are running, and costs a pull instead of a full Rust release build.
+#
+# `:latest`, NOT `:main`, and the difference is the whole point. `:main` is
+# rebuilt on every push to the default branch, so its `apk --no-cache upgrade`
+# re-runs constantly and it is almost always clean — watching it would report
+# green forever. `:latest` moves only on a `v*` tag, so it is frozen between
+# releases and accumulates whatever is published against its packages.
+#
+# Measured, not assumed: on 2026-12-20, `:main` (built that night) scanned
+# clean while `:0.10.2-test1` (built 13 December) carried 6 fixed HIGH/CRITICAL
+# findings. Seven days, six vulnerabilities — and `:latest` is what
+# `docker-compose.yml` and the install guide tell people to run.
+#
+# `:main` stays scannable by hand through the `image` input, where a finding
+# means "the next release would ship this" rather than "users are exposed now".
 on:
   schedule:
     # 05:00 UTC — after load-nightly (03:00) and the cargo audit (04:00), so the
@@ -22,9 +34,9 @@ on:
   workflow_dispatch:
     inputs:
       image:
-        description: 'Image ref to scan (default: the main-branch image)'
+        description: 'Image ref to scan (default: the released image users run)'
         required: false
-        default: 'ghcr.io/enoiko/enoiko:main'
+        default: 'ghcr.io/enoiko/enoiko:latest'
 
 permissions:
   contents: read
@@ -46,7 +58,7 @@ jobs:
 
       - name: Resolve the image to scan
         id: target
-        run: echo "image=${{ inputs.image || 'ghcr.io/enoiko/enoiko:main' }}" >> "$GITHUB_OUTPUT"
+        run: echo "image=${{ inputs.image || 'ghcr.io/enoiko/enoiko:latest' }}" >> "$GITHUB_OUTPUT"
 
       # Fixed HIGH/CRITICAL only. `ignore-unfixed` is deliberate rather than
       # lenient: a finding with no upstream fix cannot be actioned by
@@ -115,7 +127,7 @@ jobs:
         # different image must not close an issue about the default one.
         if: |
           success() && github.repository == 'Enoiko/enoiko' &&
-          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main'
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:latest'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -127,7 +139,7 @@ jobs:
             exit 0
           fi
           gh issue comment "$num" --repo "$GITHUB_REPOSITORY" --body \
-            "No fixed HIGH/CRITICAL findings remain in \`ghcr.io/enoiko/enoiko:main\` as of [run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}), so this is resolved — either the image was rebuilt on a patched base or the finding was accepted into \`.trivyignore\` with a reason. Closing automatically; reopen if that reading is wrong."
+            "No fixed HIGH/CRITICAL findings remain in \`ghcr.io/enoiko/enoiko:latest\` as of [run ${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}), so this is resolved — either the image was rebuilt on a patched base or the finding was accepted into \`.trivyignore\` with a reason. Closing automatically; reopen if that reading is wrong."
           gh issue close "$num" --repo "$GITHUB_REPOSITORY"
           echo "::notice::image clean — closed issue #$num"
 
@@ -145,7 +157,7 @@ jobs:
         id: existing
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
-          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main'
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:latest'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -162,7 +174,7 @@ jobs:
         # having produced a number — see the same note in ci.yml.
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
-          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main' &&
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:latest' &&
           steps.existing.outputs.number != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -173,7 +185,7 @@ jobs:
       - name: Open an issue
         if: |
           failure() && github.repository == 'Enoiko/enoiko' &&
-          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:main' &&
+          steps.target.outputs.image == 'ghcr.io/enoiko/enoiko:latest' &&
           steps.existing.outputs.number == ''
         uses: peter-evans/create-issue-from-file@317443de07254248210a7c9e4ecd6633ed4822fa # v6
         with:
