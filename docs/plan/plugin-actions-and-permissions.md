@@ -397,6 +397,109 @@ group.
   `apply_denied`), defaulting to the instance setting, which defaults to
   `hold`.
 
+## Plugins in the default build, and process isolation
+
+**Decided 2026-12-22: the plugin runtime is compiled into the default build.**
+That covers the Docker image and the release binaries. Plugins still stay off
+unless `OXICLOUD_ENABLE_PLUGINS=true`. Consequences:
+
+- **Minimum Rust becomes ≥ 1.97**, since wasmtime 50 needs it. Today the
+  Dockerfile builds with `rust:1.96-alpine`, and `Cargo.toml` declares
+  `rust-version = "1.96"`. Both move together with the feature change.
+- Every shipped binary links wasmtime, so a wasmtime vulnerability is
+  present in every deployment, even where plugins are off. Being off at
+  runtime means the code is never reached, but `cargo audit` will flag
+  every advisory against every build. That is why the isolation below
+  comes **first**.
+
+### Threat
+
+A bug in wasmtime (a JIT miscompile, a bounds-check escape, a host-call
+memory bug) can let a malicious `.wasm` run native code **inside the server
+process**. There it can reach the database pool, the JWT signing key, every
+user's files and every secret in the environment. The WASM sandbox is the
+only wall today, and it is a single wall.
+
+### Design: plugins run in a separate, locked-down worker process
+
+```
+enoiko (server)                                   enoiko plugin-worker (one per plugin)
+  durable queue, permissions, actions  ◄── RPC ──►  wasmtime + extism, the plugin
+  holds DB, keys, files                 socketpair    holds: its .wasm, nothing else
+```
+
+- **One worker process per enabled plugin**, spawned by the server from the
+  same binary (`enoiko plugin-worker`). Plugins are therefore isolated from
+  each other too. A worker lives as long as its plugin is enabled, caches
+  the compiled module, and runs one run at a time (`max_concurrent`
+  workers per plugin if that limit is above 1).
+- **The worker holds nothing worth stealing.** It is spawned with:
+  - an **empty environment** (no `DATABASE_URL`, no secrets) and only
+    stdin, stdout, stderr and the RPC socket open;
+  - a working directory it cannot write to;
+  - the plugin's `.wasm` passed over the socket, not opened from disk.
+- **Every host call is an RPC to the server, and the server decides.**
+  `call`, `call_status`, `call_wait`, `wake_on`, `settings` and `log` all
+  cross the socket. **Permission checks, idempotency and limits live in the
+  server, never in the worker**, because a compromised worker must be
+  assumed to send anything. The connection is bound to one plugin id when
+  the worker is spawned, so a compromised worker can act only with that
+  plugin's grants, which the admin already consented to. Each message is
+  size-capped and validated like any untrusted input.
+- **The OS sandbox** (Linux), applied by the worker to itself before it
+  reads any plugin bytes:
+  - `prctl(PR_SET_NO_NEW_PRIVS)`, and all capabilities dropped;
+  - **Landlock:** no filesystem access at all (kernel ≥ 5.13, unprivileged);
+  - **seccomp-bpf:** an allowlist of the syscalls wasmtime and the RPC loop
+    need (memory mapping, futex, read/write on the open fds, clocks, exit).
+    In particular **no `socket`, `connect`, `open*`, `execve` or `ptrace`**,
+    so even native code in the worker cannot open the network or a file;
+  - **rlimits** on address space, CPU time and open files, as a backstop
+    under wasmtime's own memory and fuel limits;
+  - a network namespace too, where the platform allows unprivileged user
+    namespaces. Many container runtimes do not, which is why seccomp and
+    Landlock carry the guarantee and the namespace is extra.
+
+  Candidate crates: `landlock`, `seccompiler` (from Firecracker) and `rlimit`.
+  No external tool such as `bwrap` or `nsjail`, so the Alpine image needs
+  nothing new.
+- **macOS** gets the separate process, the empty environment, rlimits and
+  per-plugin workers, but not Landlock or seccomp. The admin UI and the boot
+  log say the sandbox there is partial.
+- **Fail closed.** If the sandbox cannot be fully applied (an old kernel, no
+  Landlock, seccomp refused), the worker refuses to load plugins and reports
+  why. The admin can opt into running with a partial sandbox
+  (`OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX=true`), which shows a permanent
+  warning. The default is security over availability, per VISION.
+- **Supervision.** The server watches each worker. A crash, a hang past the
+  run's wall-clock limit (killed with SIGKILL), or a malformed message ends
+  the run as failed, and the durable queue retries it as usual. Repeated
+  crashes back off exponentially, then disable the plugin with a reason and
+  an admin alert.
+
+### Defence in depth inside the worker
+
+- **Keep wasmtime current.** `cargo audit` already runs in CI. Once plugins
+  are in the default build, a wasmtime advisory blocks release just like
+  any other.
+- **Turn off what plugins do not use.** Plugins need core WASM only, so
+  threads, shared memory, the component model, GC, exceptions and
+  relaxed SIMD should be disabled. Extism does not expose wasmtime's
+  `Config`, so this is an **open question**: upstream a config hook to
+  Extism, or call wasmtime directly. The ABI is small enough (a handful of
+  host functions) that dropping Extism is realistic.
+- **Shrink the host-call surface.** Every host function is one more place
+  where guest-controlled bytes reach native code. Each one decodes into a
+  fixed, size-limited type and does nothing else; all the work happens in
+  the server, after the RPC.
+
+### Cost
+
+One IPC round trip per run start and per host call: tens of microseconds on
+a Unix socket, against runs measured in milliseconds. Each worker costs one
+process with its compiled module in memory. Both are measured with a
+`bench_*` example before rollout, at the 10k-user target.
+
 ## First-party plugins
 
 Plugins maintained by the Enoiko project, such as deprovisioning. Decided
@@ -456,6 +559,10 @@ about what is repeated, skipped or resumed.
 
 ## Rollout
 
+0. Process isolation: the worker, RPC, Linux sandbox, supervision and the
+   fail-closed check, with v0 plugins moved onto it unchanged. **Then**
+   enable the `plugins` feature in the default build (Rust ≥ 1.97 in the
+   Dockerfile and `rust-version`).
 1. Durable queue, outbox enqueue, retries and delivery states, with v0
    handlers moved onto it (behaviour unchanged apart from retries).
 2. Async calls: call rows, `call` / `call_status` / `call_wait` /
@@ -473,6 +580,14 @@ about what is repeated, skipped or resumed.
    first-party plugin in its own repository (§ First-party plugins).
 
 ## Tests
+
+- Isolation: a test plugin that tries, through a deliberately unsafe test
+  host function compiled only into tests, to open a file, open a socket
+  and `execve` is refused by seccomp in every case. The worker's
+  environment is empty. A worker killed mid-run fails the run, which is
+  retried. A forged RPC naming another plugin id is refused. On a host
+  without Landlock, plugins refuse to load unless partial sandboxing is
+  allowed.
 
 - Runtime: `call` returns at once and the action runs in the background.
   Two calls waited on together finish in parallel. `call_wait` with a
@@ -515,12 +630,8 @@ about what is repeated, skipped or resumed.
 
 ## Open questions
 
-- **Do shipped server builds include the plugin runtime?** Today the
-  `plugins` cargo feature is off in the Docker image and the release
-  binaries, so no shipped server can install any plugin, first-party or
-  not. Options: compile it into release builds (still off unless
-  `OXICLOUD_ENABLE_PLUGINS=true`), or ship a separate plugin-enabled
-  flavour.
+- **Extism or wasmtime directly?** Hardening the engine (§ Defence in depth)
+  needs wasmtime's `Config`, which Extism does not expose.
 - **Where does the plugin SDK live?** In the server repo, versioned with the
   ABI it implements, or in the plugins repo, next to its main consumer.
   Either way, an ABI change then spans two repositories and needs
