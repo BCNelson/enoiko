@@ -135,8 +135,34 @@ jobs:
           push: false
           load: true
           tags: test/enoiko:test
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          # SEEDED BY `docker-publish.yml`, deliberately.
+          #
+          # Without the second source this job never had a warm dependency
+          # layer: it triggers on `pull_request` only, and a GHA cache written
+          # from a PR branch is invisible to other PRs — so every PR's first
+          # build missed completely. Run 51037357064 on PR #93 is the worked
+          # example: 0 CACHED layers, 496 crates compiled, 45 min, killed by
+          # `timeout-minutes: 45` (a breach reports as `cancelled`, not
+          # `failure`, which is why it looked like someone cancelled it).
+          #
+          # Re-adding `push: [main]` would fix the seeding and reintroduce the
+          # third Rust compile per merge that the `on:` comment above removed
+          # on purpose. This gets the same cache for free instead:
+          # `docker-publish.yml` already runs on push to main, already uses the
+          # default `BUILDER=builder`, and therefore already builds the
+          # IDENTICAL `cacher` layer — the dummy crate depends only on
+          # `Cargo.toml`, `Cargo.lock` and `build.rs`, none of which its extra
+          # build-args touch. A PR may read caches written on the default
+          # branch, so reading its `publish-amd64` scope warms this build with
+          # no additional compile anywhere.
+          #
+          # Own scope first for a repeat build on the same branch; the publish
+          # scope as the fallback. `amd64` because this job sets no
+          # `platforms:` and the runner is x86_64.
+          cache-from: |
+            type=gha,scope=docker-build
+            type=gha,scope=publish-amd64
+          cache-to: type=gha,mode=max,scope=docker-build
           # Pipe GitHub Actions env into the build container so build.rs
           # can stamp GIT_HASH/GIT_BRANCH into the binary. Without this,
           # `enoiko --version` reports "unknown" because Docker builds
