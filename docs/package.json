@@ -8,7 +8,7 @@
     "docs:preview": "vitepress preview ."
   },
   "devDependencies": {
-    "@asyncapi/react-component": "^3.3.0",
+    "@asyncapi/react-component": "^3.3.3",
     "swagger-ui-dist": "^5.36.0",
     "vitepress": "^1.6.3"
   }
