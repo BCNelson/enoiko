@@ -477,6 +477,79 @@ enoiko (server)                                   enoiko plugin-worker (one per 
   crashes back off exponentially, then disable the plugin with a reason and
   an admin alert.
 
+### Launch sequence
+
+**In the server** (a supervisor in `infrastructure/services/plugins/`,
+replacing the in-process runtime behind the same `PluginDispatchPort`):
+
+1. `UnixStream::pair()` creates the RPC channel. One end stays in the
+   server; the other becomes the child's stdin and stdout. Passing it as
+   stdio avoids `pre_exec` (unsafe, async-signal-safe code only) and any
+   fd-inheritance tricks, since Rust marks every other fd close-on-exec.
+2. `tokio::process::Command` on **`/proc/self/exe`** on Linux, so the
+   worker is the exact binary that is running even if an upgrade replaced
+   the file on disk; `current_exe()` elsewhere. The command is
+   `plugin-worker`, with:
+   - `env_clear()`: no `DATABASE_URL`, no `OXICLOUD_*`, no secrets;
+   - `current_dir("/")`;
+   - stderr as a pipe, read by the server and forwarded into the plugin's
+     log (worker panics and sandbox reports land there);
+   - `process_group(0)`, so a kill reaches anything the worker spawned;
+   - `kill_on_drop(true)`.
+3. The server waits for `Ready` (below) with a deadline. A worker that
+   reports a partial sandbox is killed unless partial sandboxing is
+   allowed.
+
+**In the worker**, in this order, before it reads any plugin bytes:
+
+1. **Dispatched first in `main`**, ahead of the existing subcommand path,
+   because that path loads `.env` into the environment. The worker loads no
+   config, opens no database and initialises no file logging.
+2. `close_range(3, ~0)`, in case anything leaked through.
+3. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then a check that the parent has not
+   already gone (`getppid() != 1`), so a worker never outlives the server.
+4. rlimits: address space, CPU seconds, `RLIMIT_NOFILE` to the few fds it
+   holds, and `RLIMIT_CORE = 0`, so a crash never writes plugin memory to
+   disk.
+5. `prctl(PR_SET_NO_NEW_PRIVS)`, and drop all capabilities (a no-op as uid
+   1001 in the container, but not when someone runs the server as root).
+6. Try `unshare(CLONE_NEWUSER | CLONE_NEWNET)`. Failure is recorded and
+   tolerated, since the namespace is the extra layer.
+7. **Landlock:** a ruleset handling every filesystem right, with no rules,
+   then `restrict_self`. It must report fully enforced, or the sandbox is
+   partial. This also blocks `/proc/<server-pid>/mem`, which matters
+   because the worker runs as the same uid as the server.
+8. **seccomp** last, because the steps above need syscalls it removes. The
+   allowlist covers what wasmtime, Extism and the RPC loop need: memory
+   (`mmap`, `mprotect` including `PROT_EXEC` for the JIT, `munmap`),
+   signals (wasmtime traps out-of-bounds access through `SIGSEGV`
+   handlers: `rt_sigaction`, `sigaltstack`, `rt_sigreturn`), threads
+   (`clone` restricted to thread flags, `futex`, for Extism's timeout
+   thread), `read` / `write` / `poll` on the held fds, clocks, `getrandom`,
+   and exit. Everything else is `KILL_PROCESS`. The exact list is
+   **established by tracing**, not guesswork: run the test plugins with the
+   filter in log mode (`SECCOMP_RET_LOG`) and collect what is used. That
+   list is pinned in a test, so a wasmtime upgrade that needs a new syscall
+   fails CI rather than production.
+9. Send `Ready { protocol, sandbox: { landlock, seccomp, netns, … } }`.
+
+**Then the conversation** (length-prefixed JSON frames, a protocol version
+in `Ready`, every frame size-capped):
+
+- `Load { wasm, wasm_hash, limits }` → the worker checks the hash and
+  compiles **in memory**: wasmtime's on-disk cache is unavailable, so a
+  worker compiles once per start → `Loaded | Rejected(reason)`.
+- `Run { delivery_id, event, payload, settings, limits }` → the plugin
+  executes. Each host call becomes a `HostCall { … }` frame, and the worker
+  blocks until the server's `HostResult`. The run ends with
+  `RunResult { ok, error, fuel_used, logs }`. One run at a time per worker.
+- `Shutdown`, or the socket closing, makes the worker exit. SIGKILL to the
+  process group follows after a short grace period.
+
+**Watchdog:** the server, not the worker, enforces the run's wall-clock
+limit. When it passes, the server SIGKILLs the process group, records the
+run as `run_timeout`, and starts a fresh worker for the next run.
+
 ### Defence in depth inside the worker
 
 - **Keep wasmtime current.** `cargo audit` already runs in CI. Once plugins
