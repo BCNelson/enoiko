@@ -582,6 +582,13 @@ because a cleanup step once computed `rm -rf /tmp`.
 4. **Behavioural and informational tiers.** **SHIPPED**, and smaller than
    planned because two of the five candidates were already covered elsewhere.
 
+   Both CI jobs have now run and passed — `Upgrade safety` and
+   `Backup & restore chain`, `ci.yml:1483` and `:1408`, green on PRs #91, #92
+   and #93. § Open carried "neither CI job has ever run" until 2026-12-22,
+   along with two items this section had already recorded as shipped, dropped
+   or renamed; a plan that states a result in one section and a draft's
+   to-do list in another teaches the next reader to trust neither.
+
    Nine checks are recorded. What they are, and why each exists rather than
    being implied by the strict inventory:
 
@@ -904,13 +911,7 @@ end-to-end assertion in `no-key.sh` is what catches it — and that assertion wa
   at rest has no passive health check at all. Either the scheduled sweep should
   go deep occasionally, or the documentation should say plainly that
   `?deep=true` is what covers encryption.
-- **Two phase-2 cases remain**: an app password lacking `Scope::Admin`, and a
-  password-protected share.
-- **Phase 4's behavioural tier** beyond `search_hit`: `etag_stable`,
-  `conditional_304`, `thumbnail_present`, `share_token_resolves`,
-  `trash_restorable`.
-- **Neither CI job has ever run.** Both are wired and verified only by reading;
-  nothing on this branch has been through CI.
+
 - **Non-file kinds in "My Shares"** — adding `Calendar`, `AddressBook`,
   `Playlist` (and `Album`) to `ResourceKind` so a shared calendar can appear in
   the list views, without the UI requesting them by default. Parked by Ed
