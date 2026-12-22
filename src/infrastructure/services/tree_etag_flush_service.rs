@@ -355,6 +355,9 @@ mod integration_tests {
         let lpath_child_a = format!("{lbl_a}.{lbl_child}");
 
         // Drive B deliberately shares the same lpath to pin cross-drive isolation.
+        // Link each drive's `root_folder_id` inside the same transaction so the
+        // `trg_no_orphan_root_folder` constraint trigger is satisfied.
+        let mut tx_a = pool.begin().await.expect("begin tx_a");
         sqlx::query(
             "INSERT INTO storage.folders (id, name, path, parent_id, drive_id, lpath, tree_modified_at)
              VALUES ($1, $2, $3, NULL, $4, $5::ltree, NOW() - interval '10 seconds')",
@@ -364,9 +367,16 @@ mod integration_tests {
         .bind(format!("/{lbl_a}"))
         .bind(drive_a)
         .bind(&lpath_root_a)
-        .execute(&pool)
+        .execute(&mut *tx_a)
         .await
         .expect("insert root_a");
+        sqlx::query("UPDATE storage.drives SET root_folder_id = $1 WHERE id = $2")
+            .bind(root_a)
+            .bind(drive_a)
+            .execute(&mut *tx_a)
+            .await
+            .expect("link drive_a root_folder_id");
+        tx_a.commit().await.expect("commit tx_a");
 
         sqlx::query(
             "INSERT INTO storage.folders (id, name, path, parent_id, drive_id, lpath, tree_modified_at)
@@ -382,6 +392,7 @@ mod integration_tests {
         .await
         .expect("insert child_a");
 
+        let mut tx_b = pool.begin().await.expect("begin tx_b");
         sqlx::query(
             "INSERT INTO storage.folders (id, name, path, parent_id, drive_id, lpath, tree_modified_at)
              VALUES ($1, $2, $3, NULL, $4, $5::ltree, NOW() - interval '10 seconds')",
@@ -391,9 +402,16 @@ mod integration_tests {
         .bind(format!("/{lbl_a}"))
         .bind(drive_b)
         .bind(&lpath_root_a)
-        .execute(&pool)
+        .execute(&mut *tx_b)
         .await
         .expect("insert root_b");
+        sqlx::query("UPDATE storage.drives SET root_folder_id = $1 WHERE id = $2")
+            .bind(root_b)
+            .bind(drive_b)
+            .execute(&mut *tx_b)
+            .await
+            .expect("link drive_b root_folder_id");
+        tx_b.commit().await.expect("commit tx_b");
 
         let before_b: DateTime<Utc> =
             sqlx::query_scalar("SELECT tree_modified_at FROM storage.folders WHERE id = $1")
