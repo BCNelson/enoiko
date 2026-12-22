@@ -397,6 +397,45 @@ group.
   `apply_denied`), defaulting to the instance setting, which defaults to
   `hold`.
 
+## First-party plugins
+
+Plugins maintained by the Enoiko project, such as deprovisioning. Decided
+2026-12-22:
+
+- **Their own repository**, separate from the server: the plugin sources and
+  their CI. The server repo keeps only its test fixtures
+  (`wasm/enoiko-plugin-hello`), so its runtime tests never depend on another
+  repo.
+- **Delivered as a separate release download.** Each plugin is published as
+  a bundle (`plugin.toml` + `.wasm`, the zip `install_bundle` already
+  accepts), built in that repo's CI from source and never committed as a
+  binary. Admins install it through the existing upload.
+- **Not installed by default.** A new instance has no plugins. Without the
+  deprovisioning plugin, a deactivated user's data is simply retained.
+
+What follows from those choices:
+
+- **No special trust.** A first-party plugin runs in the same sandbox, with
+  the same declared permissions, consent screen and upgrade hold as anyone
+  else's. That keeps plugins deny-by-default, and makes first-party plugins
+  a real test of the third-party experience.
+- **Signed bundles and reserved ids.** Ids under `org.enoiko.*` are
+  reserved. A bundle claiming one installs only if it carries a valid
+  signature from the project's release key, whose public half is pinned in
+  the server. The consent screen marks such bundles as first-party. Any
+  other id needs no signature.
+- **Compatibility is declared, not assumed.** Plugin and server now release
+  separately, so the manifest declares the ABI it needs (already required)
+  and a minimum server version (`[plugin] min_server = "0.12"`, new). The
+  server refuses an incompatible bundle at install, with a reason, instead
+  of loading it to fail later.
+- **Where the SDK lives** is open (below). Wherever it is, first-party
+  plugins build against the same SDK release that third parties use.
+- **End-to-end tests live with the plugins:** that repo's CI installs each
+  bundle into a real server build and runs scenarios against it. This needs
+  a server artefact with the plugin runtime compiled in (see open
+  questions).
+
 ## Later: durable execution in the SDK
 
 Durable execution is deferred. When it comes, **the plugin controls it, not
@@ -428,10 +467,10 @@ about what is repeated, skipped or resumed.
 4. Permissions: manifest, grants, upgrade hold, consent UI.
 5. Limits and settings.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with
-   the SCIM work that builds on this (Enoiko/enoiko#99). A deprovisioning
-   plugin
-   is built as a `deprovision` feature of `wasm/enoiko-plugin-hello` (the
-   seventh fixture, on the pinned toolchain).
+   the SCIM work that builds on this (Enoiko/enoiko#99). The runtime tests
+   use a `deprovision` feature of `wasm/enoiko-plugin-hello` (the seventh
+   fixture, on the pinned toolchain). The real deprovisioning plugin is a
+   first-party plugin in its own repository (§ First-party plugins).
 
 ## Tests
 
@@ -475,6 +514,17 @@ about what is repeated, skipped or resumed.
   new permission returns `PermissionDenied`.
 
 ## Open questions
+
+- **Do shipped server builds include the plugin runtime?** Today the
+  `plugins` cargo feature is off in the Docker image and the release
+  binaries, so no shipped server can install any plugin, first-party or
+  not. Options: compile it into release builds (still off unless
+  `OXICLOUD_ENABLE_PLUGINS=true`), or ship a separate plugin-enabled
+  flavour.
+- **Where does the plugin SDK live?** In the server repo, versioned with the
+  ABI it implements, or in the plugins repo, next to its main consumer.
+  Either way, an ABI change then spans two repositories and needs
+  coordinated releases.
 
 - **The deprovisioning grace period needs a delay.** Suggestion: bring the
   `timer.after` action forward into v1. It is just a call that completes
