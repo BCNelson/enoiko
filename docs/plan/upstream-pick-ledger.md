@@ -170,7 +170,7 @@ already landed.
 | [#1004](https://github.com/AtalayaLabs/oxicloud/pull/1004) | Pldnwlf | feature | +718 | `triage` | — | feat(oidc): restrict login to allowed groups, configurable groups claim |
 | [#975](https://github.com/AtalayaLabs/oxicloud/pull/975) | alan7000 | feature | +2318 | `triage` | — | feat(wopi): support view-only fallback and convert-and-edit workflow via PutRelativeFile |
 | [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | alan7000 | feature | +15381 | `triage` | — | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate |
-| [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | Pldnwlf | feature | +390 | `pending` | `pick/903-…` | feat(config): support Docker-secrets *_FILE env vars (#556) |
+| [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | Pldnwlf | feature | +390 | `merged` | `4bf949ac` | feat(config): support Docker-secrets *_FILE env vars — landed via [Enoiko#87](https://github.com/Enoiko/enoiko/pull/87); `docs/config/env.md` documents it |
 | [#884](https://github.com/AtalayaLabs/oxicloud/pull/884) | wesleyhawes | feature | +477 | `triage` | — | feat(metrics): expose bounded HTTP request latency histograms |
 | [#791](https://github.com/AtalayaLabs/oxicloud/pull/791) | vitstradal | feature | +14006 | `triage` | — | feat: links — shares in the recipient's tree |
 
