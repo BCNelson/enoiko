@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::application::ports::plugin_ports::{
-    DeliveryInfo, DeliveryState, LogEntry, LogPage, PluginInfo, RetentionSettings,
+    DeliveryInfo, DeliveryState, GrantState, LogEntry, LogPage, PermissionInfo, PluginInfo,
+    RetentionSettings, UpgradeMode,
 };
 
 /// A single installed plugin as returned by `GET /api/admin/plugins`.
@@ -16,7 +17,50 @@ pub struct PluginInfoDto {
     pub abi: u32,
     /// Events the plugin subscribes to (e.g. `file.uploaded`).
     pub subscriptions: Vec<String>,
+    /// The admin's switch.
     pub enabled: bool,
+    /// Whether events reach it: enabled, and every required permission granted.
+    pub active: bool,
+    /// What the running version declares, with the admin's decision on each.
+    pub permissions: Vec<PluginPermissionDto>,
+    /// Required permissions not granted; non-empty keeps the plugin inactive.
+    pub missing_required: Vec<String>,
+    /// An upgrade waiting for approval.
+    pub held_upgrade: Option<PluginHeldUpgradeDto>,
+    /// `hold` | `apply_denied`, or `null` for the instance default.
+    pub upgrade_mode_override: Option<UpgradeMode>,
+    /// The mode in force.
+    pub upgrade_mode: UpgradeMode,
+}
+
+/// One declared permission and the admin's decision on it.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PluginPermissionDto {
+    pub name: String,
+    /// The author's explanation, shown at consent.
+    pub reason: String,
+    pub required: bool,
+    /// `granted` | `denied` | `undecided` (counts as denied).
+    pub grant: GrantState,
+}
+
+/// A stored version that is not running yet.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PluginHeldUpgradeDto {
+    pub version: String,
+    /// Only the permissions the running version does not declare.
+    pub new_permissions: Vec<PluginPermissionDto>,
+}
+
+impl From<PermissionInfo> for PluginPermissionDto {
+    fn from(p: PermissionInfo) -> Self {
+        Self {
+            name: p.name,
+            reason: p.reason,
+            required: p.required,
+            grant: p.grant,
+        }
+    }
 }
 
 impl From<PluginInfo> for PluginInfoDto {
@@ -28,8 +72,38 @@ impl From<PluginInfo> for PluginInfoDto {
             abi: p.abi,
             subscriptions: p.subscriptions,
             enabled: p.enabled,
+            active: p.active,
+            permissions: p.permissions.into_iter().map(Into::into).collect(),
+            missing_required: p.missing_required,
+            held_upgrade: p.held_upgrade.map(|h| PluginHeldUpgradeDto {
+                version: h.version,
+                new_permissions: h.new_permissions.into_iter().map(Into::into).collect(),
+            }),
+            upgrade_mode_override: p.upgrade_mode_override,
+            upgrade_mode: p.upgrade_mode,
         }
     }
+}
+
+/// Request body for `PUT /api/admin/plugins/{id}/permissions/{permission}`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetPluginPermissionDto {
+    pub granted: bool,
+}
+
+/// Request body for `POST /api/admin/plugins/{id}/upgrade/approve`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ApprovePluginUpgradeDto {
+    /// New permissions to grant; every other new one is denied.
+    #[serde(default)]
+    pub grant: Vec<String>,
+}
+
+/// Request body for `PUT /api/admin/plugins/{id}/upgrade-mode`.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetPluginUpgradeModeDto {
+    /// `hold`, `apply_denied`, or `null` to use the instance default.
+    pub mode: Option<UpgradeMode>,
 }
 
 /// Request body for `PUT /api/admin/plugins/{id}/enabled`.

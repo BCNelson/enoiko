@@ -11,7 +11,7 @@
 //! submitted it. `call_wait` blocks the run — costing wall-clock time, never
 //! fuel — and is capped by the run's own deadline.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::delivery_queue::{NewDelivery, PgDeliveryQueue, enqueue_in_tx};
 use super::runtime::{HostBridge, host_error};
 use crate::application::ports::plugin_ports::{
-    ActionContext, ActionFailure, EVENT_PLUGIN_CALL_COMPLETED, PluginAction,
+    ActionContext, ActionFailure, EVENT_PLUGIN_CALL_COMPLETED, KNOWN_PERMISSIONS, PluginAction,
 };
 
 /// Longest an action may run before it is failed as `timeout`.
@@ -56,7 +56,15 @@ const WAIT_MARGIN: Duration = Duration::from_millis(50);
 pub struct ActionRegistry(HashMap<&'static str, Arc<dyn PluginAction>>);
 
 impl ActionRegistry {
+    /// Panics on a name missing from [`KNOWN_PERMISSIONS`]: a manifest could
+    /// never declare it, so the action would be unreachable. A startup bug,
+    /// not a runtime condition.
     pub fn register(&mut self, action: Arc<dyn PluginAction>) {
+        assert!(
+            KNOWN_PERMISSIONS.contains(&action.name()),
+            "action '{}' is not in KNOWN_PERMISSIONS",
+            action.name()
+        );
         self.0.insert(action.name(), action);
     }
 
@@ -70,6 +78,9 @@ impl ActionRegistry {
 struct Refusal {
     code: &'static str,
     message: String,
+    /// Already logged on the audit channel with its own event, so the
+    /// generic `plugin.call_refused` line is skipped.
+    audited: bool,
 }
 
 impl Refusal {
@@ -77,6 +88,7 @@ impl Refusal {
         Self {
             code,
             message: message.into(),
+            audited: false,
         }
     }
 }
@@ -134,6 +146,7 @@ impl PluginCallService {
         plugin_id: &str,
         delivery_id: Option<Uuid>,
         subscribes_call_completed: bool,
+        declared: Arc<BTreeSet<String>>,
         run_deadline: Instant,
     ) -> Arc<dyn HostBridge> {
         Arc::new(RunHost {
@@ -141,7 +154,47 @@ impl PluginCallService {
             plugin_id: plugin_id.to_string(),
             delivery_id,
             subscribes_call_completed,
+            declared,
             run_deadline,
+        })
+    }
+
+    /// Refuse a `call` the plugin may not make: one its manifest does not
+    /// declare, or one the admin has not granted. Read from the database on
+    /// every call, so a revocation stops the very next one, even mid-run.
+    async fn check_permission(&self, run: &RunHost, action: &str) -> Result<(), Refusal> {
+        let reason = if !run.declared.contains(action) {
+            "not_declared"
+        } else {
+            let granted: Option<bool> = sqlx::query_scalar(
+                "SELECT granted FROM plugin.grants WHERE plugin_id = $1 AND permission = $2",
+            )
+            .bind(&run.plugin_id)
+            .bind(action)
+            .fetch_optional(self.pool.as_ref())
+            .await?;
+            if granted == Some(true) {
+                return Ok(());
+            }
+            "denied_by_admin"
+        };
+        tracing::info!(
+            target: "audit",
+            event = "plugin.permission_denied",
+            reason,
+            plugin_id = %run.plugin_id,
+            permission = action,
+            delivery_id = ?run.delivery_id,
+            "👮🏻‍♂️ plugin call refused: no permission for '{action}'"
+        );
+        Err(Refusal {
+            code: "permission_denied",
+            message: if reason == "not_declared" {
+                format!("'{action}' is not declared in the manifest")
+            } else {
+                format!("the admin has not granted '{action}'")
+            },
+            audited: true,
         })
     }
 
@@ -156,6 +209,9 @@ impl PluginCallService {
             key: Option<String>,
         }
         let req: Req = parse(req)?;
+        // Before anything else, so a revoked permission refuses even a call
+        // whose idempotency key would return an existing id.
+        self.check_permission(run, &req.action).await?;
         let action = self.actions.get(&req.action).ok_or_else(|| {
             Refusal::new(
                 "unknown_action",
@@ -721,6 +777,8 @@ struct RunHost {
     plugin_id: String,
     delivery_id: Option<Uuid>,
     subscribes_call_completed: bool,
+    /// What the running version's manifest declares.
+    declared: Arc<BTreeSet<String>>,
     run_deadline: Instant,
 }
 
@@ -749,6 +807,7 @@ impl HostBridge for RunHost {
         });
         match result {
             Ok(v) => v.to_string(),
+            Err(r) if r.audited => host_error(r.code, &r.message),
             Err(r) => {
                 tracing::info!(
                     target: "audit",

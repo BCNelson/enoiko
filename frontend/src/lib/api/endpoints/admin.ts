@@ -1015,14 +1015,39 @@ export function deleteOpsBanner(id: string): Promise<void> {
 
 // ── Plugins ─────────────────────────────────────────────────────────────
 
+export type PluginGrant = 'granted' | 'denied' | 'undecided';
+export type PluginUpgradeMode = 'hold' | 'apply_denied';
+
+/** One declared permission and the admin's decision (`undecided` = denied). */
+export interface PluginPermission {
+	name: string;
+	reason: string;
+	required: boolean;
+	grant: PluginGrant;
+}
+
+export interface PluginHeldUpgrade {
+	version: string;
+	/** Only what the running version does not declare. */
+	new_permissions: PluginPermission[];
+}
+
 export interface PluginInfo {
 	id: string;
 	name: string;
 	version?: string;
+	/** The admin's switch. */
 	enabled: boolean;
+	/** Events reach it: enabled and every required permission granted. */
+	active?: boolean;
 	description?: string;
 	abi?: string | number;
 	subscriptions?: string[];
+	permissions?: PluginPermission[];
+	missing_required?: string[];
+	held_upgrade?: PluginHeldUpgrade | null;
+	upgrade_mode_override?: PluginUpgradeMode | null;
+	upgrade_mode?: PluginUpgradeMode;
 }
 
 export interface PluginRetention {
@@ -1080,6 +1105,48 @@ export async function listPlugins(): Promise<PluginsResult> {
 
 export function setPluginEnabled(id: string, enabled: boolean): Promise<void> {
 	return mutate(`/api/admin/plugins/${encodeURIComponent(id)}/enabled`, 'PUT', { enabled });
+}
+
+async function putPluginJson(url: string, method: string, body?: unknown): Promise<PluginInfo> {
+	const res = await apiFetch(url, {
+		method,
+		credentials: 'same-origin',
+		headers: { ...JSON_HEADERS, ...getCsrfHeaders() },
+		body: body === undefined ? undefined : JSON.stringify(body)
+	});
+	if (!res.ok) throw await apiErrorFromResponse(res);
+	return (await res.json()) as PluginInfo;
+}
+
+const pluginUrl = (id: string) => `/api/admin/plugins/${encodeURIComponent(id)}`;
+
+/** Grant or deny one declared permission; effective on the plugin's next call. */
+export function setPluginPermission(
+	id: string,
+	permission: string,
+	granted: boolean
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/permissions/${encodeURIComponent(permission)}`, 'PUT', {
+		granted
+	});
+}
+
+/** Activate the held upgrade, granting `grant` and denying its other new permissions. */
+export function approvePluginUpgrade(id: string, grant: string[]): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/upgrade/approve`, 'POST', { grant });
+}
+
+/** Discard the held upgrade; the running version stays. */
+export function rejectPluginUpgrade(id: string): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/upgrade/reject`, 'POST');
+}
+
+/** `null` returns the plugin to the instance default. */
+export function setPluginUpgradeMode(
+	id: string,
+	mode: PluginUpgradeMode | null
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/upgrade-mode`, 'PUT', { mode });
 }
 
 export function deletePlugin(id: string): Promise<void> {

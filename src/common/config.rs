@@ -4147,6 +4147,12 @@ pub struct PluginConfig {
     /// alert whose ideal rate is above it says so, and names this setting.
     /// Default: 20 000 000 000/s. Env: `OXICLOUD_PLUGIN_FUEL_REFILL_MAX_PER_S`.
     pub fuel_refill_max_per_s: u64,
+    /// What an upgrade declaring a NEW permission does when the plugin has no
+    /// override: `true` holds it for an admin's approval (`hold`, the
+    /// default), `false` activates it with the new permissions denied
+    /// (`apply_denied`). Env: `OXICLOUD_PLUGIN_UPGRADE_MODE` = `hold` |
+    /// `apply_denied`; any other value keeps `hold`.
+    pub hold_upgrades: bool,
     /// Most idle worker processes kept per plugin. Concurrent invocations of
     /// one plugin beyond this start extra workers that exit when done.
     /// Default: 2. Env: `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN`.
@@ -4188,6 +4194,7 @@ impl Default for PluginConfig {
             fuel_refill_per_s: 2_000_000_000,
             fuel_capacity: 10_000_000_000,
             fuel_refill_max_per_s: 20_000_000_000,
+            hold_upgrades: true,
             workers_per_plugin: 2,
             allow_partial_sandbox: false,
             worker_exe: None,
@@ -5770,6 +5777,16 @@ impl AppConfig {
             .plugins
             .fuel_refill_per_s
             .min(config.plugins.fuel_refill_max_per_s);
+        if let Ok(mode) = env::var("OXICLOUD_PLUGIN_UPGRADE_MODE") {
+            match mode.trim() {
+                "hold" => config.plugins.hold_upgrades = true,
+                "apply_denied" => config.plugins.hold_upgrades = false,
+                other => tracing::warn!(
+                    value = other,
+                    "OXICLOUD_PLUGIN_UPGRADE_MODE must be 'hold' or 'apply_denied'; keeping 'hold'"
+                ),
+            }
+        }
         if let Ok(v) = env::var("OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {

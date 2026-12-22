@@ -356,6 +356,69 @@ fn manifest_rejects_nonempty_permissions() {
     );
 }
 
+/// `VALID_MANIFEST` at ABI 1 with `perms` appended under `[permissions]`.
+fn v1_with_permissions(perms: &str) -> String {
+    format!(
+        "{}\n[permissions]\n{perms}\n",
+        VALID_MANIFEST.replace("abi = 0", "abi = 1")
+    )
+}
+
+#[test]
+fn a_v1_manifest_declares_permissions_with_reasons() {
+    let m = manifest::parse_and_validate(&v1_with_permissions(
+        "\"test.echo\" = { reason = \"say hi\", required = true }\n\"test.sleep\" = { reason = \"wait\" }",
+    ))
+    .expect("valid");
+    let echo = &m.permissions["test.echo"];
+    assert_eq!(echo.reason, "say hi");
+    assert!(echo.required);
+    assert!(
+        !m.permissions["test.sleep"].required,
+        "required defaults to false"
+    );
+}
+
+#[test]
+fn manifest_rejects_bad_permissions() {
+    for (perms, reason) in [
+        // Only what exists can be declared.
+        (
+            "\"files.read_all\" = { reason = \"x\" }",
+            "unknown_permission",
+        ),
+        // The admin must be told why.
+        (
+            "\"test.echo\" = { reason = \"  \" }",
+            "permission_needs_reason",
+        ),
+        ("\"test.echo\" = \"yes\"", "bad_permission"),
+        (
+            "\"test.echo\" = { reason = \"x\", scope = \"all\" }",
+            "bad_permission",
+        ),
+    ] {
+        assert_eq!(
+            manifest::parse_and_validate(&v1_with_permissions(perms))
+                .unwrap_err()
+                .reason(),
+            reason,
+            "{perms}"
+        );
+    }
+}
+
+#[test]
+fn a_v0_manifest_still_may_not_declare_permissions() {
+    // v0 predates permissions: even a well-formed entry is refused with the
+    // reason v0 always gave, not a new one.
+    let toml = format!("{VALID_MANIFEST}\n[permissions]\n\"test.echo\" = {{ reason = \"x\" }}\n");
+    assert_eq!(
+        manifest::parse_and_validate(&toml).unwrap_err().reason(),
+        "permissions_not_empty"
+    );
+}
+
 #[test]
 fn a_run_stops_when_its_fuel_is_spent() {
     // The compute budget per run: a spinning plugin with little fuel ends

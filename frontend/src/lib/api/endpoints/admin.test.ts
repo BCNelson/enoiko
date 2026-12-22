@@ -151,3 +151,46 @@ describe('admin test/probe endpoints', () => {
 		);
 	});
 });
+
+describe('plugin permission endpoints', () => {
+	function lastCall(): [string, RequestInit] {
+		const calls = fetchMock.mock.calls;
+		return calls[calls.length - 1] as [string, RequestInit];
+	}
+
+	it('grants one permission by name, in the path', async () => {
+		fetchMock.mockResolvedValueOnce(okRes({ id: 'p' }));
+		await admin.setPluginPermission('com.x/y', 'test.echo', true);
+		const [url, init] = lastCall();
+		expect(url).toBe('/api/admin/plugins/com.x%2Fy/permissions/test.echo');
+		expect(init.method).toBe('PUT');
+		expect(JSON.parse(String(init.body))).toEqual({ granted: true });
+	});
+
+	it('approves with exactly the chosen grants, and an empty list grants nothing', async () => {
+		// The server denies every new permission not in `grant`; sending the
+		// wrong key, or omitting it, must never read as "grant all".
+		fetchMock.mockResolvedValueOnce(okRes({ id: 'p' }));
+		await admin.approvePluginUpgrade('p', []);
+		const [url, init] = lastCall();
+		expect(url).toBe('/api/admin/plugins/p/upgrade/approve');
+		expect(init.method).toBe('POST');
+		expect(JSON.parse(String(init.body))).toEqual({ grant: [] });
+	});
+
+	it('clears the upgrade mode with an explicit null', async () => {
+		fetchMock.mockResolvedValueOnce(okRes({ id: 'p' }));
+		await admin.setPluginUpgradeMode('p', null);
+		const [url, init] = lastCall();
+		expect(url).toBe('/api/admin/plugins/p/upgrade-mode');
+		expect(JSON.parse(String(init.body))).toEqual({ mode: null });
+	});
+
+	it('rejects a held upgrade with no body', async () => {
+		fetchMock.mockResolvedValueOnce(okRes({ id: 'p' }));
+		await admin.rejectPluginUpgrade('p');
+		const [url, init] = lastCall();
+		expect(url).toBe('/api/admin/plugins/p/upgrade/reject');
+		expect(init.body).toBeUndefined();
+	});
+});

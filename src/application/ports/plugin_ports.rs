@@ -51,6 +51,26 @@ pub const KNOWN_EVENTS: &[&str] = &[
     EVENT_PLUGIN_CALL_COMPLETED,
 ];
 
+/// Every permission a manifest may declare: the actions a plugin may `call`.
+/// A manifest naming anything else is rejected (`unknown_permission`), and
+/// [`crate::infrastructure::services::plugins::host_calls::ActionRegistry`]
+/// refuses to register an action that is not listed here, so this is the one
+/// declaration of what exists.
+///
+/// Only the `test.*` actions exist so far, in `test_utils` builds. The
+/// deprovisioning actions arrive with step 6 of
+/// docs/plan/plugin-actions-and-permissions.md, and data permissions
+/// (`user.profile:read`) with the first lookup that honours one: a grant
+/// that changes nothing would mislead the admin who gives it.
+pub const KNOWN_PERMISSIONS: &[&str] = &[
+    #[cfg(feature = "test_utils")]
+    "test.echo",
+    #[cfg(feature = "test_utils")]
+    "test.sleep",
+    #[cfg(feature = "test_utils")]
+    "test.fail",
+];
+
 /// The plugin export the host calls for `event`: `on_<event>` with dots replaced
 /// by underscores (a WASM export must be a valid identifier). A plugin handles an
 /// event by exporting this symbol; the host calls exactly the export matching the
@@ -93,20 +113,64 @@ pub trait PluginManagementPort: Send + Sync + 'static {
     /// a restart, and is reflected immediately by [`PluginDispatchPort`].
     fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), PluginMgmtError>;
 
-    /// Validate and install a new plugin from its `plugin.toml` text and `.wasm`
+    /// Validate and install a plugin from its `plugin.toml` text and `.wasm`
     /// bytes, writing it to the plugins directory and loading it (enabled). The
-    /// id is taken from the manifest; a clash with an existing plugin is
-    /// rejected with [`PluginMgmtError::IdExists`].
-    fn install(&self, manifest_toml: &str, wasm: Vec<u8>) -> Result<PluginInfo, PluginMgmtError>;
+    /// id is taken from the manifest. A new plugin starts with every declared
+    /// permission undecided, which counts as denied.
+    ///
+    /// The same id at a different version is an **upgrade**. One that declares
+    /// no new permission activates at once; one that does follows the
+    /// plugin's [`UpgradeMode`]. The same id at the same version is
+    /// [`PluginMgmtError::IdExists`].
+    async fn install(
+        &self,
+        manifest_toml: &str,
+        wasm: Vec<u8>,
+    ) -> Result<PluginInfo, PluginMgmtError>;
 
     /// Install a plugin from a `.zip` bundle containing `plugin.toml` and the
     /// `.wasm` named by its `entrypoint` (both at the archive root or together
     /// under a single top-level folder). Extracts the two and delegates to
     /// [`PluginManagementPort::install`].
-    fn install_bundle(&self, zip: Vec<u8>) -> Result<PluginInfo, PluginMgmtError>;
+    async fn install_bundle(&self, zip: Vec<u8>) -> Result<PluginInfo, PluginMgmtError>;
 
-    /// Unload a plugin and delete its directory.
-    fn remove(&self, id: &str) -> Result<(), PluginMgmtError>;
+    /// Unload a plugin, delete its directory and forget its grants.
+    async fn remove(&self, id: &str) -> Result<(), PluginMgmtError>;
+
+    /// Grant or deny one declared permission. `Rejected("not_declared")` for a
+    /// name the running version does not declare.
+    async fn set_permission(
+        &self,
+        id: &str,
+        permission: &str,
+        granted: bool,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError>;
+
+    /// Activate a held upgrade, granting the listed new permissions and
+    /// denying the other new ones. `NothingHeld` when none is waiting.
+    async fn approve_upgrade(
+        &self,
+        id: &str,
+        grant: Vec<String>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError>;
+
+    /// Discard a held upgrade; the running version stays.
+    async fn reject_upgrade(
+        &self,
+        id: &str,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError>;
+
+    /// Set or clear (`None`: use the instance default) what an upgrade that
+    /// declares a new permission does.
+    async fn set_upgrade_mode(
+        &self,
+        id: &str,
+        mode: Option<UpgradeMode>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError>;
 
     /// Read a filtered, paginated page of a plugin's structured log entries
     /// (newest first). `NotFound` if no such plugin is installed.
@@ -359,7 +423,95 @@ pub struct PluginInfo {
     pub version: String,
     pub abi: u32,
     pub subscriptions: Vec<String>,
+    /// The admin's switch.
     pub enabled: bool,
+    /// Whether events reach it: `enabled` and no required permission missing.
+    pub active: bool,
+    /// What the running version declares, with the admin's decision on each.
+    pub permissions: Vec<PermissionInfo>,
+    /// Required permissions not granted. Non-empty keeps the plugin inactive.
+    pub missing_required: Vec<String>,
+    /// An upgrade stored but not activated, waiting for approval.
+    pub held_upgrade: Option<HeldUpgradeInfo>,
+    /// The per-plugin override, if any.
+    pub upgrade_mode_override: Option<UpgradeMode>,
+    /// The mode in force: the override, else the instance default.
+    pub upgrade_mode: UpgradeMode,
+}
+
+/// One declared permission and the admin's decision on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionInfo {
+    pub name: String,
+    /// The author's explanation, shown at consent.
+    pub reason: String,
+    pub required: bool,
+    pub grant: GrantState,
+}
+
+/// No decision counts as denied: nothing is granted that an admin has not
+/// granted (docs/plan/plugin-actions-and-permissions.md § Permissions).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GrantState {
+    Granted,
+    Denied,
+    Undecided,
+}
+
+impl GrantState {
+    pub fn is_granted(self) -> bool {
+        self == GrantState::Granted
+    }
+}
+
+/// A version stored but not running, because it declares permissions the
+/// running version does not.
+#[derive(Debug, Clone)]
+pub struct HeldUpgradeInfo {
+    pub version: String,
+    /// Only the permissions the running version does not declare.
+    pub new_permissions: Vec<PermissionInfo>,
+}
+
+/// What an upgrade declaring a NEW permission does.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum UpgradeMode {
+    /// Store it, keep running the current version, wait for an admin.
+    #[default]
+    Hold,
+    /// Activate it with the new permissions denied.
+    ApplyDenied,
+}
+
+impl UpgradeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpgradeMode::Hold => "hold",
+            UpgradeMode::ApplyDenied => "apply_denied",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "hold" => Some(UpgradeMode::Hold),
+            "apply_denied" => Some(UpgradeMode::ApplyDenied),
+            _ => None,
+        }
+    }
 }
 
 /// Why a management operation failed. `reason()` yields the stable, machine
@@ -377,6 +529,8 @@ pub enum PluginMgmtError {
     Rejected(&'static str),
     /// A filesystem error while writing or removing the plugin.
     Io(String),
+    /// Approve or reject with no upgrade waiting.
+    NothingHeld,
 }
 
 impl PluginMgmtError {
@@ -387,6 +541,7 @@ impl PluginMgmtError {
             PluginMgmtError::IdExists => "id_exists",
             PluginMgmtError::Rejected(r) => r,
             PluginMgmtError::Io(_) => "io_error",
+            PluginMgmtError::NothingHeld => "nothing_held",
         }
     }
 }

@@ -1253,14 +1253,36 @@ impl AppServiceFactory {
                 calls.start_recovery();
                 manager.set_call_service(calls.clone());
                 manager.set_monitor(monitor.clone());
+                manager.set_grant_store(Arc::new(
+                    crate::infrastructure::services::plugins::grants::PgGrantStore::new(
+                        maintenance_pool.clone(),
+                    ),
+                ));
                 let manager = Arc::new(manager);
-                crate::infrastructure::services::plugins::delivery_runner::DeliveryRunner::new(
-                    queue.clone(),
-                    manager.clone(),
-                    monitor.clone(),
-                    max_concurrent,
-                )
-                .start();
+                // Grants first, then deliveries: until they load nothing is
+                // granted, so a plugin with a required permission would sit
+                // inactive. If loading fails the runner starts anyway, still
+                // with nothing granted, which fails closed.
+                {
+                    let runner =
+                        crate::infrastructure::services::plugins::delivery_runner::DeliveryRunner::new(
+                            queue.clone(),
+                            manager.clone(),
+                            monitor.clone(),
+                            max_concurrent,
+                        );
+                    let manager = manager.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = manager.load_grants().await {
+                            tracing::error!(
+                                target: "oxicloud::plugins",
+                                error = %e,
+                                "loading plugin permission grants failed; none are granted"
+                            );
+                        }
+                        runner.start();
+                    });
+                }
                 monitor.start();
                 tracing::info!(
                     target: "oxicloud::plugins",

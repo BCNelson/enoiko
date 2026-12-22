@@ -58,14 +58,15 @@ subscribe = ["file.uploaded"]
     .to_string()
 }
 
-#[test]
-fn install_loads_plugin_and_writes_files() {
+#[tokio::test]
+async fn install_loads_plugin_and_writes_files() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     assert_eq!(mgr.loaded_count(), 0);
 
     let info = mgr
         .install(&hello_manifest(), fixture("hello.wasm"))
+        .await
         .expect("install should succeed");
 
     assert_eq!(info.id, "com.example.hello");
@@ -96,8 +97,8 @@ fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-#[test]
-fn install_bundle_from_zip_loads_plugin() {
+#[tokio::test]
+async fn install_bundle_from_zip_loads_plugin() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
@@ -109,6 +110,7 @@ fn install_bundle_from_zip_loads_plugin() {
 
     let info = mgr
         .install_bundle(zip)
+        .await
         .expect("bundle install should succeed");
     assert_eq!(info.id, "com.example.hello");
     assert!(info.enabled);
@@ -121,21 +123,22 @@ fn install_bundle_from_zip_loads_plugin() {
     );
 }
 
-#[test]
-fn install_bundle_without_manifest_is_rejected() {
+#[tokio::test]
+async fn install_bundle_without_manifest_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
     let zip = make_zip(&[("hello.wasm", &fixture("hello.wasm"))]);
     let err = mgr
         .install_bundle(zip)
+        .await
         .expect_err("a zip without plugin.toml must be rejected");
     assert_eq!(err.reason(), "no_manifest_in_zip");
     assert_eq!(mgr.loaded_count(), 0);
 }
 
-#[test]
-fn install_bundle_missing_entrypoint_is_rejected() {
+#[tokio::test]
+async fn install_bundle_missing_entrypoint_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
@@ -143,13 +146,14 @@ fn install_bundle_missing_entrypoint_is_rejected() {
     let zip = make_zip(&[("plugin.toml", hello_manifest().as_bytes())]);
     let err = mgr
         .install_bundle(zip)
+        .await
         .expect_err("a zip missing the entrypoint wasm must be rejected");
     assert_eq!(err.reason(), "entrypoint_not_in_zip");
     assert_eq!(mgr.loaded_count(), 0);
 }
 
-#[test]
-fn install_bundle_oversized_is_rejected() {
+#[tokio::test]
+async fn install_bundle_oversized_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     // Tiny decompressed ceiling so the ~130 KiB wasm fixture trips it cheaply.
     let mut config = cfg();
@@ -162,42 +166,47 @@ fn install_bundle_oversized_is_rejected() {
     ]);
     let err = mgr
         .install_bundle(zip)
+        .await
         .expect_err("a bundle over the decompressed ceiling must be rejected");
     assert_eq!(err.reason(), "too_large");
     assert_eq!(mgr.loaded_count(), 0);
 }
 
-#[test]
-fn install_bundle_with_garbage_is_rejected() {
+#[tokio::test]
+async fn install_bundle_with_garbage_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     let err = mgr
         .install_bundle(b"not a zip file".to_vec())
+        .await
         .expect_err("non-zip bytes must be rejected");
     assert_eq!(err.reason(), "bad_zip");
 }
 
-#[test]
-fn install_duplicate_id_is_rejected() {
+#[tokio::test]
+async fn install_duplicate_id_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
+        .await
         .unwrap();
 
     let err = mgr
         .install(&hello_manifest(), fixture("hello.wasm"))
+        .await
         .expect_err("second install of the same id must fail");
     assert_eq!(err.reason(), "id_exists");
     assert_eq!(mgr.loaded_count(), 1);
 }
 
-#[test]
-fn install_wrong_abi_is_rejected() {
+#[tokio::test]
+async fn install_wrong_abi_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
     let err = mgr
         .install(&wrong_abi_manifest(), fixture("wrong_abi.wasm"))
+        .await
         .expect_err("a plugin reporting the wrong ABI must be rejected");
     assert_eq!(err.reason(), "abi_mismatch");
     assert_eq!(mgr.loaded_count(), 0);
@@ -205,11 +214,12 @@ fn install_wrong_abi_is_rejected() {
     assert!(!tmp.path().join("com.example.wrongabi").exists());
 }
 
-#[test]
-fn disable_stops_dispatch_and_persists_across_reload() {
+#[tokio::test]
+async fn disable_stops_dispatch_and_persists_across_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
+        .await
         .unwrap();
     assert!(mgr.has_subscribers("file.uploaded"));
 
@@ -243,28 +253,29 @@ fn disable_stops_dispatch_and_persists_across_reload() {
     );
 }
 
-#[test]
-fn set_enabled_unknown_id_is_not_found() {
+#[tokio::test]
+async fn set_enabled_unknown_id_is_not_found() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     let err = mgr.set_enabled("does.not.exist", false).unwrap_err();
     assert_eq!(err.reason(), "not_found");
 }
 
-#[test]
-fn remove_unloads_and_deletes_directory() {
+#[tokio::test]
+async fn remove_unloads_and_deletes_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
+        .await
         .unwrap();
     let plugin_dir = tmp.path().join("com.example.hello");
     assert!(plugin_dir.exists());
 
-    mgr.remove("com.example.hello").unwrap();
+    mgr.remove("com.example.hello").await.unwrap();
     assert_eq!(mgr.loaded_count(), 0);
     assert!(!plugin_dir.exists());
 
-    let err = mgr.remove("com.example.hello").unwrap_err();
+    let err = mgr.remove("com.example.hello").await.unwrap_err();
     assert_eq!(err.reason(), "not_found");
 }
 
@@ -279,6 +290,7 @@ async fn dispatch_writes_outcome_row_on_success() {
     let tmp = tempfile::tempdir().unwrap();
     let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
+        .await
         .unwrap();
 
     mgr.dispatch(PluginEvent {
@@ -314,4 +326,317 @@ async fn dispatch_writes_outcome_row_on_success() {
         found,
         "dispatch should persist an outcome row for the invocation"
     );
+}
+
+// ---- Permissions and upgrades -----------------------------------------------
+// docs/plan/plugin-actions-and-permissions.md § Permissions. These run on the
+// in-memory grant store; the Postgres store and the per-call check are pinned
+// in `host_calls_test.rs`.
+
+use crate::application::ports::plugin_ports::{GrantState, PluginMgmtError, UpgradeMode};
+
+/// A v1 manifest for the `calls.wasm` fixture at `version`, declaring
+/// `permissions` (`name`, required).
+fn v1_manifest(version: &str, permissions: &[(&str, bool)]) -> String {
+    let mut m = format!(
+        r#"
+[plugin]
+id = "com.example.calls"
+name = "Calls"
+version = "{version}"
+abi = 1
+entrypoint = "calls.wasm"
+
+[events]
+subscribe = ["file.uploaded"]
+
+[permissions]
+"#
+    );
+    for (name, required) in permissions {
+        m.push_str(&format!(
+            "\"{name}\" = {{ reason = \"because {name}\", required = {required} }}\n"
+        ));
+    }
+    m
+}
+
+const ID: &str = "com.example.calls";
+
+fn admin() -> uuid::Uuid {
+    uuid::Uuid::from_u128(7)
+}
+
+fn grant_of(info: &crate::application::ports::plugin_ports::PluginInfo, name: &str) -> GrantState {
+    info.permissions
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("{name} not declared"))
+        .grant
+}
+
+#[tokio::test]
+async fn a_new_install_grants_nothing_and_a_missing_required_permission_keeps_it_inactive() {
+    // Deny by default: declaring a permission is not getting it. A required
+    // one left undecided must keep events away from the plugin, or a plugin
+    // would run without what it said it cannot work without.
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    let info = mgr
+        .install(
+            &v1_manifest("0.1.0", &[("test.echo", true), ("test.sleep", false)]),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    assert!(info.enabled);
+    assert!(!info.active);
+    assert_eq!(info.missing_required, vec!["test.echo"]);
+    assert_eq!(grant_of(&info, "test.echo"), GrantState::Undecided);
+    assert_eq!(grant_of(&info, "test.sleep"), GrantState::Undecided);
+    assert!(mgr.enabled_plugin_ids().is_empty());
+    assert!(!mgr.has_subscribers("file.uploaded"));
+
+    let info = mgr
+        .set_permission(ID, "test.echo", true, admin())
+        .await
+        .unwrap();
+    assert!(info.active);
+    assert!(info.missing_required.is_empty());
+    assert_eq!(mgr.enabled_plugin_ids(), vec![ID]);
+
+    // Denying it again takes the plugin out of dispatch at once.
+    let info = mgr
+        .set_permission(ID, "test.echo", false, admin())
+        .await
+        .unwrap();
+    assert!(!info.active);
+    assert_eq!(grant_of(&info, "test.echo"), GrantState::Denied);
+}
+
+#[tokio::test]
+async fn a_permission_the_manifest_does_not_declare_cannot_be_granted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(
+        &v1_manifest("0.1.0", &[("test.echo", false)]),
+        fixture("calls.wasm"),
+    )
+    .await
+    .unwrap();
+    let err = mgr
+        .set_permission(ID, "test.sleep", true, admin())
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason(), "not_declared");
+}
+
+#[tokio::test]
+async fn an_upgrade_with_no_new_permission_activates_and_keeps_the_grants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(
+        &v1_manifest("0.1.0", &[("test.echo", true)]),
+        fixture("calls.wasm"),
+    )
+    .await
+    .unwrap();
+    mgr.set_permission(ID, "test.echo", true, admin())
+        .await
+        .unwrap();
+
+    // Marking the granted permission `required` now is not a new permission.
+    let info = mgr
+        .install(
+            &v1_manifest("0.2.0", &[("test.echo", true)]),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.version, "0.2.0");
+    assert!(info.held_upgrade.is_none());
+    assert!(info.active);
+    assert_eq!(grant_of(&info, "test.echo"), GrantState::Granted);
+    let on_disk = std::fs::read_to_string(tmp.path().join(ID).join("plugin.toml")).unwrap();
+    assert!(on_disk.contains("0.2.0"));
+}
+
+#[tokio::test]
+async fn an_upgrade_with_a_new_permission_is_held_while_the_old_version_runs() {
+    // The default: an upgrade never grants itself anything. Holding it must
+    // leave the running version, its files and its grants exactly as they
+    // were until an admin approves.
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(
+        &v1_manifest("0.1.0", &[("test.echo", false)]),
+        fixture("calls.wasm"),
+    )
+    .await
+    .unwrap();
+    mgr.set_permission(ID, "test.echo", true, admin())
+        .await
+        .unwrap();
+
+    let info = mgr
+        .install(
+            &v1_manifest("0.2.0", &[("test.echo", false), ("test.sleep", true)]),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.upgrade_mode, UpgradeMode::Hold);
+    assert_eq!(info.version, "0.1.0", "the running version stays");
+    assert!(info.active);
+    let held = info.held_upgrade.expect("held");
+    assert_eq!(held.version, "0.2.0");
+    let new: Vec<_> = held
+        .new_permissions
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    assert_eq!(
+        new,
+        vec!["test.sleep"],
+        "only what the running version lacks"
+    );
+    let live = std::fs::read_to_string(tmp.path().join(ID).join("plugin.toml")).unwrap();
+    assert!(live.contains("0.1.0"));
+
+    // It survives a restart.
+    let reloaded =
+        ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    assert_eq!(
+        reloaded.list()[0].held_upgrade.as_ref().unwrap().version,
+        "0.2.0"
+    );
+    assert_eq!(
+        reloaded.loaded_count(),
+        1,
+        "the held copy is not loaded as a plugin"
+    );
+
+    // Granting something the upgrade does not add is refused.
+    let err = mgr
+        .approve_upgrade(ID, vec!["test.fail".into()], admin())
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason(), "not_a_new_permission");
+
+    let info = mgr
+        .approve_upgrade(ID, vec!["test.sleep".into()], admin())
+        .await
+        .unwrap();
+    assert_eq!(info.version, "0.2.0");
+    assert!(info.held_upgrade.is_none());
+    assert!(info.active);
+    assert_eq!(grant_of(&info, "test.sleep"), GrantState::Granted);
+    assert_eq!(grant_of(&info, "test.echo"), GrantState::Granted);
+    assert!(!tmp.path().join(".held").join(ID).exists());
+}
+
+#[tokio::test]
+async fn approving_without_granting_a_new_required_permission_leaves_it_inactive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(&v1_manifest("0.1.0", &[]), fixture("calls.wasm"))
+        .await
+        .unwrap();
+    mgr.install(
+        &v1_manifest("0.2.0", &[("test.sleep", true)]),
+        fixture("calls.wasm"),
+    )
+    .await
+    .unwrap();
+    let info = mgr.approve_upgrade(ID, vec![], admin()).await.unwrap();
+    assert_eq!(info.version, "0.2.0");
+    assert_eq!(grant_of(&info, "test.sleep"), GrantState::Denied);
+    assert!(!info.active);
+    assert_eq!(info.missing_required, vec!["test.sleep"]);
+}
+
+#[tokio::test]
+async fn a_rejected_upgrade_is_discarded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(&v1_manifest("0.1.0", &[]), fixture("calls.wasm"))
+        .await
+        .unwrap();
+    mgr.install(
+        &v1_manifest("0.2.0", &[("test.sleep", false)]),
+        fixture("calls.wasm"),
+    )
+    .await
+    .unwrap();
+    let info = mgr.reject_upgrade(ID, admin()).await.unwrap();
+    assert_eq!(info.version, "0.1.0");
+    assert!(info.held_upgrade.is_none());
+    assert!(!tmp.path().join(".held").join(ID).exists());
+    assert!(matches!(
+        mgr.reject_upgrade(ID, admin()).await,
+        Err(PluginMgmtError::NothingHeld)
+    ));
+    assert!(matches!(
+        mgr.approve_upgrade(ID, vec![], admin()).await,
+        Err(PluginMgmtError::NothingHeld)
+    ));
+}
+
+#[tokio::test]
+async fn apply_denied_activates_at_once_with_the_new_permissions_denied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(&v1_manifest("0.1.0", &[]), fixture("calls.wasm"))
+        .await
+        .unwrap();
+    let info = mgr
+        .set_upgrade_mode(ID, Some(UpgradeMode::ApplyDenied), admin())
+        .await
+        .unwrap();
+    assert_eq!(info.upgrade_mode, UpgradeMode::ApplyDenied);
+
+    let info = mgr
+        .install(
+            &v1_manifest("0.2.0", &[("test.echo", false), ("test.sleep", true)]),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.version, "0.2.0");
+    assert!(info.held_upgrade.is_none());
+    assert_eq!(grant_of(&info, "test.echo"), GrantState::Denied);
+    assert_eq!(grant_of(&info, "test.sleep"), GrantState::Denied);
+    // A newly required permission, denied, leaves it inactive.
+    assert!(!info.active);
+
+    // Clearing the override falls back to the instance default.
+    let info = mgr.set_upgrade_mode(ID, None, admin()).await.unwrap();
+    assert_eq!(info.upgrade_mode_override, None);
+    assert_eq!(info.upgrade_mode, UpgradeMode::Hold);
+}
+
+#[tokio::test]
+async fn a_reinstall_after_remove_starts_undecided() {
+    // Grants belong to an installation, not to an id: whoever installs the
+    // same id later must not inherit the earlier plugin's grants.
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    mgr.install(
+        &v1_manifest("0.1.0", &[("test.echo", false)]),
+        fixture("calls.wasm"),
+    )
+    .await
+    .unwrap();
+    mgr.set_permission(ID, "test.echo", true, admin())
+        .await
+        .unwrap();
+    mgr.remove(ID).await.unwrap();
+    let info = mgr
+        .install(
+            &v1_manifest("0.1.0", &[("test.echo", false)]),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant_of(&info, "test.echo"), GrantState::Undecided);
 }

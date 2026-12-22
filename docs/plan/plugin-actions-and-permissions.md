@@ -762,6 +762,46 @@ about what is repeated, skipped or resumed.
    - Rollups and alerts are pruned after 30 days by the monitor's own
      loop, not by a registered job.
 4. Permissions: manifest, grants, upgrade hold, consent UI.
+   **Done**: `[permissions]` entries are `{ reason, required }`, ABI ≥ 1
+   only (v0 still answers `permissions_not_empty`), and a name must be in
+   `KNOWN_PERMISSIONS` (`plugin_ports.rs`), which `ActionRegistry`
+   checks at registration, so the list cannot drift from the actions.
+   Only the `test.*` actions exist so far. `user.profile:read` waits for
+   the first lookup that honours it, because a grant that changes nothing
+   would mislead the admin.
+   - **Grants** live in `plugin.grants`, one row per decision with who made
+     it. No row means *undecided*, which counts as denied. `host_calls`
+     reads the row on every `call`, after checking the manifest
+     declaration, so a revocation refuses the very next call, even one
+     reusing an idempotency key. Both refusals are `permission_denied`,
+     with audit `plugin.permission_denied` (`not_declared` /
+     `denied_by_admin`). An unknown action can never be declared, so it is
+     refused the same way.
+   - The manager keeps a copy of the grants (`grants.rs`, loaded before
+     the delivery runner starts) to decide **active** = enabled and every
+     `required` permission granted. Dispatch and the runner use active, not
+     enabled.
+   - **Upgrade** = installing an installed id at another version; the same
+     version is still `IdExists`. A held version waits in
+     `.held/{id}/` and survives a restart. Approving re-reads and
+     re-probes what is on disk. An upgrade activated while one is held
+     discards the held one, because it was judged against the replaced
+     version. Removing a plugin forgets its grants, and a fresh install
+     clears any left by a directory deleted by hand.
+   - **Instance default:** `OXICLOUD_PLUGIN_UPGRADE_MODE`. The per-plugin
+     override is in `plugin.upgrade_modes`.
+   - **UI:** the plugin dialog's permissions panel, with grant switches,
+     the held upgrade's approve-with-choices and reject, and the mode. It
+     opens on its own after an install that needs a decision, which makes
+     it the consent screen. The table shows "Needs permissions" for an
+     enabled plugin that is not active.
+
+   **Not built yet:**
+   - Capped limits on the consent screen, which need step 5.
+   - A Hurl pin: the plugin admin routes have none yet, and these tests
+     live in `manager_test.rs` and `host_calls_test.rs`.
+   - Copying a new version over a plugin's directory by hand bypasses the
+     hold. It loads at the next start with its new permissions undecided.
 5. Limits and settings.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with
    the SCIM work that builds on this (Enoiko/enoiko#99). The runtime tests

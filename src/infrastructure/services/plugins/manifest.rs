@@ -1,14 +1,19 @@
-//! `plugin.toml` parsing + load-time validation (ABI v0).
+//! `plugin.toml` parsing + load-time validation.
 //!
-//! The manifest is the host's source of truth for *what to load and when to
-//! call it*. Validation fails closed: unknown sections/keys, a mismatched ABI,
-//! an unknown subscribed event, or any non-empty `[permissions]` (M0 grants
-//! none) all reject the plugin. A rejected plugin is skipped, never fatal.
+//! The manifest is the host's source of truth for *what to load, when to call
+//! it, and what it may do*. Validation fails closed: unknown sections/keys, a
+//! mismatched ABI, an unknown subscribed event, or a permission that is not in
+//! [`KNOWN_PERMISSIONS`] or has no reason all reject the plugin. A rejected
+//! plugin is skipped, never fatal.
+//!
+//! Declaring a permission grants nothing: the admin decides each one
+//! (docs/plan/plugin-actions-and-permissions.md § Permissions).
 
 use std::collections::BTreeMap;
 
 use crate::application::ports::plugin_ports::{
-    EVENT_PLUGIN_CALL_COMPLETED, KNOWN_EVENTS, OXICLOUD_PLUGIN_ABI, SUPPORTED_ABIS,
+    EVENT_PLUGIN_CALL_COMPLETED, KNOWN_EVENTS, KNOWN_PERMISSIONS, OXICLOUD_PLUGIN_ABI,
+    SUPPORTED_ABIS,
 };
 
 /// Parsed `plugin.toml`. `#[serde(deny_unknown_fields)]` on every struct turns
@@ -18,11 +23,27 @@ use crate::application::ports::plugin_ports::{
 pub struct PluginManifest {
     pub plugin: PluginSection,
     pub events: EventsSection,
-    /// M0: must be empty. Any key here rejects the plugin (no grantable
-    /// permissions exist yet). Kept as a free map so future keys are *detected*,
-    /// not parsed.
+    /// The `[permissions]` table as written. Kept raw until the ABI is
+    /// checked, so a v0 manifest with any entry is refused as
+    /// `permissions_not_empty` rather than as a parse error, whatever the
+    /// entry looks like.
+    #[serde(default, rename = "permissions")]
+    permissions_raw: BTreeMap<String, toml::Value>,
+    /// What the plugin may use, each with the author's reason. Filled by
+    /// [`parse_and_validate`]; ABI v0 always has none.
+    #[serde(skip)]
+    pub permissions: BTreeMap<String, PermissionDecl>,
+}
+
+/// One `[permissions]` entry: `"name" = { reason = "…", required = true }`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionDecl {
+    /// Shown to the admin at consent. Must not be blank.
+    pub reason: String,
+    /// Without it the plugin stays inactive.
     #[serde(default)]
-    pub permissions: BTreeMap<String, toml::Value>,
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -113,6 +134,12 @@ pub enum ManifestError {
     BadPriority(String),
     #[error("event '{0}' is subscribed twice")]
     DuplicateEvent(String),
+    #[error("unknown permission '{0}'")]
+    UnknownPermission(String),
+    #[error("permission '{0}' needs a reason")]
+    PermissionNeedsReason(String),
+    #[error("permission '{0}' must be {{ reason = \"…\", required = true|false }}")]
+    BadPermission(String),
 }
 
 impl ManifestError {
@@ -127,6 +154,9 @@ impl ManifestError {
             ManifestError::EventNeedsNewerAbi(_) => "event_needs_newer_abi",
             ManifestError::BadPriority(_) => "bad_priority",
             ManifestError::DuplicateEvent(_) => "duplicate_event",
+            ManifestError::UnknownPermission(_) => "unknown_permission",
+            ManifestError::PermissionNeedsReason(_) => "permission_needs_reason",
+            ManifestError::BadPermission(_) => "bad_permission",
         }
     }
 }
@@ -134,7 +164,7 @@ impl ManifestError {
 /// Parse and validate a `plugin.toml` body. Does not touch the `.wasm`; the
 /// caller probes `abi_version` separately after a successful parse.
 pub fn parse_and_validate(toml_str: &str) -> Result<PluginManifest, ManifestError> {
-    let manifest: PluginManifest =
+    let mut manifest: PluginManifest =
         toml::from_str(toml_str).map_err(|e| ManifestError::Parse(e.to_string()))?;
 
     if !SUPPORTED_ABIS.contains(&manifest.plugin.abi) {
@@ -169,8 +199,25 @@ pub fn parse_and_validate(toml_str: &str) -> Result<PluginManifest, ManifestErro
         }
     }
 
-    if let Some((key, _)) = manifest.permissions.iter().next() {
+    // v0 predates permissions: a v0 host would have rejected any.
+    if manifest.plugin.abi < 1
+        && let Some((key, _)) = manifest.permissions_raw.iter().next()
+    {
         return Err(ManifestError::PermissionsNotEmpty(key.clone()));
+    }
+    for (name, raw) in std::mem::take(&mut manifest.permissions_raw) {
+        let decl: PermissionDecl = raw
+            .try_into()
+            .map_err(|_| ManifestError::BadPermission(name.clone()))?;
+        manifest.permissions.insert(name, decl);
+    }
+    for (name, decl) in &manifest.permissions {
+        if !KNOWN_PERMISSIONS.contains(&name.as_str()) {
+            return Err(ManifestError::UnknownPermission(name.clone()));
+        }
+        if decl.reason.trim().is_empty() {
+            return Err(ManifestError::PermissionNeedsReason(name.clone()));
+        }
     }
 
     Ok(manifest)

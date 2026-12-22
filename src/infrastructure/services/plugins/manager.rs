@@ -14,8 +14,24 @@
 //! reflected on the live dispatch path with no restart. Enable/disable state is
 //! persisted as a `.disabled` marker file in the plugin's own directory so it
 //! survives a restart without a database.
+//!
+//! **Permissions.** A plugin is *active* (receives events) when it is enabled
+//! AND every permission it marks `required` is granted. Grants live in a
+//! [`GrantStore`] (Postgres in production); the copy here is loaded at
+//! startup by [`ExtismPluginManager::load_grants`] and updated on every
+//! decision. Until it is loaded, nothing is granted, so a plugin with a
+//! required permission starts inactive: the manager fails closed.
+//!
+//! **Upgrades.** Installing an id that is already installed, at another
+//! version, upgrades it. One that declares no new permission replaces the
+//! running version at once. One that does is held under `.held/{id}/`
+//! (mode `hold`), or activated with its new permissions denied
+//! (`apply_denied`). A run already in progress keeps the executor it
+//! started with. Copying a new version over a plugin's directory by hand
+//! skips all of this: it loads at the next start with its new permissions
+//! undecided, so denied.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -25,16 +41,17 @@ use tokio::sync::Semaphore;
 
 use super::delivery_queue::{NewDelivery, PgDeliveryQueue};
 use super::executor::{ExecutorFactory, PluginExecutor};
+use super::grants::{Decisions, GrantStore, MemoryGrantStore};
 use super::host_calls::PluginCallService;
 use super::log_store::PluginLogStore;
-use super::manifest;
+use super::manifest::{self, PermissionDecl, PluginManifest};
 use super::queue_monitor::PluginMonitor;
 use super::runtime::{HostBridge, InvokeOutcome, InvokeResult, NoHost};
 use crate::application::ports::plugin_ports::{
-    DeliveryInfo, DeliveryState, EVENT_PLUGIN_CALL_COMPLETED, LogPage, LogQuery,
-    OXICLOUD_PLUGIN_ABI, PluginAlert, PluginContext, PluginDispatchPort, PluginEvent, PluginInfo,
-    PluginInput, PluginLogEvent, PluginManagementPort, PluginMgmtError, QueueRollup, QueueStatus,
-    RetentionSettings, event_export_name,
+    DeliveryInfo, DeliveryState, EVENT_PLUGIN_CALL_COMPLETED, GrantState, HeldUpgradeInfo, LogPage,
+    LogQuery, OXICLOUD_PLUGIN_ABI, PermissionInfo, PluginAlert, PluginContext, PluginDispatchPort,
+    PluginEvent, PluginInfo, PluginInput, PluginLogEvent, PluginManagementPort, PluginMgmtError,
+    QueueRollup, QueueStatus, RetentionSettings, UpgradeMode, event_export_name,
 };
 use crate::common::config::PluginConfig;
 use tokio::sync::broadcast;
@@ -42,6 +59,10 @@ use tokio::sync::broadcast;
 /// Name of the marker file that, when present in a plugin's directory, loads it
 /// disabled. Created/removed by [`PluginManagementPort::set_enabled`].
 const DISABLED_MARKER: &str = ".disabled";
+
+/// Directory under the plugins root holding upgrades waiting for approval,
+/// one `{id}/` each. Dot-named, so discovery never loads it as a plugin.
+const HELD_DIR: &str = ".held";
 
 /// A validated, loadable plugin held in memory.
 struct LoadedPlugin {
@@ -58,12 +79,111 @@ struct LoadedPlugin {
     /// write the disabled marker and to delete the plugin on removal.
     dir: PathBuf,
     runtime: Arc<dyn PluginExecutor>,
+    /// What the running version's manifest declares.
+    declared: BTreeMap<String, PermissionDecl>,
+    /// The same names, shared with every run's host bridge.
+    declared_set: Arc<BTreeSet<String>>,
+    /// The admin's decisions (the [`GrantStore`] copy). No entry: undecided.
+    grants: Decisions,
+    /// This plugin's upgrade mode, if the admin set one.
+    mode_override: Option<UpgradeMode>,
+    /// An upgrade waiting for approval.
+    held: Option<HeldUpgrade>,
+}
+
+/// A stored, not running, version (see the module doc).
+#[derive(Clone)]
+struct HeldUpgrade {
+    version: String,
+    declared: BTreeMap<String, PermissionDecl>,
+    dir: PathBuf,
 }
 
 impl LoadedPlugin {
-    fn info(&self) -> PluginInfo {
+    fn new(
+        manifest: PluginManifest,
+        dir: PathBuf,
+        runtime: Arc<dyn PluginExecutor>,
+        enabled: bool,
+    ) -> Self {
+        let declared_set = Arc::new(manifest.permissions.keys().cloned().collect());
+        Self {
+            id: manifest.plugin.id,
+            name: manifest.plugin.name,
+            version: manifest.plugin.version,
+            abi: manifest.plugin.abi,
+            subscribe: manifest.events.priorities(),
+            enabled,
+            dir,
+            runtime,
+            declared: manifest.permissions,
+            declared_set,
+            grants: Decisions::new(),
+            mode_override: None,
+            held: None,
+        }
+    }
+
+    /// Swap in a new version's manifest and executor, keeping the admin's
+    /// state (enabled, grants, mode). The held upgrade, if any, is dropped:
+    /// it was judged against the version being replaced.
+    fn replace_version(&mut self, manifest: PluginManifest, runtime: Arc<dyn PluginExecutor>) {
+        self.name = manifest.plugin.name;
+        self.version = manifest.plugin.version;
+        self.abi = manifest.plugin.abi;
+        self.subscribe = manifest.events.priorities();
+        self.declared_set = Arc::new(manifest.permissions.keys().cloned().collect());
+        self.declared = manifest.permissions;
+        self.runtime = runtime;
+        self.held = None;
+    }
+
+    fn grant_state(&self, permission: &str) -> GrantState {
+        match self.grants.get(permission) {
+            Some(true) => GrantState::Granted,
+            Some(false) => GrantState::Denied,
+            None => GrantState::Undecided,
+        }
+    }
+
+    fn missing_required(&self) -> Vec<String> {
+        self.declared
+            .iter()
+            .filter(|(name, d)| d.required && !self.grant_state(name).is_granted())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Events reach it: the admin enabled it and nothing required is missing.
+    fn active(&self) -> bool {
+        self.enabled && self.missing_required().is_empty()
+    }
+
+    fn permission_infos<'a>(
+        &self,
+        declared: impl Iterator<Item = (&'a String, &'a PermissionDecl)>,
+    ) -> Vec<PermissionInfo> {
+        declared
+            .map(|(name, d)| PermissionInfo {
+                name: name.clone(),
+                reason: d.reason.clone(),
+                required: d.required,
+                grant: self.grant_state(name),
+            })
+            .collect()
+    }
+
+    fn info(&self, default_mode: UpgradeMode) -> PluginInfo {
         let mut subscriptions: Vec<String> = self.subscribe.keys().cloned().collect();
         subscriptions.sort();
+        let held_upgrade = self.held.as_ref().map(|h| HeldUpgradeInfo {
+            version: h.version.clone(),
+            new_permissions: self.permission_infos(
+                h.declared
+                    .iter()
+                    .filter(|(name, _)| !self.declared.contains_key(*name)),
+            ),
+        });
         PluginInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -71,6 +191,12 @@ impl LoadedPlugin {
             abi: self.abi,
             subscriptions,
             enabled: self.enabled,
+            active: self.active(),
+            permissions: self.permission_infos(self.declared.iter()),
+            missing_required: self.missing_required(),
+            held_upgrade,
+            upgrade_mode_override: self.mode_override,
+            upgrade_mode: self.mode_override.unwrap_or(default_mode),
         }
     }
 }
@@ -97,6 +223,9 @@ pub struct ExtismPluginManager {
     calls: Option<Arc<PluginCallService>>,
     /// Queue gauges, rollups and alerts, for the admin reads.
     monitor: Option<Arc<PluginMonitor>>,
+    /// Where permission decisions are kept. In memory until DI wires
+    /// Postgres ([`Self::set_grant_store`]).
+    grant_store: Arc<dyn GrantStore>,
 }
 
 impl ExtismPluginManager {
@@ -153,6 +282,7 @@ impl ExtismPluginManager {
                     deliveries: None,
                     calls: None,
                     monitor: None,
+                    grant_store: Arc::new(MemoryGrantStore::default()),
                 };
             }
         };
@@ -162,8 +292,14 @@ impl ExtismPluginManager {
             if !path.is_dir() {
                 continue;
             }
-            // Never treat the log root as a plugin directory.
-            if path == log_dir {
+            // Never treat the log root, held upgrades or an install's temp
+            // dir as a plugin directory.
+            if path == log_dir
+                || path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+            {
                 continue;
             }
             match Self::load_one(&config, &path, &executor_factory) {
@@ -190,6 +326,10 @@ impl ExtismPluginManager {
             }
         }
 
+        for plugin in &mut plugins {
+            plugin.held = Self::read_held(dir, &plugin.id);
+        }
+
         tracing::info!(
             target: "oxicloud::plugins",
             loaded = plugins.len(),
@@ -207,7 +347,73 @@ impl ExtismPluginManager {
             deliveries: None,
             calls: None,
             monitor: None,
+            grant_store: Arc::new(MemoryGrantStore::default()),
         }
+    }
+
+    /// A held upgrade for `id` left by an earlier process, if its manifest
+    /// still validates and names the same id.
+    fn read_held(root: &Path, id: &str) -> Option<HeldUpgrade> {
+        let dir = root.join(HELD_DIR).join(id);
+        let toml_str = std::fs::read_to_string(dir.join("plugin.toml")).ok()?;
+        match manifest::parse_and_validate(&toml_str) {
+            Ok(m) if m.plugin.id == id => Some(HeldUpgrade {
+                version: m.plugin.version,
+                declared: m.permissions,
+                dir,
+            }),
+            _ => {
+                tracing::warn!(
+                    target: "oxicloud::plugins",
+                    plugin_id = id,
+                    dir = %dir.display(),
+                    "ignoring an unreadable held upgrade"
+                );
+                None
+            }
+        }
+    }
+
+    /// Keep permission decisions in `store` from now on. DI calls this, then
+    /// [`Self::load_grants`], before any delivery runs.
+    pub fn set_grant_store(&mut self, store: Arc<dyn GrantStore>) {
+        self.grant_store = store;
+    }
+
+    /// Load every plugin's decisions and upgrade mode from the store.
+    pub async fn load_grants(&self) -> Result<(), String> {
+        let mut all = self.grant_store.load_all().await?;
+        for plugin in self.write_plugins().iter_mut() {
+            let stored = all.remove(&plugin.id).unwrap_or_default();
+            plugin.grants = stored.decisions;
+            plugin.mode_override = stored.mode;
+            if !plugin.missing_required().is_empty() {
+                tracing::info!(
+                    target: "oxicloud::plugins",
+                    plugin_id = %plugin.id,
+                    missing = ?plugin.missing_required(),
+                    "plugin inactive until its required permissions are granted"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn default_mode(&self) -> UpgradeMode {
+        if self.config.hold_upgrades {
+            UpgradeMode::Hold
+        } else {
+            UpgradeMode::ApplyDenied
+        }
+    }
+
+    fn info_of(&self, id: &str) -> Result<PluginInfo, PluginMgmtError> {
+        let default = self.default_mode();
+        self.read_plugins()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.info(default))
+            .ok_or(PluginMgmtError::NotFound)
     }
 
     /// Route dispatch through the durable queue. Production always does
@@ -232,7 +438,7 @@ impl ExtismPluginManager {
         let mut ids: Vec<String> = self
             .read_plugins()
             .iter()
-            .filter(|p| p.enabled)
+            .filter(|p| p.active())
             .map(|p| p.id.clone())
             .collect();
         ids.sort();
@@ -252,15 +458,16 @@ impl ExtismPluginManager {
         payload: serde_json::Value,
         delivery_id: Option<uuid::Uuid>,
     ) -> Option<InvokeResult> {
-        let (runtime, woken) = {
+        let (runtime, woken, declared) = {
             let plugins = self.read_plugins();
-            let plugin = plugins.iter().find(|p| p.id == plugin_id && p.enabled)?;
+            let plugin = plugins.iter().find(|p| p.id == plugin_id && p.active())?;
             (
                 plugin.runtime.clone(),
                 plugin.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED),
+                plugin.declared_set.clone(),
             )
         };
-        let host = self.host_for(plugin_id, delivery_id, woken);
+        let host = self.host_for(plugin_id, delivery_id, woken, declared);
         let input_json = match build_input(plugin_id, event, user_id, invocation_id, payload) {
             Ok(j) => j,
             Err(e) => {
@@ -289,12 +496,19 @@ impl ExtismPluginManager {
         plugin_id: &str,
         delivery_id: Option<uuid::Uuid>,
         subscribes_call_completed: bool,
+        declared: Arc<BTreeSet<String>>,
     ) -> Arc<dyn HostBridge> {
         match &self.calls {
             Some(calls) => {
                 let deadline = std::time::Instant::now()
                     + std::time::Duration::from_millis(self.config.invocation_timeout_ms);
-                calls.bridge_for(plugin_id, delivery_id, subscribes_call_completed, deadline)
+                calls.bridge_for(
+                    plugin_id,
+                    delivery_id,
+                    subscribes_call_completed,
+                    declared,
+                    deadline,
+                )
             }
             None => Arc::new(NoHost),
         }
@@ -341,16 +555,13 @@ impl ExtismPluginManager {
             .collect();
         Self::probe(config, runtime.as_ref(), &required_exports)?;
 
-        Ok(LoadedPlugin {
-            id: manifest.plugin.id,
-            name: manifest.plugin.name,
-            version: manifest.plugin.version,
-            abi: manifest.plugin.abi,
-            subscribe: manifest.events.priorities(),
-            enabled: !dir.join(DISABLED_MARKER).exists(),
-            dir: dir.to_path_buf(),
+        let enabled = !dir.join(DISABLED_MARKER).exists();
+        Ok(LoadedPlugin::new(
+            manifest,
+            dir.to_path_buf(),
             runtime,
-        })
+            enabled,
+        ))
     }
 
     /// Probe loadability, mapping the runtime outcome to a stable reason key.
@@ -482,13 +693,18 @@ impl ExtismPluginManager {
             let invocation_id = event.invocation_id.clone();
             let export = event_export_name(event.name);
             let log_store = self.log_store.clone();
-            let host = self.host_for(
-                &plugin_id,
-                None,
-                self.read_plugins().iter().any(|p| {
-                    p.id == plugin_id && p.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED)
-                }),
-            );
+            let (woken, declared) = self
+                .read_plugins()
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .map(|p| {
+                    (
+                        p.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED),
+                        p.declared_set.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            let host = self.host_for(&plugin_id, None, woken, declared);
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let result = runtime.invoke(&config, &export, &invocation_id, &input_json, host);
@@ -504,7 +720,7 @@ impl PluginDispatchPort for ExtismPluginManager {
             .read_plugins()
             .iter()
             .filter_map(|p| {
-                p.enabled
+                p.active()
                     .then(|| p.subscribe.get(event.name))
                     .flatten()
                     .map(|prio| (p.id.clone(), *prio))
@@ -554,14 +770,190 @@ impl PluginDispatchPort for ExtismPluginManager {
     fn has_subscribers(&self, event: &str) -> bool {
         self.read_plugins()
             .iter()
-            .any(|p| p.enabled && p.subscribe.contains_key(event))
+            .any(|p| p.active() && p.subscribe.contains_key(event))
+    }
+}
+
+/// Installs and upgrades.
+impl ExtismPluginManager {
+    /// An executor for `wasm`, after checking it loads: the ABI matches and
+    /// every subscribed event's handler is exported.
+    fn probed_runtime(
+        &self,
+        manifest: &PluginManifest,
+        wasm: Vec<u8>,
+    ) -> Result<Arc<dyn PluginExecutor>, PluginMgmtError> {
+        let required_exports: Vec<String> = manifest
+            .events
+            .subscribe
+            .iter()
+            .map(|s| event_export_name(s.event()))
+            .collect();
+        let runtime = (self.executor_factory)(&manifest.plugin.id, wasm, &self.config);
+        Self::probe(&self.config, runtime.as_ref(), &required_exports)
+            .map_err(PluginMgmtError::Rejected)?;
+        Ok(runtime)
+    }
+
+    /// Write a version into a fresh temp dir under the root and return it,
+    /// so a crash mid-write never leaves a half-written plugin discoverable
+    /// (the dir is dot-named, so discovery skips it).
+    fn stage(
+        &self,
+        manifest_toml: &str,
+        entrypoint: &str,
+        wasm: &[u8],
+    ) -> Result<PathBuf, PluginMgmtError> {
+        let io = |e: std::io::Error| PluginMgmtError::Io(e.to_string());
+        std::fs::create_dir_all(&self.root_dir).map_err(io)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".tmp-install-")
+            .tempdir_in(&self.root_dir)
+            .map_err(io)?;
+        std::fs::write(tmp.path().join("plugin.toml"), manifest_toml).map_err(io)?;
+        std::fs::write(tmp.path().join(entrypoint), wasm).map_err(io)?;
+        Ok(tmp.keep())
+    }
+
+    async fn install_new(
+        &self,
+        manifest: PluginManifest,
+        manifest_toml: &str,
+        wasm: &[u8],
+        runtime: Arc<dyn PluginExecutor>,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        let id = manifest.plugin.id.clone();
+        let target = self.root_dir.join(&id);
+        if target.exists() {
+            return Err(PluginMgmtError::IdExists);
+        }
+        // Decisions left by an earlier plugin of this id (a directory deleted
+        // by hand skips `remove`) must not carry over to this one.
+        self.grant_store
+            .forget(&id)
+            .await
+            .map_err(PluginMgmtError::Io)?;
+        let staged = self.stage(manifest_toml, &manifest.plugin.entrypoint, wasm)?;
+
+        // Hold the write lock across the collision check and the rename so two
+        // concurrent installs of the same id cannot race.
+        let mut plugins = self.write_plugins();
+        if plugins.iter().any(|p| p.id == id) || target.exists() {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(PluginMgmtError::IdExists);
+        }
+        if let Err(e) = std::fs::rename(&staged, &target) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(PluginMgmtError::Io(e.to_string()));
+        }
+        let loaded = LoadedPlugin::new(manifest, target, runtime, true);
+        let info = loaded.info(self.default_mode());
+        plugins.push(loaded);
+        Ok(info)
+    }
+
+    /// Put the staged version in place of the running one. The directory
+    /// swap goes through a set-aside copy, so a failure leaves the running
+    /// version where it was.
+    fn activate(
+        &self,
+        id: &str,
+        manifest: PluginManifest,
+        staged: PathBuf,
+        runtime: Arc<dyn PluginExecutor>,
+    ) -> Result<(), PluginMgmtError> {
+        let mut plugins = self.write_plugins();
+        let Some(plugin) = plugins.iter_mut().find(|p| p.id == id) else {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(PluginMgmtError::NotFound);
+        };
+        let live = plugin.dir.clone();
+        let aside = self
+            .root_dir
+            .join(format!(".old-{id}-{}", uuid::Uuid::new_v4()));
+        if let Err(e) = std::fs::rename(&live, &aside) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(PluginMgmtError::Io(e.to_string()));
+        }
+        if let Err(e) = std::fs::rename(&staged, &live) {
+            let _ = std::fs::rename(&aside, &live);
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(PluginMgmtError::Io(e.to_string()));
+        }
+        // The admin's switch belongs to the plugin, not the version.
+        if aside.join(DISABLED_MARKER).exists() {
+            let _ = std::fs::write(live.join(DISABLED_MARKER), b"");
+        }
+        if let Err(e) = std::fs::remove_dir_all(&aside) {
+            tracing::warn!(
+                target: "oxicloud::plugins",
+                plugin_id = id,
+                dir = %aside.display(),
+                error = %e,
+                "could not delete the replaced version's directory"
+            );
+        }
+        // A held upgrade was judged against the version just replaced.
+        if let Some(held) = plugin.held.take()
+            && held.dir.exists()
+        {
+            let _ = std::fs::remove_dir_all(&held.dir);
+        }
+        plugin.replace_version(manifest, runtime);
+        Ok(())
+    }
+
+    /// Store the staged version as `id`'s held upgrade, replacing any
+    /// earlier one.
+    fn hold(
+        &self,
+        id: &str,
+        manifest: PluginManifest,
+        staged: PathBuf,
+    ) -> Result<(), PluginMgmtError> {
+        let io = |e: std::io::Error| PluginMgmtError::Io(e.to_string());
+        let held_root = self.root_dir.join(HELD_DIR);
+        std::fs::create_dir_all(&held_root).map_err(io)?;
+        let dir = held_root.join(id);
+        let mut plugins = self.write_plugins();
+        let Some(plugin) = plugins.iter_mut().find(|p| p.id == id) else {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(PluginMgmtError::NotFound);
+        };
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(io)?;
+        }
+        if let Err(e) = std::fs::rename(&staged, &dir) {
+            let _ = std::fs::remove_dir_all(&staged);
+            return Err(io(e));
+        }
+        plugin.held = Some(HeldUpgrade {
+            version: manifest.plugin.version,
+            declared: manifest.permissions,
+            dir,
+        });
+        Ok(())
+    }
+
+    /// Mirror decisions the store has just recorded.
+    fn cache_decisions(&self, id: &str, decisions: &[(String, bool)]) {
+        if let Some(plugin) = self.write_plugins().iter_mut().find(|p| p.id == id) {
+            for (name, granted) in decisions {
+                plugin.grants.insert(name.clone(), *granted);
+            }
+        }
     }
 }
 
 #[async_trait]
 impl PluginManagementPort for ExtismPluginManager {
     fn list(&self) -> Vec<PluginInfo> {
-        let mut infos: Vec<PluginInfo> = self.read_plugins().iter().map(|p| p.info()).collect();
+        let default = self.default_mode();
+        let mut infos: Vec<PluginInfo> = self
+            .read_plugins()
+            .iter()
+            .map(|p| p.info(default))
+            .collect();
         infos.sort_by(|a, b| a.id.cmp(&b.id));
         infos
     }
@@ -587,7 +979,11 @@ impl PluginManagementPort for ExtismPluginManager {
         Ok(())
     }
 
-    fn install(&self, manifest_toml: &str, wasm: Vec<u8>) -> Result<PluginInfo, PluginMgmtError> {
+    async fn install(
+        &self,
+        manifest_toml: &str,
+        wasm: Vec<u8>,
+    ) -> Result<PluginInfo, PluginMgmtError> {
         // Validate the manifest and the wasm before touching the filesystem.
         let manifest = manifest::parse_and_validate(manifest_toml)
             .map_err(|e| PluginMgmtError::Rejected(e.reason()))?;
@@ -600,61 +996,75 @@ impl PluginManagementPort for ExtismPluginManager {
         if !is_safe_component(&manifest.plugin.entrypoint) {
             return Err(PluginMgmtError::Rejected("bad_entrypoint"));
         }
-
-        let required_exports: Vec<String> = manifest
-            .events
-            .subscribe
-            .iter()
-            .map(|s| event_export_name(s.event()))
-            .collect();
-        let runtime = (self.executor_factory)(&manifest.plugin.id, wasm.clone(), &self.config);
-        Self::probe(&self.config, runtime.as_ref(), &required_exports)
-            .map_err(PluginMgmtError::Rejected)?;
+        let runtime = self.probed_runtime(&manifest, wasm.clone())?;
 
         let id = manifest.plugin.id.clone();
-        let target = self.root_dir.join(&id);
-
-        // Hold the write lock across the collision check and the directory swap
-        // so two concurrent installs of the same id cannot race. Admin installs
-        // are rare; readers block only briefly.
-        let mut plugins = self.write_plugins();
-        if plugins.iter().any(|p| p.id == id) || target.exists() {
+        let current = self.read_plugins().iter().find(|p| p.id == id).map(|p| {
+            (
+                p.version.clone(),
+                p.declared.keys().cloned().collect::<BTreeSet<_>>(),
+                p.mode_override,
+            )
+        });
+        let Some((version, declared, mode)) = current else {
+            return self
+                .install_new(manifest, manifest_toml, &wasm, runtime)
+                .await;
+        };
+        if version == manifest.plugin.version {
             return Err(PluginMgmtError::IdExists);
         }
 
-        std::fs::create_dir_all(&self.root_dir).map_err(|e| PluginMgmtError::Io(e.to_string()))?;
-        // Write to a temp dir then rename, so a crash mid-write never leaves a
-        // half-written plugin discoverable.
-        let tmp = tempfile::Builder::new()
-            .prefix(".tmp-install-")
-            .tempdir_in(&self.root_dir)
-            .map_err(|e| PluginMgmtError::Io(e.to_string()))?;
-        std::fs::write(tmp.path().join("plugin.toml"), manifest_toml)
-            .map_err(|e| PluginMgmtError::Io(e.to_string()))?;
-        std::fs::write(tmp.path().join(&manifest.plugin.entrypoint), &wasm)
-            .map_err(|e| PluginMgmtError::Io(e.to_string()))?;
-        let tmp_path = tmp.keep();
-        if let Err(e) = std::fs::rename(&tmp_path, &target) {
-            let _ = std::fs::remove_dir_all(&tmp_path);
-            return Err(PluginMgmtError::Io(e.to_string()));
+        // An upgrade. Only a permission the running version does not declare
+        // needs a decision; the others keep theirs.
+        let new: Vec<String> = manifest
+            .permissions
+            .keys()
+            .filter(|k| !declared.contains(*k))
+            .cloned()
+            .collect();
+        let staged = self.stage(manifest_toml, &manifest.plugin.entrypoint, &wasm)?;
+        let mode = mode.unwrap_or(self.default_mode());
+        if new.is_empty() || mode == UpgradeMode::ApplyDenied {
+            if !new.is_empty() {
+                // Recorded, so the admin view says "denied", not "undecided".
+                let denied: Vec<(String, bool)> = new.iter().map(|p| (p.clone(), false)).collect();
+                if let Err(e) = self.grant_store.decide(&id, &denied, None).await {
+                    let _ = std::fs::remove_dir_all(&staged);
+                    return Err(PluginMgmtError::Io(e));
+                }
+                self.cache_decisions(&id, &denied);
+            }
+            let to = manifest.plugin.version.clone();
+            self.activate(&id, manifest, staged, runtime)?;
+            tracing::info!(
+                target: "audit",
+                event = "plugin.upgraded",
+                reason = if new.is_empty() { "no_new_permissions" } else { "apply_denied" },
+                plugin_id = %id,
+                from = %version,
+                to = %to,
+                denied = ?new,
+                "👮🏻‍♂️ plugin upgraded"
+            );
+        } else {
+            let held_version = manifest.plugin.version.clone();
+            self.hold(&id, manifest, staged)?;
+            tracing::info!(
+                target: "audit",
+                event = "plugin.upgrade_held",
+                reason = "new_permissions",
+                plugin_id = %id,
+                running = %version,
+                held = %held_version,
+                new_permissions = ?new,
+                "👮🏻‍♂️ plugin upgrade held for approval"
+            );
         }
-
-        let loaded = LoadedPlugin {
-            id: id.clone(),
-            name: manifest.plugin.name.clone(),
-            version: manifest.plugin.version.clone(),
-            abi: manifest.plugin.abi,
-            subscribe: manifest.events.priorities(),
-            enabled: true,
-            dir: target,
-            runtime,
-        };
-        let info = loaded.info();
-        plugins.push(loaded);
-        Ok(info)
+        self.info_of(&id)
     }
 
-    fn install_bundle(&self, zip: Vec<u8>) -> Result<PluginInfo, PluginMgmtError> {
+    async fn install_bundle(&self, zip: Vec<u8>) -> Result<PluginInfo, PluginMgmtError> {
         use std::io::{Cursor, Read};
 
         // Aggregate decompressed ceiling, enforced as each entry is unpacked so
@@ -721,16 +1131,30 @@ impl PluginManagementPort for ExtismPluginManager {
             return Err(PluginMgmtError::Rejected("too_large"));
         }
 
-        self.install(&manifest_toml, wasm)
+        self.install(&manifest_toml, wasm).await
     }
 
-    fn remove(&self, id: &str) -> Result<(), PluginMgmtError> {
-        let mut plugins = self.write_plugins();
-        let pos = plugins
-            .iter()
-            .position(|p| p.id == id)
-            .ok_or(PluginMgmtError::NotFound)?;
-        let removed = plugins.remove(pos);
+    async fn remove(&self, id: &str) -> Result<(), PluginMgmtError> {
+        let removed = {
+            let mut plugins = self.write_plugins();
+            let pos = plugins
+                .iter()
+                .position(|p| p.id == id)
+                .ok_or(PluginMgmtError::NotFound)?;
+            plugins.remove(pos)
+        };
+        // A later install of the same id starts undecided, whoever wrote it.
+        if let Err(e) = self.grant_store.forget(id).await {
+            tracing::warn!(
+                target: "oxicloud::plugins",
+                plugin_id = %id,
+                error = %e,
+                "forgetting a removed plugin's grants failed; a reinstall clears them"
+            );
+        }
+        if let Some(held) = &removed.held {
+            let _ = std::fs::remove_dir_all(&held.dir);
+        }
         // Its pending deliveries can never run now. Cancelled (kept for the
         // record until retention prunes them), not deleted.
         if let Some(queue) = &self.deliveries {
@@ -755,6 +1179,179 @@ impl PluginManagementPort for ExtismPluginManager {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(PluginMgmtError::Io(e.to_string())),
         }
+    }
+
+    async fn set_permission(
+        &self,
+        id: &str,
+        permission: &str,
+        granted: bool,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        let declared = {
+            let plugins = self.read_plugins();
+            let plugin = plugins
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or(PluginMgmtError::NotFound)?;
+            plugin.declared.contains_key(permission)
+        };
+        if !declared {
+            return Err(PluginMgmtError::Rejected("not_declared"));
+        }
+        let decision = [(permission.to_string(), granted)];
+        self.grant_store
+            .decide(id, &decision, Some(caller_id))
+            .await
+            .map_err(PluginMgmtError::Io)?;
+        self.cache_decisions(id, &decision);
+        tracing::info!(
+            target: "audit",
+            event = "plugin.permission_changed",
+            reason = if granted { "granted" } else { "denied" },
+            plugin_id = %id,
+            permission,
+            caller_id = %caller_id,
+            "👮🏻‍♂️ plugin permission {}",
+            if granted { "granted" } else { "denied" }
+        );
+        self.info_of(id)
+    }
+
+    async fn approve_upgrade(
+        &self,
+        id: &str,
+        grant: Vec<String>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        let (held, running) = {
+            let plugins = self.read_plugins();
+            let plugin = plugins
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or(PluginMgmtError::NotFound)?;
+            let held = plugin.held.clone().ok_or(PluginMgmtError::NothingHeld)?;
+            (held, plugin.version.clone())
+        };
+        let new: BTreeSet<String> = {
+            let plugins = self.read_plugins();
+            let declared = plugins
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.declared.keys().cloned().collect::<BTreeSet<_>>())
+                .unwrap_or_default();
+            held.declared
+                .keys()
+                .filter(|k| !declared.contains(*k))
+                .cloned()
+                .collect()
+        };
+        if let Some(stray) = grant.iter().find(|g| !new.contains(*g)) {
+            tracing::info!(
+                target: "audit",
+                event = "plugin.upgrade_rejected",
+                reason = "not_a_new_permission",
+                plugin_id = %id,
+                permission = %stray,
+                caller_id = %caller_id,
+                "👮🏻‍♂️ upgrade approval refused: grants a permission the upgrade does not add"
+            );
+            return Err(PluginMgmtError::Rejected("not_a_new_permission"));
+        }
+
+        // Re-read and re-check what is on disk: it is what will run.
+        let io = |e: std::io::Error| PluginMgmtError::Io(e.to_string());
+        let manifest_toml = std::fs::read_to_string(held.dir.join("plugin.toml")).map_err(io)?;
+        let manifest = manifest::parse_and_validate(&manifest_toml)
+            .map_err(|e| PluginMgmtError::Rejected(e.reason()))?;
+        if manifest.plugin.id != id || !is_safe_component(&manifest.plugin.entrypoint) {
+            return Err(PluginMgmtError::Rejected("bad_held_upgrade"));
+        }
+        let wasm = std::fs::read(held.dir.join(&manifest.plugin.entrypoint)).map_err(io)?;
+        let runtime = self.probed_runtime(&manifest, wasm.clone())?;
+
+        // Decided before the swap: if the swap fails, the running version
+        // does not declare these, so the stored decisions change nothing.
+        let decisions: Vec<(String, bool)> =
+            new.iter().map(|p| (p.clone(), grant.contains(p))).collect();
+        self.grant_store
+            .decide(id, &decisions, Some(caller_id))
+            .await
+            .map_err(PluginMgmtError::Io)?;
+        self.cache_decisions(id, &decisions);
+
+        // Activate from a staged copy of what was checked; `activate` removes
+        // the held dir once the swap is done.
+        let staged = self.stage(&manifest_toml, &manifest.plugin.entrypoint, &wasm)?;
+        let to = manifest.plugin.version.clone();
+        self.activate(id, manifest, staged, runtime)?;
+        tracing::info!(
+            target: "audit",
+            event = "plugin.upgrade_approved",
+            reason = "approved",
+            plugin_id = %id,
+            from = %running,
+            to = %to,
+            granted = ?grant,
+            caller_id = %caller_id,
+            "👮🏻‍♂️ plugin upgrade approved"
+        );
+        self.info_of(id)
+    }
+
+    async fn reject_upgrade(
+        &self,
+        id: &str,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        let held = {
+            let mut plugins = self.write_plugins();
+            let plugin = plugins
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or(PluginMgmtError::NotFound)?;
+            plugin.held.take().ok_or(PluginMgmtError::NothingHeld)?
+        };
+        if let Err(e) = std::fs::remove_dir_all(&held.dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(PluginMgmtError::Io(e.to_string()));
+        }
+        tracing::info!(
+            target: "audit",
+            event = "plugin.upgrade_rejected",
+            reason = "rejected_by_admin",
+            plugin_id = %id,
+            version = %held.version,
+            caller_id = %caller_id,
+            "👮🏻‍♂️ plugin upgrade rejected"
+        );
+        self.info_of(id)
+    }
+
+    async fn set_upgrade_mode(
+        &self,
+        id: &str,
+        mode: Option<UpgradeMode>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        self.ensure_installed(id)?;
+        self.grant_store
+            .set_mode(id, mode, Some(caller_id))
+            .await
+            .map_err(PluginMgmtError::Io)?;
+        if let Some(plugin) = self.write_plugins().iter_mut().find(|p| p.id == id) {
+            plugin.mode_override = mode;
+        }
+        tracing::info!(
+            target: "audit",
+            event = "plugin.upgrade_mode_changed",
+            reason = mode.map_or("instance_default", UpgradeMode::as_str),
+            plugin_id = %id,
+            caller_id = %caller_id,
+            "👮🏻‍♂️ plugin upgrade mode changed"
+        );
+        self.info_of(id)
     }
 
     async fn read_logs(&self, id: &str, query: LogQuery) -> Result<LogPage, PluginMgmtError> {

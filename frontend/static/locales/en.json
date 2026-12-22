@@ -1979,7 +1979,27 @@
       "title": "Queue",
       "wait_p95": "Wait p95 (ms)",
       "waiting": "Waiting"
-    }
+    },
+    "plugin_perms": {
+      "approve": "Approve and upgrade",
+      "denied": "Denied",
+      "granted": "Granted",
+      "held_body": "It asks for these new permissions:",
+      "held_title": "Upgrade to {{version}} is waiting for approval. {{running}} keeps running meanwhile.",
+      "missing": "Inactive: it receives no events until you grant {{list}}.",
+      "mode": "When an upgrade asks for new permissions",
+      "mode_apply_denied": "apply, new permissions denied",
+      "mode_default": "Instance default",
+      "mode_hold": "hold for approval",
+      "none": "This plugin asks for no permissions.",
+      "reject": "Reject upgrade",
+      "required": "Required",
+      "title": "Permissions",
+      "undecided": "Not granted"
+    },
+    "plugins_needs_permissions": "Needs permissions",
+    "plugins_upgrade_waiting": "Upgrade waiting",
+    "plugins_upgrade_held": "{{name}} {{version}} asks for new permissions and is waiting for your approval."
   },
   "profile": {
     "page_title": "Profile",

@@ -10,8 +10,9 @@ use axum::{
 use crate::application::dtos::drive_dto::DriveDto;
 use crate::application::dtos::grant_dto::{GrantDto, RoleDto, SubjectDto, SubjectTypeDto};
 use crate::application::dtos::plugin_dto::{
-    PluginDeliveryDto, PluginDeliveryQueryDto, PluginInfoDto, PluginLogEntryDto, PluginLogPageDto,
-    PluginLogQueryDto, PluginRetentionDto, SetEnabledDto,
+    ApprovePluginUpgradeDto, PluginDeliveryDto, PluginDeliveryQueryDto, PluginInfoDto,
+    PluginLogEntryDto, PluginLogPageDto, PluginLogQueryDto, PluginRetentionDto, SetEnabledDto,
+    SetPluginPermissionDto, SetPluginUpgradeModeDto,
 };
 use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::settings_dto::{
@@ -185,6 +186,18 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
         )
         .route("/plugins/{id}/enabled", put(set_plugin_enabled))
         .route("/plugins/{id}", delete(delete_plugin))
+        // Permissions and upgrades (docs/plan/plugin-actions-and-permissions.md
+        // § Permissions).
+        .route(
+            "/plugins/{id}/permissions/{permission}",
+            put(set_plugin_permission),
+        )
+        .route(
+            "/plugins/{id}/upgrade/approve",
+            post(approve_plugin_upgrade),
+        )
+        .route("/plugins/{id}/upgrade/reject", post(reject_plugin_upgrade))
+        .route("/plugins/{id}/upgrade-mode", put(set_plugin_upgrade_mode))
         // Plugin logs + per-plugin retention
         .route("/plugins/{id}/logs", get(get_plugin_logs))
         .route("/plugins/{id}/logs", delete(clear_plugin_logs))
@@ -2742,6 +2755,7 @@ fn map_mgmt_err(err: &PluginMgmtError) -> AppError {
         PluginMgmtError::Io(msg) => {
             AppError::internal_error(format!("Plugin operation failed: {msg}"))
         }
+        PluginMgmtError::NothingHeld => AppError::conflict("No upgrade is waiting for approval"),
     }
 }
 
@@ -2841,7 +2855,7 @@ pub async fn install_plugin(
         }
     };
 
-    match mgmt.install_bundle(bundle) {
+    match mgmt.install_bundle(bundle).await {
         Ok(info) => {
             tracing::info!(
                 target: "audit",
@@ -2873,7 +2887,7 @@ pub async fn delete_plugin(
 ) -> Result<impl IntoResponse, AppError> {
     let admin_id = auth_user.id;
     let mgmt = plugin_mgmt(&state)?;
-    mgmt.remove(&id).map_err(|e| map_mgmt_err(&e))?;
+    mgmt.remove(&id).await.map_err(|e| map_mgmt_err(&e))?;
 
     tracing::info!(
         target: "audit",
@@ -2887,6 +2901,68 @@ pub async fn delete_plugin(
         StatusCode::OK,
         Json(serde_json::json!({ "message": "Plugin removed", "id": id })),
     ))
+}
+
+/// PUT /api/admin/plugins/{id}/permissions/{permission} — grant or deny one
+/// declared permission. Takes effect on the plugin's next `call`.
+pub async fn set_plugin_permission(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path((id, permission)): Path<(String, String)>,
+    Json(dto): Json<SetPluginPermissionDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_permission(&id, &permission, dto.granted, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// POST /api/admin/plugins/{id}/upgrade/approve — activate the held upgrade,
+/// granting the listed new permissions and denying the rest.
+pub async fn approve_plugin_upgrade(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<ApprovePluginUpgradeDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .approve_upgrade(&id, dto.grant, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// POST /api/admin/plugins/{id}/upgrade/reject — discard the held upgrade.
+pub async fn reject_plugin_upgrade(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .reject_upgrade(&id, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// PUT /api/admin/plugins/{id}/upgrade-mode — what an upgrade declaring a new
+/// permission does for this plugin (`null`: the instance default).
+pub async fn set_plugin_upgrade_mode(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<SetPluginUpgradeModeDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_upgrade_mode(&id, dto.mode, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
 }
 
 /// GET /api/admin/plugins/{id}/logs — a filtered, paginated page of a plugin's

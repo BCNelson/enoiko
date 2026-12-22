@@ -102,6 +102,8 @@
 	import IPGeoLoc from '$lib/components/IPGeoLoc.svelte';
 	import AdminJobsPanel from '$lib/components/AdminJobsPanel.svelte';
 	import PluginQueuePanel from '$lib/components/PluginQueuePanel.svelte';
+	import PluginPermissionsPanel from '$lib/components/PluginPermissionsPanel.svelte';
+	import { needsConsent, pluginStatus, type PluginStatus } from '$lib/utils/pluginStatus';
 	import AdminDrivePoliciesPanel from '$lib/components/AdminDrivePoliciesPanel.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
 	import {
@@ -1062,9 +1064,17 @@
 			const info = await installPlugin(file);
 			installMsg = {
 				ok: true,
-				text: t('admin.plugins_installed', { name: info.name }, `Installed ${info.name}.`)
+				text: info.held_upgrade
+					? t(
+							'admin.plugins_upgrade_held',
+							{ name: info.name, version: info.held_upgrade.version },
+							`${info.name} ${info.held_upgrade.version} asks for new permissions and is waiting for your approval.`
+						)
+					: t('admin.plugins_installed', { name: info.name }, `Installed ${info.name}.`)
 			};
 			await loadPlugins();
+			// The consent step: nothing it declares is granted until decided here.
+			if (needsConsent(info)) await openLogs(info);
 		} catch (err) {
 			installMsg = { ok: false, text: errorMessage(err) };
 		} finally {
@@ -2155,6 +2165,22 @@
 		} finally {
 			driveCreating = false;
 		}
+	}
+
+	function pluginStatusLabel(status: PluginStatus): string {
+		switch (status) {
+			case 'active':
+				return t('admin.enabled', 'Enabled');
+			case 'needs_permissions':
+				return t('admin.plugins_needs_permissions', 'Needs permissions');
+			default:
+				return t('admin.disabled', 'Disabled');
+		}
+	}
+
+	function onPluginChanged(info: PluginInfo) {
+		logsPlugin = info;
+		void loadPlugins();
 	}
 
 	async function togglePlugin(p: PluginInfo) {
@@ -4831,9 +4857,19 @@
 									{/if}
 								</td>
 								<td data-label={t('admin.status', 'Status')}>
-									<span class="section-chip section-chip--{p.enabled ? 'active' : 'inactive'}">
-										{p.enabled ? t('admin.enabled', 'Enabled') : t('admin.disabled', 'Disabled')}
+									<span
+										class="section-chip section-chip--{pluginStatus(p) === 'active'
+											? 'active'
+											: 'inactive'}"
+										data-testid={`admin-plugin-status-${p.id}`}
+									>
+										{pluginStatusLabel(pluginStatus(p))}
 									</span>
+									{#if p.held_upgrade}
+										<span class="section-chip" data-testid={`admin-plugin-held-${p.id}`}>
+											{t('admin.plugins_upgrade_waiting', 'Upgrade waiting')}
+										</span>
+									{/if}
 								</td>
 								<td class="actions">
 									<button
@@ -5389,8 +5425,12 @@
 				</dd>
 				<dt>{t('admin.status', 'Status')}</dt>
 				<dd>
-					<span class="section-chip section-chip--{logsPlugin.enabled ? 'active' : 'inactive'}">
-						{logsPlugin.enabled ? t('admin.enabled', 'Enabled') : t('admin.disabled', 'Disabled')}
+					<span
+						class="section-chip section-chip--{pluginStatus(logsPlugin) === 'active'
+							? 'active'
+							: 'inactive'}"
+					>
+						{pluginStatusLabel(pluginStatus(logsPlugin))}
 					</span>
 				</dd>
 			</dl>
@@ -5429,6 +5469,7 @@
 		{/if}
 
 		{#if logsPlugin}
+			<PluginPermissionsPanel plugin={logsPlugin} onchange={onPluginChanged} />
 			<PluginQueuePanel pluginId={logsPlugin.id} />
 		{/if}
 

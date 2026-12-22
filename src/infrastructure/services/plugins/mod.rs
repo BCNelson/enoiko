@@ -11,6 +11,7 @@
 pub mod delivery_queue;
 pub mod delivery_runner;
 pub mod executor;
+pub mod grants;
 pub mod host_calls;
 pub mod log_retention_service;
 pub mod log_store;
