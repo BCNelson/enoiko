@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use super::ExtismPluginManager;
+use super::executor::InProcessExecutor;
 use super::manifest;
 use super::runtime::{InvokeOutcome, PluginRuntime};
 use crate::application::ports::plugin_ports::event_export_name;
@@ -241,7 +242,8 @@ subscribe = {subscribe_toml}
         ),
     )
     .unwrap();
-    let manager = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let manager =
+        ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     (tmp, manager)
 }
 

@@ -227,11 +227,33 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // ── Plugin worker ────────────────────────────────────────────────
+    //
+    // FIRST, before `.env`, config, tracing or any thread: the worker
+    // sandboxes itself (it must be single-threaded to do so) and must never
+    // see the server's environment or configuration. The server starts it as
+    // `/proc/self/exe plugin-worker` with an empty environment.
+    // See `infrastructure::services::plugins::worker`.
+    #[cfg(feature = "plugins")]
+    {
+        let mut args = std::env::args();
+        if args.nth(1).as_deref()
+            == Some(oxicloud::infrastructure::services::plugins::worker::WORKER_SUBCOMMAND)
+        {
+            let rest: Vec<String> = args.collect();
+            std::process::exit(oxicloud::infrastructure::services::plugins::worker::run(
+                &rest,
+            ));
+        }
+    }
+
     // Before anything can build a TLS client, including the subcommands and
     // the PDF child below. First on purpose: it makes "no TLS client exists
     // before the provider is installed" true by construction rather than by
     // review. The PDF child exits a few lines down without touching TLS, so
-    // the install it pays for is a struct build with no I/O.
+    // the install it pays for is a struct build with no I/O. The plugin
+    // worker above is the one thing earlier: it has no network code (plugin
+    // HTTP goes through the server), so it never builds a TLS client.
     common::tls_posture::install_crypto_provider();
 
     // The PDF extractor child: before anything reads `.env` or the config.

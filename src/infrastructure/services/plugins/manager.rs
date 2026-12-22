@@ -1,6 +1,7 @@
 //! Plugin discovery + dispatch + admin management. Implements
-//! [`PluginDispatchPort`] and [`PluginManagementPort`] over the Extism
-//! [`PluginRuntime`].
+//! [`PluginDispatchPort`] and [`PluginManagementPort`] over a
+//! [`PluginExecutor`] per plugin — in production a sandboxed worker process
+//! ([`super::worker`]), in unit tests the in-process runtime.
 //!
 //! Discovery scans a directory of plugin subdirectories (each `plugin.toml` +
 //! `.wasm`) at startup; a plugin that fails validation or load is audit-logged
@@ -22,9 +23,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
+use super::executor::{ExecutorFactory, PluginExecutor};
 use super::log_store::PluginLogStore;
 use super::manifest;
-use super::runtime::{InvokeOutcome, PluginRuntime};
+use super::runtime::InvokeOutcome;
 use crate::application::ports::plugin_ports::{
     LogPage, LogQuery, OXICLOUD_PLUGIN_ABI, PluginContext, PluginDispatchPort, PluginEvent,
     PluginInfo, PluginInput, PluginLogEvent, PluginManagementPort, PluginMgmtError,
@@ -50,7 +52,7 @@ struct LoadedPlugin {
     /// The plugin's own directory (not necessarily named after `id`). Used to
     /// write the disabled marker and to delete the plugin on removal.
     dir: PathBuf,
-    runtime: Arc<PluginRuntime>,
+    runtime: Arc<dyn PluginExecutor>,
 }
 
 impl LoadedPlugin {
@@ -79,13 +81,23 @@ pub struct ExtismPluginManager {
     /// Caps concurrent plugin invocations across all plugins so dispatch can
     /// shed load instead of flooding the shared blocking pool.
     invocation_sem: Arc<Semaphore>,
+    /// Builds each plugin's executor (see [`super::executor`]).
+    executor_factory: ExecutorFactory,
 }
 
 impl ExtismPluginManager {
     /// Scan `dir` for plugins and build a manager from those that validate and
     /// load. Returns an empty manager (logging the cause) if `dir` is absent or
     /// unreadable — a missing plugins directory is normal, not an error.
-    pub fn load_from_dir(config: PluginConfig, dir: &Path) -> Self {
+    ///
+    /// `executor_factory` decides where plugins run: production passes
+    /// [`super::worker::supervisor::WorkerExecutor::factory`], unit tests
+    /// [`super::executor::InProcessExecutor::factory`].
+    pub fn load_from_dir(
+        config: PluginConfig,
+        dir: &Path,
+        executor_factory: ExecutorFactory,
+    ) -> Self {
         // The log root is a sibling of the plugins dir by default (or the
         // configured override); it lives outside any individual plugin dir so a
         // plugin uninstall (`remove_dir_all`) never wipes another's logs.
@@ -123,6 +135,7 @@ impl ExtismPluginManager {
                     plugins: RwLock::new(plugins),
                     log_store,
                     invocation_sem,
+                    executor_factory,
                 };
             }
         };
@@ -136,7 +149,7 @@ impl ExtismPluginManager {
             if path == log_dir {
                 continue;
             }
-            match Self::load_one(&config, &path) {
+            match Self::load_one(&config, &path, &executor_factory) {
                 Ok(loaded) => {
                     tracing::info!(
                         target: "oxicloud::plugins",
@@ -173,6 +186,7 @@ impl ExtismPluginManager {
             plugins: RwLock::new(plugins),
             log_store,
             invocation_sem,
+            executor_factory,
         }
     }
 
@@ -183,7 +197,11 @@ impl ExtismPluginManager {
 
     /// Validate and load a single plugin directory. Returns a stable audit
     /// `reason` key on rejection.
-    fn load_one(config: &PluginConfig, dir: &Path) -> Result<LoadedPlugin, &'static str> {
+    fn load_one(
+        config: &PluginConfig,
+        dir: &Path,
+        executor_factory: &ExecutorFactory,
+    ) -> Result<LoadedPlugin, &'static str> {
         let manifest_path = dir.join("plugin.toml");
         if !manifest_path.exists() {
             return Err("no_manifest");
@@ -202,7 +220,7 @@ impl ExtismPluginManager {
         let wasm_path = dir.join(&manifest.plugin.entrypoint);
         let wasm_bytes = std::fs::read(&wasm_path).map_err(|_| "wasm_unreadable")?;
 
-        let runtime = PluginRuntime::new(manifest.plugin.id.clone(), wasm_bytes);
+        let runtime = executor_factory(&manifest.plugin.id, wasm_bytes, config);
         // Probe a throwaway instance: abi must match AND every subscribed event
         // must have its `on_<event>` handler exported.
         let required_exports: Vec<String> = manifest
@@ -211,7 +229,7 @@ impl ExtismPluginManager {
             .iter()
             .map(|e| event_export_name(e))
             .collect();
-        Self::probe(config, &runtime, &required_exports)?;
+        Self::probe(config, runtime.as_ref(), &required_exports)?;
 
         Ok(LoadedPlugin {
             id: manifest.plugin.id,
@@ -221,20 +239,22 @@ impl ExtismPluginManager {
             subscribe: manifest.events.subscribe.into_iter().collect(),
             enabled: !dir.join(DISABLED_MARKER).exists(),
             dir: dir.to_path_buf(),
-            runtime: Arc::new(runtime),
+            runtime,
         })
     }
 
     /// Probe loadability, mapping the runtime outcome to a stable reason key.
     fn probe(
         config: &PluginConfig,
-        runtime: &PluginRuntime,
+        runtime: &dyn PluginExecutor,
         required_exports: &[String],
     ) -> Result<(), &'static str> {
         match runtime.check_loadable(config, required_exports) {
             InvokeOutcome::Ok => Ok(()),
             InvokeOutcome::AbiMismatch { .. } => Err("abi_mismatch"),
             InvokeOutcome::MissingExport(_) => Err("missing_export"),
+            InvokeOutcome::SandboxUnavailable(_) => Err("sandbox_unavailable"),
+            InvokeOutcome::WorkerFailed(_) => Err("worker_failed"),
             _ => Err("not_loadable"),
         }
     }
@@ -423,8 +443,8 @@ impl PluginManagementPort for ExtismPluginManager {
             .iter()
             .map(|e| event_export_name(e))
             .collect();
-        let runtime = PluginRuntime::new(manifest.plugin.id.clone(), wasm.clone());
-        Self::probe(&self.config, &runtime, &required_exports)
+        let runtime = (self.executor_factory)(&manifest.plugin.id, wasm.clone(), &self.config);
+        Self::probe(&self.config, runtime.as_ref(), &required_exports)
             .map_err(PluginMgmtError::Rejected)?;
 
         let id = manifest.plugin.id.clone();
@@ -463,7 +483,7 @@ impl PluginManagementPort for ExtismPluginManager {
             subscribe: manifest.events.subscribe.iter().cloned().collect(),
             enabled: true,
             dir: target,
-            runtime: Arc::new(runtime),
+            runtime,
         };
         let info = loaded.info();
         plugins.push(loaded);

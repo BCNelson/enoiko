@@ -6,6 +6,7 @@
 //! `scripts/build-plugin-hello.sh`.
 
 use super::ExtismPluginManager;
+use super::executor::InProcessExecutor;
 use crate::application::ports::plugin_ports::{PluginDispatchPort, PluginManagementPort};
 use crate::common::config::PluginConfig;
 
@@ -60,7 +61,7 @@ subscribe = ["file.uploaded"]
 #[test]
 fn install_loads_plugin_and_writes_files() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     assert_eq!(mgr.loaded_count(), 0);
 
     let info = mgr
@@ -98,7 +99,7 @@ fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 #[test]
 fn install_bundle_from_zip_loads_plugin() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
     // Wrap everything under a top-level folder to exercise prefix resolution.
     let zip = make_zip(&[
@@ -123,7 +124,7 @@ fn install_bundle_from_zip_loads_plugin() {
 #[test]
 fn install_bundle_without_manifest_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
     let zip = make_zip(&[("hello.wasm", &fixture("hello.wasm"))]);
     let err = mgr
@@ -136,7 +137,7 @@ fn install_bundle_without_manifest_is_rejected() {
 #[test]
 fn install_bundle_missing_entrypoint_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
     // Manifest declares entrypoint = "hello.wasm", but the zip omits it.
     let zip = make_zip(&[("plugin.toml", hello_manifest().as_bytes())]);
@@ -153,7 +154,7 @@ fn install_bundle_oversized_is_rejected() {
     // Tiny decompressed ceiling so the ~130 KiB wasm fixture trips it cheaply.
     let mut config = cfg();
     config.max_bundle_decompressed_bytes = 1024;
-    let mgr = ExtismPluginManager::load_from_dir(config, tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(config, tmp.path(), InProcessExecutor::factory());
 
     let zip = make_zip(&[
         ("plugin.toml", hello_manifest().as_bytes()),
@@ -169,7 +170,7 @@ fn install_bundle_oversized_is_rejected() {
 #[test]
 fn install_bundle_with_garbage_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     let err = mgr
         .install_bundle(b"not a zip file".to_vec())
         .expect_err("non-zip bytes must be rejected");
@@ -179,7 +180,7 @@ fn install_bundle_with_garbage_is_rejected() {
 #[test]
 fn install_duplicate_id_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
         .unwrap();
 
@@ -193,7 +194,7 @@ fn install_duplicate_id_is_rejected() {
 #[test]
 fn install_wrong_abi_is_rejected() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
 
     let err = mgr
         .install(&wrong_abi_manifest(), fixture("wrong_abi.wasm"))
@@ -207,7 +208,7 @@ fn install_wrong_abi_is_rejected() {
 #[test]
 fn disable_stops_dispatch_and_persists_across_reload() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
         .unwrap();
     assert!(mgr.has_subscribers("file.uploaded"));
@@ -223,7 +224,8 @@ fn disable_stops_dispatch_and_persists_across_reload() {
 
     // A fresh manager re-reads the marker and loads it disabled.
     drop(mgr);
-    let reloaded = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let reloaded =
+        ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     assert_eq!(reloaded.loaded_count(), 1);
     let info = reloaded.list();
     assert_eq!(info.len(), 1);
@@ -244,7 +246,7 @@ fn disable_stops_dispatch_and_persists_across_reload() {
 #[test]
 fn set_enabled_unknown_id_is_not_found() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     let err = mgr.set_enabled("does.not.exist", false).unwrap_err();
     assert_eq!(err.reason(), "not_found");
 }
@@ -252,7 +254,7 @@ fn set_enabled_unknown_id_is_not_found() {
 #[test]
 fn remove_unloads_and_deletes_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
         .unwrap();
     let plugin_dir = tmp.path().join("com.example.hello");
@@ -275,7 +277,7 @@ async fn dispatch_writes_outcome_row_on_success() {
     use crate::application::ports::plugin_ports::{EVENT_FILE_UPLOADED, LogQuery, PluginEvent};
 
     let tmp = tempfile::tempdir().unwrap();
-    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path());
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
     mgr.install(&hello_manifest(), fixture("hello.wasm"))
         .unwrap();
 

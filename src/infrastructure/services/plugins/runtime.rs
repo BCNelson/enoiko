@@ -13,8 +13,12 @@
 //! `call_with_host_context` rather than a baked `UserData`, so the same compiled
 //! module serves concurrent invocations without sharing the log buffer. An idle
 //! plugin's compiled module is dropped by [`PluginRuntime::evict_if_idle`] to
-//! reclaim memory; the next event recompiles (cheaply, from wasmtime's on-disk
-//! compilation cache).
+//! reclaim memory; the next event recompiles.
+//!
+//! **This engine runs inside the sandboxed plugin worker**, not in the server
+//! (see [`super::worker`]). The worker has no filesystem access, so wasmtime's
+//! on-disk compilation cache is disabled: a cache lookup would be a file
+//! access, which the worker's seccomp filter answers by killing the process.
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -74,7 +78,11 @@ fn oxi_log(
 
 /// The result of one boundary crossing. Only `Ok` is a success; every other
 /// variant is a contained failure the host audit-logs and moves past.
-#[derive(Debug)]
+///
+/// Serializable because it crosses the worker socket
+/// ([`super::worker::protocol`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "snake_case")]
 pub enum InvokeOutcome {
     /// `handle` returned `{"ok": true}`.
     Ok,
@@ -94,6 +102,12 @@ pub enum InvokeOutcome {
     MalformedOutput(String),
     /// The serialized input exceeded the configured cap; nothing was invoked.
     MalformedInput { size: usize, max: usize },
+    /// The worker process died, hung past the server's deadline, or broke the
+    /// protocol. The plugin's code may or may not have run.
+    WorkerFailed(String),
+    /// A worker could not be started with a complete sandbox, and partial
+    /// sandboxing is not allowed (`OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX`).
+    SandboxUnavailable(String),
 }
 
 impl InvokeOutcome {
@@ -119,6 +133,10 @@ impl InvokeOutcome {
             InvokeOutcome::MalformedInput { size, max } => {
                 ("warn", format!("input too large: {size} bytes (max {max})"))
             }
+            InvokeOutcome::WorkerFailed(e) => ("error", format!("plugin worker failed: {e}")),
+            InvokeOutcome::SandboxUnavailable(e) => {
+                ("error", format!("plugin sandbox unavailable: {e}"))
+            }
         }
     }
 
@@ -134,6 +152,8 @@ impl InvokeOutcome {
             InvokeOutcome::MissingExport(_) => "missing_export",
             InvokeOutcome::MalformedOutput(_) => "malformed_output",
             InvokeOutcome::MalformedInput { .. } => "malformed_input",
+            InvokeOutcome::WorkerFailed(_) => "worker_failed",
+            InvokeOutcome::SandboxUnavailable(_) => "sandbox_unavailable",
         }
     }
 }
@@ -171,8 +191,8 @@ impl PluginRuntime {
     }
 
     /// Compile the WASM into a reusable [`CompiledPlugin`], wiring the sandbox
-    /// limits and the sole host import. wasmtime's on-disk cache (extism's
-    /// default) makes a repeat compile after eviction cheap.
+    /// limits and the sole host import. The compilation cache is disabled: it
+    /// is a filesystem access, and the worker has none (see the module docs).
     fn compile(&self, cfg: &PluginConfig) -> Result<CompiledPlugin, extism::Error> {
         let manifest = ExtismManifest::new([Wasm::data(self.wasm_bytes.clone())])
             .with_memory_max(cfg.max_memory_pages) // pages × 64 KiB
@@ -181,6 +201,7 @@ impl PluginRuntime {
         // No allowed_paths -> no filesystem. with_wasi(false) -> no ambient authority.
         PluginBuilder::new(manifest)
             .with_wasi(false)
+            .with_cache_disabled()
             .with_function_in_namespace(
                 HOST_NAMESPACE,
                 "log",

@@ -4111,14 +4111,29 @@ pub struct PluginConfig {
     /// the oldest-arriving log batch (never blocks dispatch). Default: 1024.
     /// Env: `OXICLOUD_PLUGIN_LOG_QUEUE_CAPACITY`.
     pub log_queue_capacity: usize,
-    /// Idle window after which a plugin's cached compiled module is dropped to
-    /// reclaim memory; the next event recompiles from wasmtime's on-disk cache.
+    /// Idle window after which a plugin's worker processes are stopped to
+    /// reclaim memory; the next event starts a fresh one, which recompiles.
     /// Default: 300 (5 min). Env: `OXICLOUD_PLUGIN_CACHE_IDLE_TTL_SECS`.
     pub cache_idle_ttl_secs: u64,
     /// Aggregate decompressed-byte ceiling enforced while unpacking an install
     /// bundle (zip-bomb guard; the install route also caps the compressed body).
     /// Default: 64 MiB. Env: `OXICLOUD_PLUGIN_MAX_BUNDLE_DECOMPRESSED_BYTES`.
     pub max_bundle_decompressed_bytes: u64,
+    /// Most idle worker processes kept per plugin. Concurrent invocations of
+    /// one plugin beyond this start extra workers that exit when done.
+    /// Default: 2. Env: `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN`.
+    pub workers_per_plugin: usize,
+    /// Run plugins even when the worker sandbox is incomplete (no Landlock or
+    /// seccomp: macOS, an old kernel, a container that blocks them). **Off by
+    /// default: plugins fail closed** — an event a plugin cannot safely run is
+    /// failed and logged, not run unsandboxed.
+    /// Env: `OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX`.
+    pub allow_partial_sandbox: bool,
+    /// The executable started as `<exe> plugin-worker`. `None` = this very
+    /// binary (`/proc/self/exe` on Linux), which is the only production value;
+    /// set by tests, which run inside a test harness binary. Not configurable
+    /// from the environment.
+    pub worker_exe: Option<PathBuf>,
 }
 
 impl Default for PluginConfig {
@@ -4138,6 +4153,9 @@ impl Default for PluginConfig {
             log_queue_capacity: 1024,
             cache_idle_ttl_secs: 300,
             max_bundle_decompressed_bytes: 64 * 1024 * 1024,
+            workers_per_plugin: 2,
+            allow_partial_sandbox: false,
+            worker_exe: None,
         }
     }
 }
@@ -5674,6 +5692,14 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.plugins.max_bundle_decompressed_bytes = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN").map(|v| v.parse::<usize>())
+            && let Ok(val) = v
+        {
+            config.plugins.workers_per_plugin = val.max(1);
+        }
+        if let Ok(v) = env::var("OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX") {
+            config.plugins.allow_partial_sandbox = v == "true" || v == "1";
         }
 
         if let Ok(v) = env::var("OXICLOUD_EXPOSE_SYSTEM_USERS").map(|v| v.parse::<bool>())

@@ -1164,10 +1164,44 @@ impl AppServiceFactory {
                     plugin_config.log_dir = Some(self.config.storage_path.join(".plugin-logs"));
                 }
 
+                // Report the worker sandbox once, before any plugin loads, so
+                // an operator sees what isolation plugins get (and why they
+                // will be refused, when it is incomplete) at startup rather
+                // than at the first event.
+                use crate::infrastructure::services::plugins::worker::supervisor::probe_sandbox;
+                match probe_sandbox(&plugin_config) {
+                    Ok(report) if report.is_complete() => tracing::info!(
+                        target: "oxicloud::plugins",
+                        sandbox = %report.summary(),
+                        "plugin worker sandbox complete"
+                    ),
+                    Ok(report) if plugin_config.allow_partial_sandbox => tracing::warn!(
+                        target: "oxicloud::plugins",
+                        sandbox = %report.summary(),
+                        "plugin worker sandbox is PARTIAL; plugins run anyway \
+                         (OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX=true)"
+                    ),
+                    Ok(report) => tracing::error!(
+                        target: "oxicloud::plugins",
+                        sandbox = %report.summary(),
+                        "plugin worker sandbox is incomplete: plugins will be \
+                         refused. Set OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX=true \
+                         to run them with the isolation available"
+                    ),
+                    Err(e) => tracing::error!(
+                        target: "oxicloud::plugins",
+                        error = %e,
+                        "plugin worker failed to start: plugins will fail"
+                    ),
+                }
+
                 let manager = Arc::new(
                     crate::infrastructure::services::plugins::ExtismPluginManager::load_from_dir(
                         plugin_config,
                         &dir,
+                        // Every plugin runs in a sandboxed worker process;
+                        // there is no in-process mode in production.
+                        crate::infrastructure::services::plugins::worker::supervisor::WorkerExecutor::factory(),
                     ),
                 );
                 tracing::info!(

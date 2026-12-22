@@ -131,6 +131,7 @@ jobs:
               - 'tests/fixtures/plugins/**'
               - 'src/infrastructure/services/plugins/**'
               - 'src/application/ports/plugin_ports.rs'
+              - 'tests/plugin_worker.rs'
               - 'src/application/adapters/plugin_lifecycle_hook.rs'
               - 'src/application/adapters/plugin_user_lifecycle_hook.rs'
             migrations:
@@ -858,6 +859,12 @@ jobs:
         # Quote: the trailing `::` confuses GitHub's YAML parser (mapping
         # values not allowed) and aborts the whole workflow at load time.
         run: 'cargo test --features plugins --lib plugins::'
+      - name: Run plugin worker sandbox tests
+        # Real `enoiko plugin-worker` processes under the full sandbox. Pins
+        # the seccomp allowlist: a wasmtime/Extism/std upgrade that needs a
+        # new syscall fails here, not in production. `test_utils` compiles in
+        # the worker's `--self-test` probes.
+        run: cargo test --features plugins,test_utils --test plugin_worker
 
   rust-test:
     name: Server Unit and Functionnal Tests

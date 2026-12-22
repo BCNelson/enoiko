@@ -454,13 +454,15 @@ enoiko (server)                                   enoiko plugin-worker (one per 
     need (memory mapping, futex, read/write on the open fds, clocks, exit).
     In particular **no `socket`, `connect`, `open*`, `execve` or `ptrace`**,
     so even native code in the worker cannot open the network or a file;
-  - **rlimits** on address space, CPU time and open files, as a backstop
-    under wasmtime's own memory and fuel limits;
+  - **rlimits** on core dumps, file size and open files, and the process
+    marked non-dumpable (no address-space or CPU-time limit: see step 4 of
+    the launch sequence);
   - a network namespace too, where the platform allows unprivileged user
     namespaces. Many container runtimes do not, which is why seccomp and
     Landlock carry the guarantee and the namespace is extra.
 
-  Candidate crates: `landlock`, `seccompiler` (from Firecracker) and `rlimit`.
+  Crates: `landlock`, `seccompiler` (from Firecracker), and `rustix` for
+  rlimits and `prctl`.
   No external tool such as `bwrap` or `nsjail`, so the Alpine image needs
   nothing new.
 - **macOS** gets the separate process, the empty environment, rlimits and
@@ -486,7 +488,8 @@ replacing the in-process runtime behind the same `PluginDispatchPort`):
    server; the other becomes the child's stdin and stdout. Passing it as
    stdio avoids `pre_exec` (unsafe, async-signal-safe code only) and any
    fd-inheritance tricks, since Rust marks every other fd close-on-exec.
-2. `tokio::process::Command` on **`/proc/self/exe`** on Linux, so the
+2. `std::process::Command` (the supervisor runs on the blocking pool) on
+   **`/proc/self/exe`** on Linux, so the
    worker is the exact binary that is running even if an upgrade replaced
    the file on disk; `current_exe()` elsewhere. The command is
    `plugin-worker`, with:
@@ -495,7 +498,8 @@ replacing the in-process runtime behind the same `PluginDispatchPort`):
    - stderr as a pipe, read by the server and forwarded into the plugin's
      log (worker panics and sandbox reports land there);
    - `process_group(0)`, so a kill reaches anything the worker spawned;
-   - `kill_on_drop(true)`.
+   - `--parent-pid <server pid>`, for the orphan check in step 3;
+   - and dropping the handle SIGKILLs the group and reaps the child.
 3. The server waits for `Ready` (below) with a deadline. A worker that
    reports a partial sandbox is killed unless partial sandboxing is
    allowed.
@@ -505,40 +509,76 @@ replacing the in-process runtime behind the same `PluginDispatchPort`):
 1. **Dispatched first in `main`**, ahead of the existing subcommand path,
    because that path loads `.env` into the environment. The worker loads no
    config, opens no database and initialises no file logging.
-2. `close_range(3, ~0)`, in case anything leaked through.
-3. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then a check that the parent has not
-   already gone (`getppid() != 1`), so a worker never outlives the server.
-4. rlimits: address space, CPU seconds, `RLIMIT_NOFILE` to the few fds it
-   holds, and `RLIMIT_CORE = 0`, so a crash never writes plugin memory to
-   disk.
-5. `prctl(PR_SET_NO_NEW_PRIVS)`, and drop all capabilities (a no-op as uid
-   1001 in the container, but not when someone runs the server as root).
+2. Close every fd above stderr (listed from `/proc/self/fd`), in case
+   anything leaked through.
+3. `prctl(PR_SET_PDEATHSIG, SIGKILL)`, then a check that the parent is
+   still the server, so a worker never outlives it. The check compares
+   `getppid()` with the `--parent-pid` the server passed, **not** with 1:
+   in the Docker image the server itself is PID 1.
+4. rlimits: `RLIMIT_NOFILE` to the few fds it holds, `RLIMIT_FSIZE = 0`,
+   `RLIMIT_CORE = 0`, and `PR_SET_DUMPABLE = 0`. The last is needed because
+   a piped `core_pattern` (systemd-coredump) ignores `RLIMIT_CORE`; it also
+   blocks ptrace from other processes of the same user. **No address-space
+   or CPU-time limit:** wasmtime reserves gigabytes of address space as
+   guard regions, and CPU time accumulates over a long-lived worker's whole
+   life. Memory is bounded by the plugin's page limit, time by the
+   watchdog.
+5. `prctl(PR_SET_NO_NEW_PRIVS)`.
 6. Try `unshare(CLONE_NEWUSER | CLONE_NEWNET)`. Failure is recorded and
    tolerated, since the namespace is the extra layer.
+6b. Drop all capabilities: AFTER the unshare, because a new user namespace
+   grants a full capability set inside it. (Before it, too, this is a no-op
+   as uid 1001 in the container, but not when someone runs the server as
+   root.)
 7. **Landlock:** a ruleset handling every filesystem right, with no rules,
    then `restrict_self`. It must report fully enforced, or the sandbox is
    partial. This also blocks `/proc/<server-pid>/mem`, which matters
    because the worker runs as the same uid as the server.
-8. **seccomp** last, because the steps above need syscalls it removes. The
-   allowlist covers what wasmtime, Extism and the RPC loop need: memory
-   (`mmap`, `mprotect` including `PROT_EXEC` for the JIT, `munmap`),
-   signals (wasmtime traps out-of-bounds access through `SIGSEGV`
-   handlers: `rt_sigaction`, `sigaltstack`, `rt_sigreturn`), threads
-   (`clone` restricted to thread flags, `futex`, for Extism's timeout
-   thread), `read` / `write` / `poll` on the held fds, clocks, `getrandom`,
-   and exit. Everything else is `KILL_PROCESS`. The exact list is
-   **established by tracing**, not guesswork: run the test plugins with the
-   filter in log mode (`SECCOMP_RET_LOG`) and collect what is used. That
-   list is pinned in a test, so a wasmtime upgrade that needs a new syscall
-   fails CI rather than production.
+8. **seccomp** last, because the steps above need syscalls it removes.
+   Three stacked filters; the kernel applies the strictest answer:
+   - `clone3` and `memfd_create` → `ENOSYS`, so the caller falls back:
+     glibc to plain `clone` (whose flags seccomp CAN read), wasmtime to
+     eager memory initialisation instead of a memfd-backed image;
+   - every syscall that names a path (`open*`, `access`, `faccessat*`) →
+     `EACCES`. wasmtime's parallel compiler asks std for the CPU count, and
+     std reads cgroup files to answer; it copes with a refusal. Landlock
+     refuses every open anyway, and the `access` family is here because
+     Landlock does not cover it;
+   - the allowlist for what wasmtime, Extism and the RPC loop need: memory
+     (`mmap`, `mprotect` including `PROT_EXEC` for the JIT, `munmap`,
+     `madvise`, `membarrier`), signals (wasmtime traps out-of-bounds access
+     through `SIGSEGV` handlers: `rt_sigaction`, `sigaltstack`,
+     `rt_sigreturn`), threads (`clone` only with `CLONE_THREAD`, `futex`,
+     `prctl` only for `PR_SET_NAME`), `read` / `write` / `poll` on the held
+     fds, clocks, `getrandom`, and exit. Everything else — `socket`,
+     `execve`, `fork`, `ptrace`, `kill` — is `KILL_PROCESS`.
+
+   seccompiler calls `prctl(PR_SET_NO_NEW_PRIVS)` before each install, so
+   the allowlist goes on last. The list was **established by tracing**
+   (`strace -f` over the fixtures under the real filter) and is pinned by
+   `tests/plugin_worker.rs`, which runs every fixture in a real worker: a
+   wasmtime upgrade that needs a new syscall fails CI rather than
+   production. That test also kills workers that try to open a socket,
+   start a program or fork (`--self-test`, compiled into test builds only).
+   **Not yet traced: the musl build** the Docker image and release binaries
+   use. musl may reach for different syscalls than glibc; if it does, the
+   worker is killed and plugins fail closed with `seccomp_violation` in the
+   audit log, never run unsandboxed. CI should run `tests/plugin_worker.rs`
+   on the musl target.
 9. Send `Ready { protocol, sandbox: { landlock, seccomp, netns, … } }`.
 
 **Then the conversation** (length-prefixed JSON frames, a protocol version
-in `Ready`, every frame size-capped):
+in `Ready`, every frame size-capped before allocation —
+`worker/protocol.rs`):
 
-- `Load { wasm, wasm_hash, limits }` → the worker checks the hash and
-  compiles **in memory**: wasmtime's on-disk cache is unavailable, so a
-  worker compiles once per start → `Loaded | Rejected(reason)`.
+- `Load { plugin_id, wasm, required_exports, limits }` → the worker
+  compiles **in memory**: wasmtime's on-disk cache is disabled, since it
+  would be a file access → `Loaded { outcome }`. A worker compiles once per
+  start; the stdio socket needs no hash check.
+
+  **Step 0 as built** speaks only the v0 subset: `Load` / `Loaded`,
+  `Invoke` / `Invoked { outcome, logs }` (one event handler, no host
+  calls), `Shutdown`. `Run` and `HostCall` below arrive with step 2.
 - `Run { delivery_id, event, payload, settings, limits }` → the plugin
   executes. Each host call becomes a `HostCall { … }` frame, and the worker
   blocks until the server's `HostResult`. The run ends with
@@ -548,7 +588,17 @@ in `Ready`, every frame size-capped):
 
 **Watchdog:** the server, not the worker, enforces the run's wall-clock
 limit. When it passes, the server SIGKILLs the process group, records the
-run as `run_timeout`, and starts a fresh worker for the next run.
+run as `run_timeout`, and starts a fresh worker for the next run. In step 0
+the server's deadline is the plugin timeout plus 2 s: Extism's own timeout
+normally fires first inside the worker and comes back as an ordinary
+`Timeout`, and the server's deadline catches a worker wedged too hard for
+that.
+
+**Pool (step 0):** up to `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN` (default 2)
+idle workers per plugin stay warm; a burst beyond that starts extra workers
+that exit when done, and idle ones stop after
+`OXICLOUD_PLUGIN_CACHE_IDLE_TTL_SECS`. The startup log reports the sandbox
+once (`plugin worker sandbox complete`, or why it is not).
 
 ### Defence in depth inside the worker
 
