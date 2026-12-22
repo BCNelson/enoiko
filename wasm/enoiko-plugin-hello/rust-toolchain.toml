@@ -1,9 +1,13 @@
 # Pins the toolchain that builds the COMMITTED .wasm fixtures in
 # `tests/fixtures/plugins/`.
 #
-# Their reproducibility depends on both sides using the same rustc, and even a
-# patch bump shifts codegen. `.github/workflows/ci.yml`'s `plugins` job pins
-# the same version via `dtolnay/rust-toolchain@1.96.1`. **Bump both together.**
+# Their reproducibility depends on every build using the same rustc, and even a
+# patch bump shifts codegen. This file is the ONLY pin: ci.yml's `plugins` job
+# installs `@stable` for its host half and lets rustup apply this file when
+# `scripts/build-plugin-hello.sh` runs cargo in this directory. Keep it equal
+# to the devenv's Rust (`flake.lock` → rust-overlay, `channel = "stable"`),
+# because the Nix shell has no rustup and ignores this file — a mismatch there
+# rebuilds the fixtures on the wrong compiler without a word.
 #
 # Until this file existed, `scripts/build-plugin-hello.sh` and that workflow
 # both claimed the pin lived here while it did not, so every local build used
@@ -13,13 +17,13 @@
 # checks `rustc --version`.
 #
 # Deliberately NOT tracking a newer release: moving forward means regenerating
-# all six fixtures and bumping the CI pin in the same commit, which is a change
+# all six fixtures in the same commit (and keeping the devenv in step), a change
 # worth reviewing on its own rather than riding along with unrelated work.
 [toolchain]
-channel = "1.96.1"
+channel = "1.100.1"
 targets = ["wasm32-unknown-unknown"]
 # `just plugin-check` runs `cargo fmt` and `cargo clippy` in this directory, so
 # the pinned toolchain needs both. Without them the recipe fails with
-# "'cargo-fmt' is not installed for the toolchain '1.96.1-...'" — rustup
+# "'cargo-fmt' is not installed for the toolchain '1.100.1-...'" — rustup
 # installs a component on demand only when the toolchain file asks for it.
 components = ["rustfmt", "clippy"]
