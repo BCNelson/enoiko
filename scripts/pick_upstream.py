@@ -53,6 +53,13 @@ UPSTREAM_REPO = os.environ.get("UPSTREAM_REPO", "AtalayaLabs/OxiCloud")
 LEDGER = Path("docs/plan/upstream-pick-ledger.md")
 PROVENANCE = Path("scripts/upstream_provenance.py")
 
+# The bare-issue rule has ONE definition, in upstream_provenance. The PR body we
+# carry over is full of `#123` references that would otherwise resolve to OUR
+# tracker — the same defect that tool fixes in commit messages — so it is
+# imported, not restated.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from upstream_provenance import BARE_ISSUE_RE  # noqa: E402
+
 
 def run(*args: str, check: bool = True, capture: bool = True,
         cwd: str | Path | None = None) -> subprocess.CompletedProcess:
@@ -118,6 +125,22 @@ def open_pr(pr: int, wt: Path, skip_check: bool) -> int:
                   "- NO tests accompany this change — AGENTS.md asks for coverage "
                   "in the same PR\n")
 
+    # The upstream author's own description is the best account of the change.
+    # Carrying it over, with provenance prepended, beats anything we would write
+    # from the diff — and its `#123` references are rewritten so they point at
+    # upstream's tracker instead of resolving to unrelated issues here.
+    try:
+        original = json.loads(run(
+            "gh", "pr", "view", str(pr), "--repo", upstream_repo, "--json", "body",
+        ).stdout)["body"].strip()
+    except subprocess.CalledProcessError:
+        original = ""
+    original = BARE_ISSUE_RE.sub(rf"{upstream_repo}#\1", original)
+    carried = (f"## Original description\n\n> Carried over verbatim from "
+               f"{upstream_repo}#{pr}; issue references rewritten to point "
+               f"upstream.\n\n{original}\n\n" if original else
+               "_The upstream pull request carries no description._\n\n")
+
     body = f"""Cherry-picked from upstream OxiCloud. **All of the work here is
 [@{author}](https://github.com/{author})'s** — I am the committer, not the author.
 
@@ -126,7 +149,7 @@ def open_pr(pr: int, wt: Path, skip_check: bool) -> int:
 
 Enoiko inherited this code at the fork, so the gap is ours too.
 
-## Verification
+{carried}## Verification
 
 {verified}{tests_line}- provenance normalised by `scripts/upstream_provenance.py`, so the trailer is
   clickable and issue references resolve to upstream's tracker rather than ours
