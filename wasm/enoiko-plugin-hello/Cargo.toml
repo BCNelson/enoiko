@@ -2,7 +2,7 @@
 name = "oxicloud-plugin-hello"
 version = "0.1.0"
 edition = "2021"
-description = "Example OxiCloud plugin (ABI v0) — the artifact the plugin-runtime acceptance test loads. Cargo features build the misbehaving variants used by the failure-isolation tests."
+description = "Example OxiCloud plugin (ABI v0, and v1 with `calls`) — the artifact the plugin-runtime acceptance test loads. Cargo features build the misbehaving variants used by the failure-isolation tests."
 publish = false
 
 # Standalone workspace root: built only by scripts/build-plugin-hello.sh on the
@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 extism-pdk = "1"
 serde_json = "1"
+enoiko-plugin-sdk = { path = "../enoiko-plugin-sdk", optional = true }
 
 [features]
 default = []
@@ -23,8 +24,12 @@ default = []
 panic = []       # `on_file_uploaded` panics -> host must contain the trap
 sleep = []       # `on_file_uploaded` busy-loops past the timeout
 net = []          # `on_file_uploaded` attempts an outbound HTTP call (denied: no allowed_hosts)
-wrong_abi = []   # `abi_version` returns 1 -> host must reject at load
+wrong_abi = []   # `abi_version` returns 99 -> host must reject at load
 omit_login = []  # drops the `on_user_login` export -> host rejects a user.login subscription
+# ABI v1: `on_file_uploaded` makes host calls through the SDK (call_sync,
+# an idempotent repeat, a wait, wake_on), and `on_plugin_call_completed`
+# handles the wake-up.
+calls = ["dep:enoiko-plugin-sdk"]
 
 [profile.release]
 opt-level = "s"

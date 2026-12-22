@@ -23,10 +23,11 @@ pub mod sandbox;
 pub mod supervisor;
 
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex};
 
 use protocol::{FromWorker, PROTOCOL_VERSION, ToWorker, WorkerLimits};
 
-use super::runtime::{InvokeOutcome, PluginRuntime};
+use super::runtime::{HostBridge, InvokeOutcome, PluginRuntime, host_error};
 use crate::common::config::PluginConfig;
 
 /// argv[1] that selects the worker.
@@ -48,26 +49,77 @@ pub fn run(args: &[String]) -> i32 {
         return code;
     }
 
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
-    let mut input = stdin.lock();
-    let mut output = stdout.lock();
+    let io = Arc::new(Mutex::new(WorkerIo {
+        input: Box::new(std::io::stdin()),
+        output: Box::new(std::io::stdout()),
+    }));
 
     let ready = FromWorker::Ready {
         protocol: PROTOCOL_VERSION,
         sandbox: report,
     };
-    if protocol::write_frame(&mut output, &ready).is_err() {
+    if io
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(&ready)
+        .is_err()
+    {
         return 1;
     }
-    serve(&mut input, &mut output)
+    serve(io)
+}
+
+/// The worker's two ends of the socket. Shared between the request loop and
+/// the [`WorkerBridge`], which uses them while an invocation is running; the
+/// worker is single-threaded at the protocol level, so the lock is never
+/// contended.
+struct WorkerIo {
+    input: Box<dyn Read + Send>,
+    output: Box<dyn Write + Send>,
+}
+
+impl WorkerIo {
+    fn send(&mut self, msg: &FromWorker) -> std::io::Result<()> {
+        protocol::write_frame(&mut self.output, msg)
+    }
+
+    fn recv(&mut self) -> Result<ToWorker, protocol::FrameError> {
+        protocol::read_frame(&mut self.input, MAX_TO_WORKER_FRAME)
+    }
+}
+
+/// The worker's side of a host call: forward it to the server and wait for
+/// the reply. Decides nothing — permissions, idempotency and limits are the
+/// server's, since a compromised worker must be assumed to send anything.
+struct WorkerBridge(Arc<Mutex<WorkerIo>>);
+
+impl HostBridge for WorkerBridge {
+    fn host_call(&self, op: &str, request: &str) -> String {
+        let mut io = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let call = FromWorker::HostCall {
+            op: op.to_string(),
+            request: request.to_string(),
+        };
+        if let Err(e) = io.send(&call) {
+            return host_error("unavailable", &format!("server unreachable: {e}"));
+        }
+        match io.recv() {
+            Ok(ToWorker::HostResult { reply }) => reply,
+            Ok(other) => host_error("unavailable", &format!("unexpected frame: {other:?}")),
+            Err(e) => host_error("unavailable", &format!("server unreachable: {e}")),
+        }
+    }
 }
 
 /// The request loop. Split out so it can be driven over an in-memory pipe.
-fn serve<R: Read, W: Write>(input: &mut R, output: &mut W) -> i32 {
+fn serve(io: Arc<Mutex<WorkerIo>>) -> i32 {
+    let bridge: Arc<dyn HostBridge> = Arc::new(WorkerBridge(io.clone()));
     let mut loaded: Option<(PluginRuntime, PluginConfig)> = None;
     loop {
-        let msg: ToWorker = match protocol::read_frame(input, MAX_TO_WORKER_FRAME) {
+        // The lock is released before the invocation runs, so the bridge
+        // can take it for host calls.
+        let msg = io.lock().unwrap_or_else(|e| e.into_inner()).recv();
+        let msg = match msg {
             Ok(m) => m,
             // The server closed the socket: it is shutting down or replacing us.
             Err(protocol::FrameError::Eof) => return 0,
@@ -78,6 +130,10 @@ fn serve<R: Read, W: Write>(input: &mut R, output: &mut W) -> i32 {
         };
         let reply = match msg {
             ToWorker::Shutdown => return 0,
+            ToWorker::HostResult { .. } => {
+                eprintln!("plugin-worker: host result with no host call pending");
+                return 2;
+            }
             ToWorker::Load {
                 plugin_id,
                 wasm_b64,
@@ -104,7 +160,13 @@ fn serve<R: Read, W: Write>(input: &mut R, output: &mut W) -> i32 {
                 input_json,
             } => match &loaded {
                 Some((runtime, cfg)) => {
-                    let result = runtime.invoke(cfg, &export, &invocation_id, &input_json);
+                    let result = runtime.invoke_with_host(
+                        cfg,
+                        &export,
+                        &invocation_id,
+                        &input_json,
+                        bridge.clone(),
+                    );
                     FromWorker::Invoked {
                         outcome: result.outcome,
                         logs: protocol::cap_logs(result.logs),
@@ -116,7 +178,12 @@ fn serve<R: Read, W: Write>(input: &mut R, output: &mut W) -> i32 {
                 },
             },
         };
-        if protocol::write_frame(output, &reply).is_err() {
+        if io
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(&reply)
+            .is_err()
+        {
             return 1;
         }
     }
@@ -185,6 +252,20 @@ mod tests {
         assert_eq!(parse_parent_pid(&[]), None);
     }
 
+    /// A `Write` whose bytes the test can read back after `serve` owns it.
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn invoke_before_load_is_a_load_error_not_a_crash() {
         let mut req = Vec::new();
@@ -197,9 +278,14 @@ mod tests {
             },
         )
         .unwrap();
-        let mut out = Vec::new();
-        assert_eq!(serve(&mut req.as_slice(), &mut out), 0);
-        let reply: FromWorker = protocol::read_frame(&mut out.as_slice(), 1 << 20).unwrap();
+        let out = SharedBuf::default();
+        let io = Arc::new(Mutex::new(WorkerIo {
+            input: Box::new(std::io::Cursor::new(req)),
+            output: Box::new(out.clone()),
+        }));
+        assert_eq!(serve(io), 0);
+        let bytes = out.0.lock().unwrap().clone();
+        let reply: FromWorker = protocol::read_frame(&mut bytes.as_slice(), 1 << 20).unwrap();
         assert!(matches!(
             reply,
             FromWorker::Invoked {

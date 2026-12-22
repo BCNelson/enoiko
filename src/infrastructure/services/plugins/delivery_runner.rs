@@ -140,6 +140,7 @@ async fn run_one(queue: &PgDeliveryQueue, manager: &Arc<ExtismPluginManager>, d:
             job.user_id.clone(),
             &job.invocation_id,
             job.payload.clone(),
+            Some(job.id),
         )
     })
     .await;

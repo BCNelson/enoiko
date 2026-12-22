@@ -16,25 +16,40 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-/// The single ABI version this host speaks. A breaking change bumps this and
-/// the namespace suffix ([`HOST_NAMESPACE`]); plugins built against a different
-/// value are rejected at load, never silently mis-run.
-pub const OXICLOUD_PLUGIN_ABI: u32 = 0;
+/// The newest ABI this host speaks. A breaking change bumps this and adds a
+/// namespace ([`HOST_NAMESPACE_V1`], …); plugins built against a value outside
+/// [`SUPPORTED_ABIS`] are rejected at load, never silently mis-run.
+pub const OXICLOUD_PLUGIN_ABI: u32 = 1;
 
-/// Namespace of the host functions a plugin may import. The `:v0` suffix is
-/// part of the import path so a future `v1` is a *different* symbol.
+/// Every ABI a plugin may declare. v0 plugins keep working unchanged: a v0
+/// handler is a v1 run that makes no host calls.
+pub const SUPPORTED_ABIS: &[u32] = &[0, 1];
+
+/// Namespace of the v0 host functions (`log`). The suffix is part of the
+/// import path, so each ABI's functions are *different* symbols.
 pub const HOST_NAMESPACE: &str = "oxicloud:host:v0";
+
+/// Namespace of the v1 host functions: `log`, and the async host calls
+/// (`call`, `call_status`, `call_wait`, `call_cancel`, `wake_on`,
+/// `wake_cancel`), each one JSON string in and one out.
+pub const HOST_NAMESPACE_V1: &str = "oxicloud:host:v1";
 
 /// File committed (created or content-replaced). Payload is metadata only.
 pub const EVENT_FILE_UPLOADED: &str = "file.uploaded";
 /// A user authenticated successfully.
 pub const EVENT_USER_LOGIN: &str = "user.login";
+/// A call the plugin asked to be woken for (`wake_on`) finished. ABI v1.
+pub const EVENT_PLUGIN_CALL_COMPLETED: &str = "plugin.call_completed";
 
 /// Every event the host can emit. Manifest validation accepts only these — a
 /// `subscribe` entry outside this set rejects the plugin at load. Adding an
 /// event is purely additive (no ABI bump): append its name here, build the
 /// payload in a bridge, register that bridge in DI.
-pub const KNOWN_EVENTS: &[&str] = &[EVENT_FILE_UPLOADED, EVENT_USER_LOGIN];
+pub const KNOWN_EVENTS: &[&str] = &[
+    EVENT_FILE_UPLOADED,
+    EVENT_USER_LOGIN,
+    EVENT_PLUGIN_CALL_COMPLETED,
+];
 
 /// The plugin export the host calls for `event`: `on_<event>` with dots replaced
 /// by underscores (a WASM export must be a valid identifier). A plugin handles an
@@ -347,4 +362,54 @@ pub struct PluginOutput {
     pub ok: bool,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+// ---- Actions: what a plugin's `call` runs ----------------------------------
+
+/// Who is acting, for an action's audit lines and (from step 6 of the plan)
+/// its authorization: the calling plugin, never a user.
+#[derive(Debug, Clone)]
+pub struct ActionContext {
+    pub plugin_id: String,
+    pub call_id: uuid::Uuid,
+}
+
+/// Why an accepted action failed. `code` is stable and machine-readable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionFailure {
+    pub code: String,
+    pub message: String,
+}
+
+impl ActionFailure {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// One action a plugin may `call`. Adding one is additive: implement this,
+/// register it in DI. Each real action is one `_with_perms` service method
+/// (docs/plan/plugin-actions-and-permissions.md § Events and actions).
+#[async_trait]
+pub trait PluginAction: Send + Sync + 'static {
+    /// The name a plugin calls it by, e.g. `links.disable`.
+    fn name(&self) -> &'static str;
+
+    /// A mutating action requires an idempotency key, so a retried run cannot
+    /// act twice.
+    fn mutating(&self) -> bool;
+
+    /// Check the argument shape. Runs when the call is submitted, so a bad
+    /// request is refused to the plugin at once (`invalid_args`).
+    fn validate(&self, args: &serde_json::Value) -> Result<(), String>;
+
+    /// Do it. Runs on the host's async runtime, outside the plugin's run.
+    async fn execute(
+        &self,
+        ctx: &ActionContext,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, ActionFailure>;
 }

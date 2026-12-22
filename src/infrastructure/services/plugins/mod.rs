@@ -11,6 +11,7 @@
 pub mod delivery_queue;
 pub mod delivery_runner;
 pub mod executor;
+pub mod host_calls;
 pub mod log_retention_service;
 pub mod log_store;
 pub mod manager;
@@ -26,6 +27,9 @@ pub use manager::ExtismPluginManager;
 // non-test build of the lib every import would be unused.
 #[cfg(all(test, feature = "integration_tests"))]
 mod delivery_queue_test;
+// Also `test_utils`: it drives the `test.*` actions.
+#[cfg(all(test, feature = "integration_tests", feature = "test_utils"))]
+mod host_calls_test;
 #[cfg(test)]
 mod manager_test;
 #[cfg(test)]

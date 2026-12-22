@@ -25,13 +25,14 @@ use tokio::sync::Semaphore;
 
 use super::delivery_queue::{NewDelivery, PgDeliveryQueue};
 use super::executor::{ExecutorFactory, PluginExecutor};
+use super::host_calls::PluginCallService;
 use super::log_store::PluginLogStore;
 use super::manifest;
-use super::runtime::{InvokeOutcome, InvokeResult};
+use super::runtime::{HostBridge, InvokeOutcome, InvokeResult, NoHost};
 use crate::application::ports::plugin_ports::{
-    DeliveryInfo, DeliveryState, LogPage, LogQuery, OXICLOUD_PLUGIN_ABI, PluginContext,
-    PluginDispatchPort, PluginEvent, PluginInfo, PluginInput, PluginLogEvent, PluginManagementPort,
-    PluginMgmtError, RetentionSettings, event_export_name,
+    DeliveryInfo, DeliveryState, EVENT_PLUGIN_CALL_COMPLETED, LogPage, LogQuery,
+    OXICLOUD_PLUGIN_ABI, PluginContext, PluginDispatchPort, PluginEvent, PluginInfo, PluginInput,
+    PluginLogEvent, PluginManagementPort, PluginMgmtError, RetentionSettings, event_export_name,
 };
 use crate::common::config::PluginConfig;
 use tokio::sync::broadcast;
@@ -88,6 +89,9 @@ pub struct ExtismPluginManager {
     /// The durable queue dispatch writes to. `None` only in unit tests,
     /// where dispatch runs the plugin directly (see [`Self::dispatch_direct`]).
     deliveries: Option<Arc<PgDeliveryQueue>>,
+    /// Answers v1 host calls. `None`: every host call is refused as
+    /// `unavailable` (v0 plugins never make one).
+    calls: Option<Arc<PluginCallService>>,
 }
 
 impl ExtismPluginManager {
@@ -142,6 +146,7 @@ impl ExtismPluginManager {
                     invocation_sem,
                     executor_factory,
                     deliveries: None,
+                    calls: None,
                 };
             }
         };
@@ -194,6 +199,7 @@ impl ExtismPluginManager {
             invocation_sem,
             executor_factory,
             deliveries: None,
+            calls: None,
         }
     }
 
@@ -202,6 +208,11 @@ impl ExtismPluginManager {
     /// which only unit tests rely on.
     pub fn set_delivery_queue(&mut self, queue: Arc<PgDeliveryQueue>) {
         self.deliveries = Some(queue);
+    }
+
+    /// Wire the host-call service. Set once, at startup, by DI.
+    pub fn set_call_service(&mut self, calls: Arc<PluginCallService>) {
+        self.calls = Some(calls);
     }
 
     /// Ids of the enabled plugins, sorted, for the delivery runner's rotation.
@@ -219,6 +230,7 @@ impl ExtismPluginManager {
     /// Run one event handler of an installed, enabled plugin, blocking until
     /// it ends. `None` when the plugin is gone or disabled, so the caller can
     /// give the delivery back. The delivery runner's only door into plugins.
+    /// `delivery_id` is recorded on every call the run makes.
     pub fn execute(
         &self,
         plugin_id: &str,
@@ -226,12 +238,17 @@ impl ExtismPluginManager {
         user_id: Option<String>,
         invocation_id: &str,
         payload: serde_json::Value,
+        delivery_id: Option<uuid::Uuid>,
     ) -> Option<InvokeResult> {
-        let runtime = {
+        let (runtime, woken) = {
             let plugins = self.read_plugins();
             let plugin = plugins.iter().find(|p| p.id == plugin_id && p.enabled)?;
-            plugin.runtime.clone()
+            (
+                plugin.runtime.clone(),
+                plugin.subscribe.contains(EVENT_PLUGIN_CALL_COMPLETED),
+            )
         };
+        let host = self.host_for(plugin_id, delivery_id, woken);
         let input_json = match build_input(plugin_id, event, user_id, invocation_id, payload) {
             Ok(j) => j,
             Err(e) => {
@@ -249,7 +266,25 @@ impl ExtismPluginManager {
             &event_export_name(event),
             invocation_id,
             &input_json,
+            host,
         ))
+    }
+
+    /// The host-call bridge for one run of `plugin_id`, starting now.
+    fn host_for(
+        &self,
+        plugin_id: &str,
+        delivery_id: Option<uuid::Uuid>,
+        subscribes_call_completed: bool,
+    ) -> Arc<dyn HostBridge> {
+        match &self.calls {
+            Some(calls) => {
+                let deadline = std::time::Instant::now()
+                    + std::time::Duration::from_millis(self.config.invocation_timeout_ms);
+                calls.bridge_for(plugin_id, delivery_id, subscribes_call_completed, deadline)
+            }
+            None => Arc::new(NoHost),
+        }
     }
 
     /// The shared log store, handed to the maintenance task by DI.
@@ -432,9 +467,16 @@ impl ExtismPluginManager {
             let invocation_id = event.invocation_id.clone();
             let export = event_export_name(event.name);
             let log_store = self.log_store.clone();
+            let host = self.host_for(
+                &plugin_id,
+                None,
+                self.read_plugins().iter().any(|p| {
+                    p.id == plugin_id && p.subscribe.contains(EVENT_PLUGIN_CALL_COMPLETED)
+                }),
+            );
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let result = runtime.invoke(&config, &export, &invocation_id, &input_json);
+                let result = runtime.invoke(&config, &export, &invocation_id, &input_json, host);
                 log_store.append(&plugin_id, &invocation_id, &result.logs, &result.outcome);
             });
         }

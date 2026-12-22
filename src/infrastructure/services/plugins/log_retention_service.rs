@@ -9,6 +9,8 @@
 //! never trigger a write-time rotation).
 
 use std::sync::Arc;
+
+use super::host_calls::PluginCallService;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -26,6 +28,8 @@ pub struct PluginLogMaintenanceService {
     interval_hours: u64,
     /// Finished deliveries are pruned on the same sweep.
     deliveries: Option<(Arc<PgDeliveryQueue>, u32)>,
+    /// Finished host calls too.
+    calls: Option<(Arc<PluginCallService>, u32)>,
 }
 
 impl PluginLogMaintenanceService {
@@ -39,7 +43,18 @@ impl PluginLogMaintenanceService {
             manager,
             interval_hours: interval_hours.max(1),
             deliveries: None,
+            calls: None,
         }
+    }
+
+    /// Also delete finished host calls older than `retention_days`.
+    pub fn with_call_retention(
+        mut self,
+        calls: Arc<PluginCallService>,
+        retention_days: u32,
+    ) -> Self {
+        self.calls = Some((calls, retention_days));
+        self
     }
 
     /// Also delete finished deliveries older than `retention_days` on each
@@ -59,6 +74,7 @@ impl PluginLogMaintenanceService {
         let manager = self.manager.clone();
         let interval_hours = self.interval_hours;
         let deliveries = self.deliveries.clone();
+        let calls = self.calls.clone();
 
         info!(
             "Starting plugin log maintenance job with interval of {} hours",
@@ -79,6 +95,17 @@ impl PluginLogMaintenanceService {
                             target: "oxicloud::plugins",
                             error = %e,
                             "plugin delivery prune failed"
+                        ),
+                    }
+                }
+                if let Some((svc, days)) = &calls {
+                    match svc.prune(*days).await {
+                        Ok(0) => {}
+                        Ok(n) => debug!("Pruned {n} finished plugin calls"),
+                        Err(e) => tracing::warn!(
+                            target: "oxicloud::plugins",
+                            error = %e,
+                            "plugin call prune failed"
                         ),
                     }
                 }

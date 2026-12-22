@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::super::executor::{ExecutorFactory, PluginExecutor};
-use super::super::runtime::{InvokeOutcome, InvokeResult};
+use super::super::runtime::{HostBridge, InvokeOutcome, InvokeResult, MAX_HOST_REQUEST_BYTES};
 use super::WORKER_SUBCOMMAND;
 use super::protocol::{self, FrameError, FromWorker, PROTOCOL_VERSION, ToWorker, WorkerLimits};
 use crate::common::config::PluginConfig;
@@ -119,6 +119,7 @@ impl PluginExecutor for WorkerExecutor {
         export: &str,
         invocation_id: &str,
         input_json: &str,
+        host: Arc<dyn HostBridge>,
     ) -> InvokeResult {
         let fail = |outcome| InvokeResult {
             outcome,
@@ -151,17 +152,40 @@ impl PluginExecutor for WorkerExecutor {
             invocation_id: invocation_id.to_string(),
             input_json: input_json.to_string(),
         };
-        let deadline = Duration::from_millis(cfg.invocation_timeout_ms) + INVOKE_GRACE;
-        match worker.request(&msg, deadline) {
-            Ok(FromWorker::Invoked { outcome, logs }) => {
-                // A plugin that trapped or timed out may have left nothing
-                // behind (each run is a fresh instance), so the worker is
-                // reusable whatever the outcome.
-                self.put_idle(worker, cfg);
-                InvokeResult { outcome, logs }
+        // ONE deadline for the whole run, host calls included: time the
+        // server spends answering them (a `call_wait`) is the run's time.
+        let deadline =
+            Instant::now() + Duration::from_millis(cfg.invocation_timeout_ms) + INVOKE_GRACE;
+        if let Err(e) = worker.send(&msg) {
+            return fail(e);
+        }
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match worker.read(remaining.max(Duration::from_millis(1))) {
+                Ok(FromWorker::Invoked { outcome, logs }) => {
+                    // A plugin that trapped or timed out may have left nothing
+                    // behind (each run is a fresh instance), so the worker is
+                    // reusable whatever the outcome.
+                    worker.last_used = Instant::now();
+                    self.put_idle(worker, cfg);
+                    return InvokeResult { outcome, logs };
+                }
+                Ok(FromWorker::HostCall { op, request }) => {
+                    // The worker caps requests itself; one that arrives
+                    // larger came from a worker that is not running our code.
+                    if request.len() > MAX_HOST_REQUEST_BYTES {
+                        return fail(worker.violation("host call request over the cap"));
+                    }
+                    let reply = host.host_call(&op, &request);
+                    if let Err(e) = worker.send(&ToWorker::HostResult { reply }) {
+                        return fail(e);
+                    }
+                }
+                Ok(other) => {
+                    return fail(worker.violation(&format!("expected invoked, got {other:?}")));
+                }
+                Err(outcome) => return fail(outcome),
             }
-            Ok(other) => fail(worker.violation(&format!("expected invoked, got {other:?}"))),
-            Err(outcome) => fail(outcome),
         }
     }
 
@@ -290,13 +314,15 @@ impl Worker {
     }
 
     fn request(&mut self, msg: &ToWorker, deadline: Duration) -> Result<FromWorker, InvokeOutcome> {
-        self.last_used = Instant::now();
-        if let Err(e) = protocol::write_frame(&mut self.stream, msg) {
-            return Err(self.died(&format!("write: {e}")));
-        }
+        self.send(msg)?;
         let reply = self.read(deadline);
         self.last_used = Instant::now();
         reply
+    }
+
+    fn send(&mut self, msg: &ToWorker) -> Result<(), InvokeOutcome> {
+        self.last_used = Instant::now();
+        protocol::write_frame(&mut self.stream, msg).map_err(|e| self.died(&format!("write: {e}")))
     }
 
     fn read(&mut self, deadline: Duration) -> Result<FromWorker, InvokeOutcome> {

@@ -127,6 +127,7 @@ jobs:
               - 'scripts/build-wasm.sh'
             plugins:
               - 'wasm/enoiko-plugin-hello/**'
+              - 'wasm/enoiko-plugin-sdk/**'
               - 'scripts/build-plugin-hello.sh'
               - 'tests/fixtures/plugins/**'
               - 'src/infrastructure/services/plugins/**'

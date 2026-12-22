@@ -109,7 +109,7 @@ fn rejects_wrong_abi() {
     assert!(
         matches!(
             rt.check_loadable(&cfg(), &[]),
-            InvokeOutcome::AbiMismatch { got: 1 }
+            InvokeOutcome::AbiMismatch { got: 99 }
         ),
         "wrong-abi plugin should be rejected at load"
     );
@@ -326,7 +326,7 @@ fn manifest_rejects_unknown_field() {
 
 #[test]
 fn manifest_rejects_abi_mismatch() {
-    let toml = VALID_MANIFEST.replace("abi = 0", "abi = 1");
+    let toml = VALID_MANIFEST.replace("abi = 0", "abi = 99");
     assert_eq!(
         manifest::parse_and_validate(&toml).unwrap_err().reason(),
         "abi_mismatch"

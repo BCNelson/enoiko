@@ -1,0 +1,15 @@
+[package]
+name = "enoiko-plugin-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Guest-side SDK for Enoiko plugins (ABI v1): async host calls with sync-looking wrappers."
+publish = false
+
+# Standalone workspace root, like enoiko-plugin-hello: built only for
+# wasm32-unknown-unknown, never by the server's workspace.
+[workspace]
+
+[dependencies]
+extism-pdk = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

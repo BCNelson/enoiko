@@ -16,7 +16,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::runtime::{InvokeOutcome, InvokeResult, PluginRuntime};
+use super::runtime::{HostBridge, InvokeOutcome, InvokeResult, PluginRuntime};
 use crate::common::config::PluginConfig;
 
 /// Runs one loaded plugin. Every method is synchronous and may block: the
@@ -27,13 +27,15 @@ pub trait PluginExecutor: Send + Sync {
     /// `required_exports` symbol exists.
     fn check_loadable(&self, cfg: &PluginConfig, required_exports: &[String]) -> InvokeOutcome;
 
-    /// Run one event handler (`export`) with `input_json`.
+    /// Run one event handler (`export`) with `input_json`. `host` answers
+    /// the plugin's v1 host calls for this run.
     fn invoke(
         &self,
         cfg: &PluginConfig,
         export: &str,
         invocation_id: &str,
         input_json: &str,
+        host: Arc<dyn HostBridge>,
     ) -> InvokeResult;
 
     /// Release what an idle plugin holds (a compiled module, or a worker
@@ -72,8 +74,10 @@ impl PluginExecutor for InProcessExecutor {
         export: &str,
         invocation_id: &str,
         input_json: &str,
+        host: Arc<dyn HostBridge>,
     ) -> InvokeResult {
-        self.0.invoke(cfg, export, invocation_id, input_json)
+        self.0
+            .invoke_with_host(cfg, export, invocation_id, input_json, host)
     }
 
     fn evict_if_idle(&self, ttl: Duration) -> bool {

@@ -7,7 +7,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::application::ports::plugin_ports::{KNOWN_EVENTS, OXICLOUD_PLUGIN_ABI};
+use crate::application::ports::plugin_ports::{
+    EVENT_PLUGIN_CALL_COMPLETED, KNOWN_EVENTS, OXICLOUD_PLUGIN_ABI, SUPPORTED_ABIS,
+};
 
 /// Parsed `plugin.toml`. `#[serde(deny_unknown_fields)]` on every struct turns
 /// stray keys into load errors rather than silently ignored config.
@@ -31,7 +33,7 @@ pub struct PluginSection {
     pub name: String,
     /// The plugin's own semver.
     pub version: String,
-    /// Must equal [`OXICLOUD_PLUGIN_ABI`].
+    /// One of [`SUPPORTED_ABIS`].
     pub abi: u32,
     /// Path to the `.wasm`, relative to the manifest.
     pub entrypoint: String,
@@ -59,6 +61,8 @@ pub enum ManifestError {
     UnknownEvent(String),
     #[error("permissions must be empty in ABI v0 (found key '{0}')")]
     PermissionsNotEmpty(String),
+    #[error("event '{0}' needs ABI v1 or later")]
+    EventNeedsNewerAbi(String),
 }
 
 impl ManifestError {
@@ -70,6 +74,7 @@ impl ManifestError {
             ManifestError::NoEvents => "no_events",
             ManifestError::UnknownEvent(_) => "unknown_event",
             ManifestError::PermissionsNotEmpty(_) => "permissions_not_empty",
+            ManifestError::EventNeedsNewerAbi(_) => "event_needs_newer_abi",
         }
     }
 }
@@ -80,7 +85,7 @@ pub fn parse_and_validate(toml_str: &str) -> Result<PluginManifest, ManifestErro
     let manifest: PluginManifest =
         toml::from_str(toml_str).map_err(|e| ManifestError::Parse(e.to_string()))?;
 
-    if manifest.plugin.abi != OXICLOUD_PLUGIN_ABI {
+    if !SUPPORTED_ABIS.contains(&manifest.plugin.abi) {
         return Err(ManifestError::AbiMismatch {
             got: manifest.plugin.abi,
             want: OXICLOUD_PLUGIN_ABI,
@@ -93,6 +98,10 @@ pub fn parse_and_validate(toml_str: &str) -> Result<PluginManifest, ManifestErro
     for event in &manifest.events.subscribe {
         if !KNOWN_EVENTS.contains(&event.as_str()) {
             return Err(ManifestError::UnknownEvent(event.clone()));
+        }
+        // A v0 plugin cannot make the calls this event reports on.
+        if event == EVENT_PLUGIN_CALL_COMPLETED && manifest.plugin.abi < 1 {
+            return Err(ManifestError::EventNeedsNewerAbi(event.clone()));
         }
     }
 

@@ -43,7 +43,8 @@ ARTIFACT="$CRATE/target/wasm32-unknown-unknown/release/oxicloud_plugin_hello.was
 # — verify with `strings … | grep -cE '/Users/|/home/|\.rustup|\.cargo'`,
 # which must print 0.
 #
-#   * `--remap-path-prefix` ×3 — crate dir, cargo registry, rustup sysroot.
+#   * `--remap-path-prefix` ×4 — crate dir, the SDK it depends on, cargo
+#     registry, rustup sysroot.
 #   * `CARGO_INCREMENTAL=0` — incremental artifacts are not bit-reproducible
 #     across cache states.
 #
@@ -53,7 +54,7 @@ ARTIFACT="$CRATE/target/wasm32-unknown-unknown/release/oxicloud_plugin_hello.was
 # changes every byte.
 export CARGO_INCREMENTAL=0
 SYSROOT="$(cd "$CRATE" && rustc --print sysroot)"
-export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD/$CRATE=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/registry --remap-path-prefix=$SYSROOT=/sysroot"
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD/$CRATE=. --remap-path-prefix=$PWD/wasm/enoiko-plugin-sdk=../enoiko-plugin-sdk --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}/registry=/registry --remap-path-prefix=$SYSROOT=/sysroot"
 
 # Needs the wasm32-unknown-unknown target's std. In the devenv this comes from
 # `languages.rust.targets` in devenv.nix; otherwise run
@@ -84,6 +85,7 @@ build sleep      --features sleep
 build net        --features net
 build wrong_abi  --features wrong_abi
 build omit_login --features omit_login
+build calls      --features calls
 
 echo "Built fixtures:"
 ls -la "$OUT"/*.wasm | awk '{print "  " $9 " (" $5 " bytes)"}'

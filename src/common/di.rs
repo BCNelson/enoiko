@@ -1212,6 +1212,7 @@ impl AppServiceFactory {
                 ));
                 let max_concurrent = plugin_config.max_concurrent_invocations;
                 let delivery_retention_days = plugin_config.delivery_retention_days;
+                let call_retention_days = plugin_config.call_retention_days;
 
                 let mut manager =
                     crate::infrastructure::services::plugins::ExtismPluginManager::load_from_dir(
@@ -1222,6 +1223,25 @@ impl AppServiceFactory {
                         crate::infrastructure::services::plugins::worker::supervisor::WorkerExecutor::factory(),
                     );
                 manager.set_delivery_queue(queue.clone());
+                // Host calls (ABI v1). No production actions are registered
+                // yet: they arrive with the deprovisioning work (plan step 6),
+                // and an unregistered action answers `unknown_action`. Builds
+                // with `test_utils` get the `test.*` actions the suites call.
+                #[cfg(feature = "test_utils")]
+                let actions =
+                    crate::infrastructure::services::plugins::host_calls::test_actions::registry();
+                #[cfg(not(feature = "test_utils"))]
+                let actions =
+                    crate::infrastructure::services::plugins::host_calls::ActionRegistry::default();
+                let calls = Arc::new(
+                    crate::infrastructure::services::plugins::host_calls::PluginCallService::new(
+                        maintenance_pool.clone(),
+                        actions,
+                        queue.clone(),
+                    ),
+                );
+                calls.start_recovery();
+                manager.set_call_service(calls.clone());
                 let manager = Arc::new(manager);
                 crate::infrastructure::services::plugins::delivery_runner::DeliveryRunner::new(
                     queue.clone(),
@@ -1250,6 +1270,7 @@ impl AppServiceFactory {
                     6, // hours between sweeps
                 )
                 .with_delivery_retention(queue, delivery_retention_days)
+                .with_call_retention(calls, call_retention_days)
                 .start();
 
                 // Periodic idle-eviction of cached compiled modules: frees the

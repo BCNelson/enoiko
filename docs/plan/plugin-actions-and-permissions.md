@@ -702,8 +702,30 @@ about what is repeated, skipped or resumed.
    comes with step 3.
 2. Async calls: call rows, `call` / `call_status` / `call_wait` /
    `call_cancel`, idempotency keys, `wake_on` / `wake_cancel`,
-   `plugin.call_completed`, and `Subject::Plugin`. Then the SDK's
-   sync-looking wrappers.
+   `plugin.call_completed`. Then the SDK's sync-looking wrappers.
+   **Done**: ABI v1 (`oxicloud:host:v1`; v0 plugins load unchanged, and
+   `plugin.call_completed` needs v1). Each host call is one JSON string in
+   and one out; the worker forwards it to the server mid-invocation
+   (`HostCall` / `HostResult` frames) and decides nothing. The server side,
+   `host_calls.rs`, binds every request to the run's plugin id, so another
+   plugin's call id answers `not_found`. `plugin.calls` holds the rows: the
+   idempotency key is unique per plugin, the same key with a different
+   request is refused, and a key lives as long as its row
+   (`OXICLOUD_PLUGIN_CALL_RETENTION_DAYS`, 30). A call's completion and a
+   `wake_on` both lock the call row, so the `plugin.call_completed`
+   delivery is queued in the completing transaction exactly once.
+   `call_wait` is capped by the run's deadline, and the worker deadline
+   covers the whole run, host calls included. Recovery fails a call whose
+   lease expired as `interrupted` (it may or may not have taken effect) and
+   starts a pending call nobody picked up. The SDK is
+   `wasm/enoiko-plugin-sdk` (`call_sync`, `all`); the `calls` fixture runs
+   the whole script, and the only actions so far are `test.echo`,
+   `test.sleep` and `test.fail` (builds with `test_utils`).
+   **Moved to step 6: `Subject::Plugin`.** `Subject` variants are
+   UUID-keyed and backed by a `CHECK` constraint, while plugin ids are
+   reverse-DNS strings, so the principal needs a schema decision of its
+   own. Nothing before step 6 authorizes a plugin action against a
+   resource, so nothing needs it sooner.
 3. Scheduling: per-plugin priority queue, fuel budget, metrics, rollups,
    and the fuel-starvation and stuck-delivery alerts.
 4. Permissions: manifest, grants, upgrade hold, consent UI.
@@ -770,7 +792,12 @@ about what is repeated, skipped or resumed.
 - **Where does the plugin SDK live?** In the server repo, versioned with the
   ABI it implements, or in the plugins repo, next to its main consumer.
   Either way, an ABI change then spans two repositories and needs
-  coordinated releases.
+  coordinated releases. *For now* it is `wasm/enoiko-plugin-sdk` in the
+  server repo, so the ABI and its SDK change in one commit while v1 is
+  still moving; it moves (or is published) when the plugins repo exists.
+- **Extism, for now.** It meters fuel, which step 3 needs, and the ABI is
+  plain JSON strings, so leaving it later does not change what a plugin
+  sees.
 
 - **The deprovisioning grace period needs a delay.** Suggestion: bring the
   `timer.after` action forward into v1. It is just a call that completes

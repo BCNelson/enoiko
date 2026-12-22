@@ -2,8 +2,9 @@
 //! invocation.
 //!
 //! Isolation is the point: no WASI, no filesystem, no network, a memory cap, and
-//! a wall-clock timeout. The only authority a plugin has is the host `log`
-//! function. Every boundary crossing is wrapped so a trap/timeout/OOM/malformed
+//! a wall-clock timeout. A plugin's authority is the host `log` function and,
+//! from ABI v1, the async host calls, each forwarded to a [`HostBridge`] that
+//! decides. Every boundary crossing is wrapped so a trap/timeout/OOM/malformed
 //! output is captured as an [`InvokeOutcome`] and never propagates to the caller.
 //!
 //! **Compilation is amortized.** A plugin's WASM is compiled once into an
@@ -28,18 +29,100 @@ use extism::{
     Wasm,
 };
 
-use crate::application::ports::plugin_ports::{HOST_NAMESPACE, OXICLOUD_PLUGIN_ABI, PluginOutput};
+use crate::application::ports::plugin_ports::{
+    HOST_NAMESPACE, HOST_NAMESPACE_V1, PluginOutput, SUPPORTED_ABIS,
+};
 use crate::common::config::PluginConfig;
 
+/// Answers a v1 host call: an op name (`call`, `call_wait`, …) and its JSON
+/// request in, a JSON reply out. **Every decision is the bridge's**: the
+/// worker-side bridge only forwards to the server
+/// ([`super::worker`]), and the server-side one checks and executes. A
+/// refusal is a reply of the form `{"error": {"code", "message"}}`.
+pub trait HostBridge: Send + Sync {
+    fn host_call(&self, op: &str, request: &str) -> String;
+}
+
+/// The bridge where none is wired (unit tests of v0 behaviour): every host
+/// call is refused as `unavailable`.
+pub struct NoHost;
+
+impl HostBridge for NoHost {
+    fn host_call(&self, _op: &str, _request: &str) -> String {
+        host_error("unavailable", "host calls are not available here")
+    }
+}
+
+/// A refusal in the host-call reply shape.
+pub fn host_error(code: &str, message: &str) -> String {
+    serde_json::json!({ "error": { "code": code, "message": message } }).to_string()
+}
+
+/// Largest request a plugin may pass to one host call. Checked here, in the
+/// worker, before anything crosses to the server (which checks again).
+pub const MAX_HOST_REQUEST_BYTES: usize = 64 * 1024;
+/// Most host calls one run may make. Stops a plugin spinning on
+/// `call_status` from flooding the server with requests.
+pub const MAX_HOST_CALLS_PER_RUN: u32 = 1000;
+
+/// The v1 host calls, each registered as one import taking and returning a
+/// JSON string.
+pub const HOST_OPS: &[&str] = &[
+    "call",
+    "call_status",
+    "call_wait",
+    "call_cancel",
+    "wake_on",
+    "wake_cancel",
+];
+
 /// Per-invocation host context, handed to one `handle` call via
-/// `call_with_host_context` and read back by the `log` host function. Each
+/// `call_with_host_context` and read back by the host functions. Each
 /// invocation gets its own, so a reused compiled module never mixes two
-/// invocations' log lines. `lines` is an `Arc` the caller retains a clone of, to
-/// read what the plugin emitted after the call returns.
+/// invocations' log lines or bridges. `lines` is an `Arc` the caller retains a
+/// clone of, to read what the plugin emitted after the call returns.
 struct LogSink {
     plugin_id: String,
     invocation_id: String,
     lines: Arc<Mutex<Vec<(String, String)>>>,
+    bridge: Arc<dyn HostBridge>,
+    host_calls: u32,
+}
+
+/// One v1 host call: forward the plugin's JSON request through the run's
+/// [`HostBridge`] and hand its reply back. `user_data` names the op.
+fn oxi_host_op(
+    plugin: &mut CurrentPlugin,
+    inputs: &[Val],
+    outputs: &mut [Val],
+    user_data: UserData<String>,
+) -> Result<(), extism::Error> {
+    let op = user_data
+        .get()?
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let request: String = plugin.memory_get_val(&inputs[0])?;
+    let reply = {
+        let ctx = plugin.host_context::<LogSink>()?;
+        ctx.host_calls += 1;
+        if ctx.host_calls > MAX_HOST_CALLS_PER_RUN {
+            host_error(
+                "limit",
+                &format!("at most {MAX_HOST_CALLS_PER_RUN} host calls per run"),
+            )
+        } else if request.len() > MAX_HOST_REQUEST_BYTES {
+            host_error(
+                "invalid_args",
+                &format!("request over {MAX_HOST_REQUEST_BYTES} bytes"),
+            )
+        } else {
+            ctx.bridge.host_call(&op, &request)
+        }
+    };
+    let handle = plugin.memory_new(&reply)?;
+    outputs[0] = plugin.memory_to_val(handle);
+    Ok(())
 }
 
 /// The entire authority surface: log(level, message) -> (). Observe-only — it
@@ -199,18 +282,33 @@ impl PluginRuntime {
             .with_timeout(Duration::from_millis(cfg.invocation_timeout_ms))
             .disallow_all_hosts(); // no outbound network
         // No allowed_paths -> no filesystem. with_wasi(false) -> no ambient authority.
-        PluginBuilder::new(manifest)
+        let mut builder = PluginBuilder::new(manifest)
             .with_wasi(false)
-            .with_cache_disabled()
-            .with_function_in_namespace(
-                HOST_NAMESPACE,
+            .with_cache_disabled();
+        // `log` in both namespaces; the v1 host calls in v1 only. A v0 module
+        // imports none of the v1 symbols, so offering them changes nothing
+        // for it.
+        for ns in [HOST_NAMESPACE, HOST_NAMESPACE_V1] {
+            builder = builder.with_function_in_namespace(
+                ns,
                 "log",
                 [PTR, PTR],
                 [],
                 UserData::new(()),
                 oxi_log,
-            )
-            .compile()
+            );
+        }
+        for op in HOST_OPS {
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE_V1,
+                *op,
+                [PTR],
+                [PTR],
+                UserData::new(op.to_string()),
+                oxi_host_op,
+            );
+        }
+        builder.compile()
     }
 
     /// Build a fresh instance from the (cached, lazily-compiled) module. Stamps
@@ -266,7 +364,7 @@ impl PluginRuntime {
             Err(o) => return o,
         };
         match plugin.call::<(), u32>("abi_version", ()) {
-            Ok(v) if v == OXICLOUD_PLUGIN_ABI => {}
+            Ok(v) if SUPPORTED_ABIS.contains(&v) => {}
             Ok(v) => return InvokeOutcome::AbiMismatch { got: v },
             Err(e) => return classify_call_error(e),
         }
@@ -278,14 +376,28 @@ impl PluginRuntime {
         InvokeOutcome::Ok
     }
 
-    /// Run one event-handler invocation, fully fault-isolated. `export` is the
-    /// `on_<event>` symbol to call (see `event_export_name`).
+    /// Run one event-handler invocation with no host-call bridge: v1 host
+    /// calls are refused as `unavailable`. See [`Self::invoke_with_host`].
     pub fn invoke(
         &self,
         cfg: &PluginConfig,
         export: &str,
         invocation_id: &str,
         input_json: &str,
+    ) -> InvokeResult {
+        self.invoke_with_host(cfg, export, invocation_id, input_json, Arc::new(NoHost))
+    }
+
+    /// Run one event-handler invocation, fully fault-isolated. `export` is the
+    /// `on_<event>` symbol to call (see `event_export_name`); `host` answers
+    /// the plugin's v1 host calls.
+    pub fn invoke_with_host(
+        &self,
+        cfg: &PluginConfig,
+        export: &str,
+        invocation_id: &str,
+        input_json: &str,
+        host: Arc<dyn HostBridge>,
     ) -> InvokeResult {
         if input_json.len() > cfg.max_input_bytes {
             return InvokeResult {
@@ -312,7 +424,7 @@ impl PluginRuntime {
 
         // Version negotiation at the door (cheap; no recompile).
         match plugin.call::<(), u32>("abi_version", ()) {
-            Ok(v) if v == OXICLOUD_PLUGIN_ABI => {}
+            Ok(v) if SUPPORTED_ABIS.contains(&v) => {}
             Ok(v) => {
                 return InvokeResult {
                     outcome: InvokeOutcome::AbiMismatch { got: v },
@@ -331,6 +443,8 @@ impl PluginRuntime {
             plugin_id: self.plugin_id.clone(),
             invocation_id: invocation_id.to_string(),
             lines: lines.clone(),
+            bridge: host,
+            host_calls: 0,
         };
 
         // The actual call. Traps, timeouts, and OOM all surface here as Err.

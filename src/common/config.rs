@@ -4126,6 +4126,11 @@ pub struct PluginConfig {
     /// view before it is pruned. Default: 7.
     /// Env: `OXICLOUD_PLUGIN_DELIVERY_RETENTION_DAYS`.
     pub delivery_retention_days: u32,
+    /// Days a finished host call is kept. Its idempotency key lives exactly as
+    /// long: a key re-used after its call is pruned makes a NEW call, so this
+    /// must outlast any retry a plugin could still make. Default: 30.
+    /// Env: `OXICLOUD_PLUGIN_CALL_RETENTION_DAYS`.
+    pub call_retention_days: u32,
     /// Most idle worker processes kept per plugin. Concurrent invocations of
     /// one plugin beyond this start extra workers that exit when done.
     /// Default: 2. Env: `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN`.
@@ -4162,6 +4167,7 @@ impl Default for PluginConfig {
             max_bundle_decompressed_bytes: 64 * 1024 * 1024,
             max_attempts: 5,
             delivery_retention_days: 7,
+            call_retention_days: 30,
             workers_per_plugin: 2,
             allow_partial_sandbox: false,
             worker_exe: None,
@@ -5711,6 +5717,12 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.plugins.delivery_retention_days = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_PLUGIN_CALL_RETENTION_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            // Never 0: a key must outlive the delivery retries that reuse it.
+            config.plugins.call_retention_days = val.max(1);
         }
         if let Ok(v) = env::var("OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN").map(|v| v.parse::<usize>())
             && let Ok(val) = v

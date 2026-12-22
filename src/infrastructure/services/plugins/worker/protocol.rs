@@ -21,7 +21,7 @@ use super::sandbox::SandboxReport;
 /// Bumped on any incompatible change. The worker announces it in
 /// [`FromWorker::Ready`] and the server refuses a mismatch, which can only
 /// happen if the binary on disk is swapped mid-spawn.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Cap on a frame sent BY the worker. Holds an outcome plus capped log lines
 /// (see [`MAX_LOG_LINES`] / [`MAX_LOG_LINE_BYTES`]), with room to spare.
@@ -55,12 +55,16 @@ pub enum ToWorker {
         required_exports: Vec<String>,
         limits: WorkerLimits,
     },
-    /// Run one event handler, answered by [`FromWorker::Invoked`].
+    /// Run one event handler, answered by [`FromWorker::Invoked`] — after
+    /// any number of [`FromWorker::HostCall`] / [`ToWorker::HostResult`]
+    /// exchanges while it runs.
     Invoke {
         export: String,
         invocation_id: String,
         input_json: String,
     },
+    /// The server's reply to the worker's last [`FromWorker::HostCall`].
+    HostResult { reply: String },
     /// Exit cleanly.
     Shutdown,
 }
@@ -97,6 +101,9 @@ pub enum FromWorker {
         outcome: InvokeOutcome,
         logs: Vec<(String, String)>,
     },
+    /// The running plugin made a v1 host call. The worker blocks until the
+    /// server's [`ToWorker::HostResult`]: the worker decides nothing.
+    HostCall { op: String, request: String },
 }
 
 /// Why a frame could not be read.
