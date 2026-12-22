@@ -130,7 +130,14 @@ cover, and merges appear to run newest-first and stop at the first red PR — so
 merged upstream since 13 December.
 
 `area` is a FIRST-PASS READ OF THE TITLE, not a judgement — correct it when you
-triage the row. A `merged` row keeps its upstream ref even when the PR is still
+triage the row.
+
+The `enoiko` column holds a COMMIT where the pick was one commit, and the
+Enoiko PR where it was several. #966 landed as five, and naming one of them
+would be arbitrary; the PR is the thing that identifies the whole change. Read
+the value back from `origin/main` after the merge rather than copying it from
+the branch — the merge queue rebases, so the SHA that was reviewed is not the
+SHA that exists. A `merged` row keeps its upstream ref even when the PR is still
 open there: without it, the next person reading that PR cannot tell it has
 already landed.
 
@@ -168,8 +175,8 @@ already landed.
 | — | duydl | other | — | `merged` | `ca0ac03f` | Document admin-group role mapping on returning SSO sign-in |
 | — | duydl | other | — | `merged` | `e863299e` | Synchronize returning OIDC administrator groups |
 | [#1004](https://github.com/AtalayaLabs/oxicloud/pull/1004) | Pldnwlf | feature | +718 | `triage` | — | feat(oidc): restrict login to allowed groups, configurable groups claim |
-| [#975](https://github.com/AtalayaLabs/oxicloud/pull/975) | alan7000 | feature | +2318 | `triage` | — | feat(wopi): support view-only fallback and convert-and-edit workflow via PutRelativeFile |
-| [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | alan7000 | feature | +15381 | `triage` | — | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate |
+| [#975](https://github.com/AtalayaLabs/oxicloud/pull/975) | alan7000 | feature | +2318 | `pending` | [Enoiko#93](https://github.com/Enoiko/enoiko/pull/93) | feat(wopi): support view-only fallback and convert-and-edit workflow via PutRelativeFile |
+| [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | alan7000 | feature | +15381 | `merged` | [Enoiko#92](https://github.com/Enoiko/enoiko/pull/92) | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate — landed as 5 commits, so the PR is named rather than one of them |
 | [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | Pldnwlf | feature | +390 | `merged` | `4bf949ac` | feat(config): support Docker-secrets *_FILE env vars — landed via [Enoiko#87](https://github.com/Enoiko/enoiko/pull/87); `docs/config/env.md` documents it |
 | [#884](https://github.com/AtalayaLabs/oxicloud/pull/884) | wesleyhawes | feature | +477 | `triage` | — | feat(metrics): expose bounded HTTP request latency histograms |
 | [#791](https://github.com/AtalayaLabs/oxicloud/pull/791) | vitstradal | feature | +14006 | `triage` | — | feat: links — shares in the recipient's tree |
