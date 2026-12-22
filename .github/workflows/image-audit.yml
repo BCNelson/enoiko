@@ -215,7 +215,13 @@ jobs:
       # human, instead of burning a two-architecture build every night forever.
       - name: Is a publish already running?
         id: busy
-        if: steps.opened.outcome == 'success'
+        # `failure()` is REQUIRED, not redundant. A step's `if` carries an
+        # implicit `success()` unless it names a status function, and this job
+        # is already failed — the scan found something, which is the only way
+        # `opened` can have run at all. Without it the condition can never be
+        # true and the rebuild is dead code: issue #95 (glib CVE-2026-58016)
+        # filed correctly and nothing was dispatched.
+        if: failure() && steps.opened.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -231,7 +237,9 @@ jobs:
           exit 0
 
       - name: Rebuild and republish the current release
-        if: steps.opened.outcome == 'success' && steps.busy.outputs.count == '0'
+        if: |
+          failure() && steps.opened.outcome == 'success' &&
+          steps.busy.outputs.count == '0'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
