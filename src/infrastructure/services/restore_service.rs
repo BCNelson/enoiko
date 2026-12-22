@@ -1019,7 +1019,7 @@ mod integration_tests {
 
         let report = report.expect("restore must succeed");
         assert_eq!(report.target_database, target);
-        assert_eq!(report.bundle_head, "20261215120000");
+        assert_eq!(report.bundle_head, "20261222120000");
     }
 
     /// Pre-flight refuses before creating anything. The database must not
