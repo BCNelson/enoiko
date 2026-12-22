@@ -117,12 +117,22 @@ impl DeliveryRunner {
             for i in 0..ids.len() {
                 let id = &ids[(cursor + i) % ids.len()];
                 let now = Instant::now();
-                let short = {
+                let (short, at_cap) = {
                     let mut st = self.monitor.lock();
-                    let b = st.bucket(id, cfg.fuel_capacity, cfg.fuel_refill_per_s, now);
-                    let wait = b.time_until(cfg.run_fuel, now);
-                    (!wait.is_zero()).then_some(wait)
+                    let l = st.limits_of(id, &cfg);
+                    let at_cap = st.running(id) >= l.max_concurrent.max(1);
+                    let wait = st.bucket_for(id, &cfg, now).time_until(l.run_fuel, now);
+                    ((!wait.is_zero()).then_some(wait), at_cap)
                 };
+                if at_cap {
+                    // Its own `max_concurrent` is reached: held back by
+                    // concurrency, which more fuel would not fix.
+                    let ready = self.queue.has_ready(id).await.unwrap_or(false);
+                    let mut st = self.monitor.lock();
+                    let why = ready.then_some(Blocked::Concurrency);
+                    st.set_blocked(id, why, now);
+                    continue;
+                }
                 if let Some(wait) = short {
                     // Held back by fuel only if it has something ready.
                     let ready = self.queue.has_ready(id).await.unwrap_or(false);
@@ -140,8 +150,9 @@ impl DeliveryRunner {
                         let now = Instant::now();
                         let mut st = self.monitor.lock();
                         st.set_blocked(id, None, now);
-                        st.bucket(id, cfg.fuel_capacity, cfg.fuel_refill_per_s, now)
-                            .try_reserve(cfg.run_fuel, now);
+                        let reserved = st.limits_of(id, &cfg).run_fuel;
+                        st.bucket_for(id, &cfg, now).try_reserve(reserved, now);
+                        st.begin_run(id);
                         let wait = (chrono::Utc::now() - d.ready_at)
                             .to_std()
                             .unwrap_or_default();
@@ -149,7 +160,7 @@ impl DeliveryRunner {
                         metrics::histogram!("oxicloud_plugin_queue_wait_seconds", "plugin" => id.clone())
                             .record(wait.as_secs_f64());
                         cursor = (cursor + i + 1) % ids.len();
-                        claimed = Some(d);
+                        claimed = Some((d, reserved));
                         break;
                     }
                     Ok(None) => {
@@ -167,13 +178,13 @@ impl DeliveryRunner {
             }
 
             match claimed {
-                Some(delivery) => {
+                Some((delivery, reserved)) => {
                     let queue = self.queue.clone();
                     let manager = self.manager.clone();
                     let monitor = self.monitor.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        run_one(&queue, &manager, &monitor, delivery).await;
+                        run_one(&queue, &manager, &monitor, delivery, reserved).await;
                     });
                 }
                 None => {
@@ -207,12 +218,15 @@ impl DeliveryRunner {
     }
 }
 
-/// Run one claimed delivery and record its outcome.
+/// Run one claimed delivery and record its outcome. `reserved` is the fuel
+/// taken from the bucket at the claim: exactly that is settled at the end,
+/// even if the plugin's limits changed meanwhile.
 async fn run_one(
     queue: &PgDeliveryQueue,
     manager: &Arc<ExtismPluginManager>,
     monitor: &Arc<PluginMonitor>,
     d: ClaimedDelivery,
+    reserved: u64,
 ) {
     let started = Instant::now();
     let mgr = manager.clone();
@@ -234,16 +248,13 @@ async fn run_one(
         Ok(None) => {
             // Disabled or removed since the claim: give it back uncounted,
             // and its fuel with it.
-            let cfg = monitor.config();
-            monitor
-                .lock()
-                .bucket(
-                    &d.plugin_id,
-                    cfg.fuel_capacity,
-                    cfg.fuel_refill_per_s,
-                    Instant::now(),
-                )
-                .refund(cfg.run_fuel, Instant::now());
+            {
+                let cfg = monitor.config();
+                let now = Instant::now();
+                let mut st = monitor.lock();
+                st.bucket_for(&d.plugin_id, cfg, now).refund(reserved, now);
+                st.end_run(&d.plugin_id);
+            }
             if let Err(e) = queue.release(&d).await {
                 tracing::warn!(target: "oxicloud::plugins", error = %e, "plugin delivery release failed");
             }
@@ -268,11 +279,12 @@ async fn run_one(
     // Refund what the run did not use, and count it.
     {
         let cfg = monitor.config();
-        let used = result.fuel_used.min(cfg.run_fuel);
+        let used = result.fuel_used.min(reserved);
         let now = Instant::now();
         let mut st = monitor.lock();
-        st.bucket(&d.plugin_id, cfg.fuel_capacity, cfg.fuel_refill_per_s, now)
-            .refund(cfg.run_fuel - used, now);
+        st.bucket_for(&d.plugin_id, cfg, now)
+            .refund(reserved - used, now);
+        st.end_run(&d.plugin_id);
         let stats = st.stats(&d.plugin_id);
         stats.runs += 1;
         stats.fuel_used += used;

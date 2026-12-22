@@ -1253,8 +1253,8 @@ impl AppServiceFactory {
                 calls.start_recovery();
                 manager.set_call_service(calls.clone());
                 manager.set_monitor(monitor.clone());
-                manager.set_grant_store(Arc::new(
-                    crate::infrastructure::services::plugins::grants::PgGrantStore::new(
+                manager.set_decision_store(Arc::new(
+                    crate::infrastructure::services::plugins::decisions::PgDecisionStore::new(
                         maintenance_pool.clone(),
                     ),
                 ));

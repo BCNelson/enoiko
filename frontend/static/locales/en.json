@@ -1978,7 +1978,9 @@
       "table": "Show as table",
       "title": "Queue",
       "wait_p95": "Wait p95 (ms)",
-      "waiting": "Waiting"
+      "waiting": "Waiting",
+      "apply": "Set refill to {{rate}}/s",
+      "apply_partial": "Set {{rate}}/s (the maximum, a partial fix)"
     },
     "plugin_perms": {
       "approve": "Approve and upgrade",
@@ -1999,7 +2001,42 @@
     },
     "plugins_needs_permissions": "Needs permissions",
     "plugins_upgrade_waiting": "Upgrade waiting",
-    "plugins_upgrade_held": "{{name}} {{version}} asks for new permissions and is waiting for your approval."
+    "plugins_upgrade_held": "{{name}} {{version}} asks for new permissions and is waiting for your approval.",
+    "plugin_limits": {
+      "title": "Limits",
+      "memory_pages": "Memory",
+      "run_fuel": "Fuel per run",
+      "run_timeout_ms": "Run time",
+      "action_timeout_ms": "Action time",
+      "fuel_refill_per_s": "Fuel refill",
+      "fuel_capacity": "Fuel reserve",
+      "max_concurrent": "Runs at once",
+      "max_inflight": "Calls in flight",
+      "from_override": "your override",
+      "from_recommended": "author’s recommendation",
+      "from_default": "instance default",
+      "capped": "Asked for {{asked}}, but the instance maximum is {{ceiling}}. Runs get less than the plugin needs; raise {{setting}} to fix it.",
+      "below": "Below the author’s recommendation of {{recommended}}.",
+      "default": "Default",
+      "recommended": "Recommended",
+      "ceiling": "Maximum",
+      "override_for": "Override for {{name}}",
+      "no_override": "no override",
+      "reset": "Reset",
+      "save": "Save limits",
+      "invalid": "A limit is a whole number of at least 1, or empty."
+    },
+    "plugin_settings": {
+      "title": "Settings",
+      "default_is": "default: {{value}}",
+      "user_id": "user id",
+      "group_id": "group id",
+      "use_default": "Default ({{value}})",
+      "unset": "Not set",
+      "stale": "The saved value no longer fits this field after an upgrade; the default is used until you set a new one.",
+      "save": "Save settings",
+      "invalid": "A field holds a value it cannot take."
+    }
   },
   "profile": {
     "page_title": "Profile",

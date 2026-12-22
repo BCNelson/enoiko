@@ -66,8 +66,17 @@ impl WorkerExecutor {
         Arc::new(|id, wasm, cfg| Arc::new(WorkerExecutor::new(id, wasm, cfg)))
     }
 
-    fn take_idle(&self) -> Option<Worker> {
-        self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop()
+    /// An idle worker loaded with exactly `limits`. One loaded with other
+    /// limits (an admin changed them since) is dropped, which kills it, so
+    /// a new limit applies from the next run.
+    fn take_idle(&self, limits: &WorkerLimits) -> Option<Worker> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(w) = idle.pop() {
+            if &w.limits == limits {
+                return Some(w);
+            }
+        }
+        None
     }
 
     fn put_idle(&self, worker: Worker, cfg: &PluginConfig) {
@@ -82,12 +91,8 @@ impl WorkerExecutor {
     fn start(&self, cfg: &PluginConfig, required: &[String]) -> Result<Worker, InvokeOutcome> {
         let mut worker = Worker::spawn(&self.exe, &self.plugin_id)?;
         worker.await_ready(cfg, &self.plugin_id)?;
-        let limits = WorkerLimits {
-            invocation_timeout_ms: cfg.invocation_timeout_ms,
-            max_memory_pages: cfg.max_memory_pages,
-            max_input_bytes: cfg.max_input_bytes,
-            run_fuel: cfg.run_fuel,
-        };
+        let limits = worker_limits(cfg);
+        worker.limits = limits.clone();
         let load = ToWorker::load(&self.plugin_id, &self.wasm, required, limits);
         match worker.request(&load, LOAD_DEADLINE)? {
             FromWorker::Loaded {
@@ -131,7 +136,7 @@ impl PluginExecutor for WorkerExecutor {
                 max: cfg.max_input_bytes,
             });
         }
-        let mut worker = match self.take_idle() {
+        let mut worker = match self.take_idle(&worker_limits(cfg)) {
             Some(w) => w,
             None => {
                 let required = self
@@ -239,6 +244,18 @@ struct Worker {
     stream: UnixStream,
     plugin_id: String,
     last_used: Instant,
+    /// What it was loaded with; fixed for its life.
+    limits: WorkerLimits,
+}
+
+/// The limits a worker started for `cfg` is loaded with.
+fn worker_limits(cfg: &PluginConfig) -> WorkerLimits {
+    WorkerLimits {
+        invocation_timeout_ms: cfg.invocation_timeout_ms,
+        max_memory_pages: cfg.max_memory_pages,
+        max_input_bytes: cfg.max_input_bytes,
+        run_fuel: cfg.run_fuel,
+    }
 }
 
 impl Worker {
@@ -272,6 +289,14 @@ impl Worker {
             stream: ours,
             plugin_id: plugin_id.to_string(),
             last_used: Instant::now(),
+            // Set by `WorkerExecutor::start` when it loads the plugin; a
+            // worker never reaches the idle pool before that.
+            limits: WorkerLimits {
+                invocation_timeout_ms: 0,
+                max_memory_pages: 0,
+                max_input_bytes: 0,
+                run_fuel: 0,
+            },
         })
     }
 

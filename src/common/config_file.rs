@@ -200,6 +200,9 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("storage", "OXICLOUD_STORAGE_RETRY_INITIAL_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_BACKOFF_MS"),
     ("storage", "OXICLOUD_STORAGE_RETRY_MAX_RETRIES"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_METADATA_MS"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_OPEN_MS"),
+    ("storage", "OXICLOUD_STORAGE_TIMEOUT_WRITE_MS"),
     ("storage", "OXICLOUD_STORAGE_USAGE_RECONCILE_SECS"),
     ("storage", "OXICLOUD_SYNC_LOG_MAX_ROWS_PER_COLLECTION"),
     ("storage", "OXICLOUD_SYNC_LOG_RETENTION_DAYS"),
@@ -252,19 +255,38 @@ pub const KNOWN: &[(&str, &str)] = &[
     ("features", "OXICLOUD_FILE_TOUCHES_RETENTION_DAYS"),
     ("features", "OXICLOUD_NOTIFICATIONS_RETENTION_DAYS"),
     ("features", "OXICLOUD_NOTIFY_INTERNAL_USERS_ON_SHARE"),
+    ("features", "OXICLOUD_PLUGINS_ALLOW_PARTIAL_SANDBOX"),
     ("features", "OXICLOUD_PLUGINS_DIR"),
+    ("features", "OXICLOUD_PLUGIN_ACTION_TIMEOUT_MS"),
     ("features", "OXICLOUD_PLUGIN_CACHE_IDLE_TTL_SECS"),
+    ("features", "OXICLOUD_PLUGIN_CALL_RETENTION_DAYS"),
+    ("features", "OXICLOUD_PLUGIN_DELIVERY_RETENTION_DAYS"),
+    ("features", "OXICLOUD_PLUGIN_FUEL_CAPACITY"),
+    ("features", "OXICLOUD_PLUGIN_FUEL_REFILL_MAX_PER_S"),
+    ("features", "OXICLOUD_PLUGIN_FUEL_REFILL_PER_S"),
+    ("features", "OXICLOUD_PLUGIN_LIMIT_MAX_ACTION_TIMEOUT_MS"),
+    ("features", "OXICLOUD_PLUGIN_LIMIT_MAX_FUEL_CAPACITY"),
+    ("features", "OXICLOUD_PLUGIN_LIMIT_MAX_INFLIGHT"),
+    ("features", "OXICLOUD_PLUGIN_LIMIT_MAX_MEMORY_PAGES"),
+    ("features", "OXICLOUD_PLUGIN_LIMIT_MAX_RUN_FUEL"),
+    ("features", "OXICLOUD_PLUGIN_LIMIT_MAX_RUN_TIMEOUT_MS"),
     ("features", "OXICLOUD_PLUGIN_LOG_DIR"),
     ("features", "OXICLOUD_PLUGIN_LOG_MAX_FILE_BYTES"),
     ("features", "OXICLOUD_PLUGIN_LOG_MAX_SEGMENTS"),
     ("features", "OXICLOUD_PLUGIN_LOG_QUEUE_CAPACITY"),
     ("features", "OXICLOUD_PLUGIN_LOG_RETENTION_DAYS"),
     ("features", "OXICLOUD_PLUGIN_LOG_TOTAL_MAX_BYTES"),
+    ("features", "OXICLOUD_PLUGIN_MAX_ATTEMPTS"),
     ("features", "OXICLOUD_PLUGIN_MAX_BUNDLE_DECOMPRESSED_BYTES"),
+    ("features", "OXICLOUD_PLUGIN_MAX_CONCURRENT"),
     ("features", "OXICLOUD_PLUGIN_MAX_CONCURRENT_INVOCATIONS"),
+    ("features", "OXICLOUD_PLUGIN_MAX_INFLIGHT"),
     ("features", "OXICLOUD_PLUGIN_MAX_INPUT_BYTES"),
     ("features", "OXICLOUD_PLUGIN_MAX_MEMORY_PAGES"),
+    ("features", "OXICLOUD_PLUGIN_RUN_FUEL"),
     ("features", "OXICLOUD_PLUGIN_TIMEOUT_MS"),
+    ("features", "OXICLOUD_PLUGIN_UPGRADE_MODE"),
+    ("features", "OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN"),
     ("features", "OXICLOUD_SEARCH_CACHE_MAX_BYTES"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_CONCURRENCY"),
     ("features", "OXICLOUD_VIDEO_THUMBNAIL_MAX_MB"),
@@ -672,6 +694,32 @@ mod tests {
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
             &mut found,
         );
+        // `config.rs` also reads names through lists and helpers
+        // (`for (name, slot) in [("OXICLOUD_…", …)]`, `env_u64("OXICLOUD_…")`),
+        // which the `env::var` scan cannot see: 22 knobs, the plugin fuel
+        // and limit settings among them, went unlisted that way. Every
+        // quoted name in the loader is a variable it reads, except in the
+        // lines tests use to set one up.
+        let loader = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/common/config.rs"),
+        )
+        .expect("readable config.rs");
+        for line in loader.lines() {
+            if line.contains("set_var") || line.contains("remove_var") {
+                continue;
+            }
+            for (i, _) in line.match_indices("\"OXICLOUD_") {
+                let rest = &line[i + 1..];
+                let Some(end) = rest.find('"') else { continue };
+                let name = &rest[..end];
+                if name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                {
+                    found.push(name.to_string());
+                }
+            }
+        }
         found.sort();
         found.dedup();
         assert!(found.len() > 100, "the scan found suspiciously little");

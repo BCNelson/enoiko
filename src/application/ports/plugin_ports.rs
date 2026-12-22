@@ -163,6 +163,24 @@ pub trait PluginManagementPort: Send + Sync + 'static {
         caller_id: uuid::Uuid,
     ) -> Result<PluginInfo, PluginMgmtError>;
 
+    /// Set (`Some`) or clear (`None`: back to the author's recommendation or
+    /// the instance default) limit overrides. Keys not named are unchanged.
+    async fn set_limits(
+        &self,
+        id: &str,
+        overrides: std::collections::BTreeMap<String, Option<u64>>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError>;
+
+    /// Set (a value) or clear (`null`: back to the default) settings. Keys
+    /// not named are unchanged; every value is checked against the schema.
+    async fn set_settings(
+        &self,
+        id: &str,
+        values: serde_json::Map<String, serde_json::Value>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError>;
+
     /// Set or clear (`None`: use the instance default) what an upgrade that
     /// declares a new permission does.
     async fn set_upgrade_mode(
@@ -437,6 +455,49 @@ pub struct PluginInfo {
     pub upgrade_mode_override: Option<UpgradeMode>,
     /// The mode in force: the override, else the instance default.
     pub upgrade_mode: UpgradeMode,
+    /// Every limit with its sources and ceiling.
+    pub limits: Vec<LimitInfo>,
+    /// The manifest's settings with their current values.
+    pub settings: Vec<SettingInfo>,
+}
+
+/// One limit: where its value comes from, and whether the ceiling cut it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitInfo {
+    pub key: String,
+    pub default: u64,
+    /// The author's, from the manifest's `[limits]`.
+    pub recommended: Option<u64>,
+    /// The admin's.
+    pub override_value: Option<u64>,
+    pub ceiling: u64,
+    /// What runs use.
+    pub effective: u64,
+    /// The value asked for was above the ceiling.
+    pub capped: bool,
+    /// The setting that raises the ceiling.
+    pub ceiling_setting: String,
+    /// An override below the author's (since raised) recommendation.
+    pub below_recommendation: bool,
+}
+
+/// One `[settings]` field and its current value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingInfo {
+    pub key: String,
+    /// `string` | `integer` | `boolean` | `choice` | `user` | `group`.
+    pub kind: String,
+    pub label: String,
+    /// `choice` only.
+    pub options: Vec<String>,
+    pub default: Option<serde_json::Value>,
+    /// What the plugin reads: the stored value, else the default, else null.
+    pub value: serde_json::Value,
+    /// The admin has set it.
+    pub is_set: bool,
+    /// A stored value the current schema no longer accepts (an upgrade
+    /// changed the field); the default is used instead.
+    pub stored_invalid: bool,
 }
 
 /// One declared permission and the admin's decision on it.
@@ -531,6 +592,8 @@ pub enum PluginMgmtError {
     Io(String),
     /// Approve or reject with no upgrade waiting.
     NothingHeld,
+    /// A limit or setting value the schema refuses; the message says why.
+    Invalid(String),
 }
 
 impl PluginMgmtError {
@@ -542,6 +605,7 @@ impl PluginMgmtError {
             PluginMgmtError::Rejected(r) => r,
             PluginMgmtError::Io(_) => "io_error",
             PluginMgmtError::NothingHeld => "nothing_held",
+            PluginMgmtError::Invalid(_) => "invalid_value",
         }
     }
 }

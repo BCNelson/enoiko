@@ -74,6 +74,7 @@ pub const HOST_OPS: &[&str] = &[
     "call_cancel",
     "wake_on",
     "wake_cancel",
+    "settings",
 ];
 
 /// Per-invocation host context, handed to one `handle` call via

@@ -152,10 +152,9 @@ impl PluginMonitor {
         for (id, n) in inflight {
             metrics::gauge!("oxicloud_plugin_calls_inflight", "plugin" => id).set(n as f64);
         }
-        let (cap, refill) = (self.config.fuel_capacity, self.config.fuel_refill_per_s);
         let ids: Vec<String> = st.buckets.keys().cloned().collect();
         for id in ids {
-            let level = st.bucket(&id, cap, refill, now).level(now);
+            let level = st.bucket_for(&id, &self.config, now).level(now);
             metrics::gauge!("oxicloud_plugin_fuel_level", "plugin" => id).set(level as f64);
         }
         Ok(())
@@ -289,7 +288,9 @@ impl PluginMonitor {
         suggestion: Option<FuelSuggestion>,
         ratio: f64,
     ) -> Result<(), sqlx::Error> {
-        let current = self.config.fuel_refill_per_s;
+        // The plugin's own rate (its override or recommendation), not the
+        // instance default: "capped" is about where THIS plugin stands.
+        let current = self.lock().refill_of(plugin_id, &self.config);
         let detail = json!({
             "fuel_blocked_ratio": (ratio * 100.0).round() / 100.0,
             "current_refill_per_s": current,
@@ -521,14 +522,8 @@ impl PluginMonitor {
             .unwrap_or_default();
         let now = Instant::now();
         let mut st = self.lock();
-        let level = st
-            .bucket(
-                plugin_id,
-                self.config.fuel_capacity,
-                self.config.fuel_refill_per_s,
-                now,
-            )
-            .level(now);
+        let limits = st.limits_of(plugin_id, &self.config);
+        let level = st.bucket_for(plugin_id, &self.config, now).level(now);
         Ok(QueueStatus {
             depth: b.depth,
             bytes: b.bytes,
@@ -536,9 +531,9 @@ impl PluginMonitor {
             stuck: b.stuck,
             oldest_ready_wait_s: b.oldest_ready_wait_s,
             fuel_level: level,
-            run_fuel: self.config.run_fuel,
-            fuel_capacity: self.config.fuel_capacity,
-            fuel_refill_per_s: self.config.fuel_refill_per_s,
+            run_fuel: limits.run_fuel,
+            fuel_capacity: limits.capacity,
+            fuel_refill_per_s: limits.refill_per_s,
             fuel_refill_max_per_s: self.config.fuel_refill_max_per_s,
             blocked: st.blocked_on(plugin_id).map(|b| b.as_str().to_string()),
         })

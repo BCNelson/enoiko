@@ -5,7 +5,8 @@
 	 * and cancel.
 	 *
 	 * docs/plan/plugin-actions-and-permissions.md § Admin UI, § Queue metrics
-	 * and fuel alerts. A fuel alert's suggestion is shown, never applied, and
+	 * and fuel alerts. A fuel alert's suggestion is applied only by the admin's
+	 * click (as a refill override), labelled a partial fix when capped, and
 	 * when the ideal rate is above the instance ceiling it says so with both
 	 * numbers (`fuelAdvice`).
 	 *
@@ -24,7 +25,9 @@
 		listPluginAlerts,
 		listPluginDeliveries,
 		retryPluginDelivery,
+		setPluginLimits,
 		type PluginAlert,
+		type PluginInfo,
 		type PluginDelivery,
 		type PluginDeliveryState,
 		type PluginQueueRollup,
@@ -33,8 +36,10 @@
 
 	interface Props {
 		pluginId: string;
+		/** Called with the server's view after a suggestion is applied. */
+		onchange?: (info: PluginInfo) => void;
 	}
-	let { pluginId }: Props = $props();
+	let { pluginId, onchange }: Props = $props();
 
 	let status = $state<PluginQueueStatus | null>(null);
 	let alerts = $state<PluginAlert[]>([]);
@@ -52,6 +57,21 @@
 		'done',
 		'cancelled'
 	];
+
+	/** Set the refill override the alert suggests (capped at the ceiling). */
+	async function applySuggested(suggested: number) {
+		busy = 'apply-fuel';
+		error = null;
+		try {
+			const info = await setPluginLimits(pluginId, { fuel_refill_per_s: suggested });
+			onchange?.(info);
+			await load();
+		} catch (e) {
+			error = errorMessage(e);
+		} finally {
+			busy = null;
+		}
+	}
 
 	async function load() {
 		error = null;
@@ -244,6 +264,24 @@
 								)}
 							</p>
 						{/if}
+						<button
+							class="btn btn-secondary btn-sm"
+							data-testid="plugin-alert-fuel-apply"
+							disabled={busy !== null}
+							onclick={() => applySuggested(advice.suggested)}
+						>
+							{advice.partial
+								? t(
+										'admin.plugin_queue.apply_partial',
+										{ rate: formatFuel(advice.suggested) },
+										`Set ${formatFuel(advice.suggested)}/s (the maximum, a partial fix)`
+									)
+								: t(
+										'admin.plugin_queue.apply',
+										{ rate: formatFuel(advice.suggested) },
+										`Set refill to ${formatFuel(advice.suggested)}/s`
+									)}
+						</button>
 					{:else}
 						<p>{t('admin.plugin_queue.alert_fuel_nodata', 'Its queue waits for fuel.')}</p>
 					{/if}

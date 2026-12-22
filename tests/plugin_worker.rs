@@ -530,3 +530,40 @@ fn fuel_crosses_the_worker_boundary() {
     let r = ex.invoke(&cfg, "on_file_uploaded", "inv", &upload_input(), no_host());
     assert_eq!(r.outcome, InvokeOutcome::FuelExhausted);
 }
+
+#[test]
+fn a_warm_worker_loaded_with_other_limits_is_not_reused() {
+    // Step 5: limits are per plugin and an admin can change them while a
+    // worker is warm. A worker applies its limits when it LOADS the plugin,
+    // so reusing a warm one would keep the old limits until it was evicted.
+    // Here the warm worker allows 10 s; the next run asks for 300 ms and
+    // must time out at 300 ms, not run on under the old limit.
+    let roomy = PluginConfig {
+        run_fuel: u64::MAX / 2,
+        invocation_timeout_ms: 10_000,
+        ..cfg()
+    };
+    let ex = WorkerExecutor::new("com.example.test", fixture("sleep.wasm"), &roomy);
+    assert_eq!(
+        ex.check_loadable(&roomy, &upload_export()),
+        InvokeOutcome::Ok
+    );
+    let tight = PluginConfig {
+        invocation_timeout_ms: 300,
+        ..roomy.clone()
+    };
+    let start = Instant::now();
+    let r = ex.invoke(
+        &tight,
+        "on_file_uploaded",
+        "inv",
+        &upload_input(),
+        no_host(),
+    );
+    assert_eq!(r.outcome, InvokeOutcome::Timeout);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "ran under the warm worker's old limit: {:?}",
+        start.elapsed()
+    );
+}

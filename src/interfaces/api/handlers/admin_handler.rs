@@ -12,7 +12,7 @@ use crate::application::dtos::grant_dto::{GrantDto, RoleDto, SubjectDto, Subject
 use crate::application::dtos::plugin_dto::{
     ApprovePluginUpgradeDto, PluginDeliveryDto, PluginDeliveryQueryDto, PluginInfoDto,
     PluginLogEntryDto, PluginLogPageDto, PluginLogQueryDto, PluginRetentionDto, SetEnabledDto,
-    SetPluginPermissionDto, SetPluginUpgradeModeDto,
+    SetPluginLimitsDto, SetPluginPermissionDto, SetPluginSettingsDto, SetPluginUpgradeModeDto,
 };
 use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::settings_dto::{
@@ -198,6 +198,8 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
         )
         .route("/plugins/{id}/upgrade/reject", post(reject_plugin_upgrade))
         .route("/plugins/{id}/upgrade-mode", put(set_plugin_upgrade_mode))
+        .route("/plugins/{id}/limits", put(set_plugin_limits))
+        .route("/plugins/{id}/settings", put(set_plugin_settings))
         // Plugin logs + per-plugin retention
         .route("/plugins/{id}/logs", get(get_plugin_logs))
         .route("/plugins/{id}/logs", delete(clear_plugin_logs))
@@ -2756,6 +2758,9 @@ fn map_mgmt_err(err: &PluginMgmtError) -> AppError {
             AppError::internal_error(format!("Plugin operation failed: {msg}"))
         }
         PluginMgmtError::NothingHeld => AppError::conflict("No upgrade is waiting for approval"),
+        PluginMgmtError::Invalid(why) => {
+            AppError::new(StatusCode::BAD_REQUEST, why.clone(), "InvalidValue")
+        }
     }
 }
 
@@ -2960,6 +2965,38 @@ pub async fn set_plugin_upgrade_mode(
     let mgmt = plugin_mgmt(&state)?;
     let info = mgmt
         .set_upgrade_mode(&id, dto.mode, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// PUT /api/admin/plugins/{id}/limits — override limits (`null` drops one).
+/// A value above the instance ceiling is accepted and reported as capped.
+pub async fn set_plugin_limits(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<SetPluginLimitsDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_limits(&id, dto.limits, auth_user.id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(PluginInfoDto::from(info)))
+}
+
+/// PUT /api/admin/plugins/{id}/settings — set settings values, checked
+/// against the plugin's schema (`null` returns a field to its default).
+pub async fn set_plugin_settings(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path(id): Path<String>,
+    Json(dto): Json<SetPluginSettingsDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let info = mgmt
+        .set_settings(&id, dto.settings, auth_user.id)
         .await
         .map_err(|e| map_mgmt_err(&e))?;
     Ok(Json(PluginInfoDto::from(info)))

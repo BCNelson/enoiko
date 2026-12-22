@@ -420,6 +420,49 @@ fn a_v0_manifest_still_may_not_declare_permissions() {
 }
 
 #[test]
+fn a_v1_manifest_recommends_limits_and_declares_settings() {
+    let toml = format!(
+        "{}\n[limits]\nrun_fuel = 5000\n\n[settings]\nwho = {{ type = \"user\", label = \"Who\" }}\n",
+        VALID_MANIFEST.replace("abi = 0", "abi = 1")
+    );
+    let m = manifest::parse_and_validate(&toml).expect("valid");
+    assert_eq!(m.limits.get("run_fuel"), Some(&5000));
+    assert!(m.settings.contains_key("who"));
+}
+
+#[test]
+fn manifest_rejects_bad_limits_and_settings() {
+    let v1 = VALID_MANIFEST.replace("abi = 0", "abi = 1");
+    for (extra, reason) in [
+        ("[limits]\nno_such = 1", "unknown_limit"),
+        ("[limits]\nrun_fuel = 0", "bad_limit"),
+        ("[limits]\nrun_fuel = \"lots\"", "bad_limit"),
+        (
+            "[settings]\nx = { type = \"html\", label = \"X\" }",
+            "bad_setting",
+        ),
+    ] {
+        let toml = format!("{v1}\n{extra}\n");
+        assert_eq!(
+            manifest::parse_and_validate(&toml).unwrap_err().reason(),
+            reason,
+            "{extra}"
+        );
+    }
+    // v0 has neither section: an old host would ignore them silently.
+    for extra in [
+        "[limits]\nrun_fuel = 5",
+        "[settings]\nx = { type = \"string\", label = \"X\" }",
+    ] {
+        let toml = format!("{VALID_MANIFEST}\n{extra}\n");
+        assert_eq!(
+            manifest::parse_and_validate(&toml).unwrap_err().reason(),
+            "section_needs_newer_abi"
+        );
+    }
+}
+
+#[test]
 fn a_run_stops_when_its_fuel_is_spent() {
     // The compute budget per run: a spinning plugin with little fuel ends
     // `fuel_exhausted` long before its wall-clock timeout.

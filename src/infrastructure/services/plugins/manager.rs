@@ -17,7 +17,7 @@
 //!
 //! **Permissions.** A plugin is *active* (receives events) when it is enabled
 //! AND every permission it marks `required` is granted. Grants live in a
-//! [`GrantStore`] (Postgres in production); the copy here is loaded at
+//! [`DecisionStore`] (Postgres in production); the copy here is loaded at
 //! startup by [`ExtismPluginManager::load_grants`] and updated on every
 //! decision. Until it is loaded, nothing is granted, so a plugin with a
 //! required permission starts inactive: the manager fails closed.
@@ -39,20 +39,23 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
+use super::decisions::{DecisionStore, Decisions, MemoryDecisionStore};
 use super::delivery_queue::{NewDelivery, PgDeliveryQueue};
 use super::executor::{ExecutorFactory, PluginExecutor};
-use super::grants::{Decisions, GrantStore, MemoryGrantStore};
-use super::host_calls::PluginCallService;
+use super::host_calls::{PluginCallService, RunScope};
+use super::limits::{self, LimitValues, PluginLimits};
 use super::log_store::PluginLogStore;
 use super::manifest::{self, PermissionDecl, PluginManifest};
 use super::queue_monitor::PluginMonitor;
 use super::runtime::{HostBridge, InvokeOutcome, InvokeResult, NoHost};
+use super::settings::{self, SettingsSchema};
 use crate::application::ports::plugin_ports::{
     DeliveryInfo, DeliveryState, EVENT_PLUGIN_CALL_COMPLETED, GrantState, HeldUpgradeInfo, LogPage,
     LogQuery, OXICLOUD_PLUGIN_ABI, PermissionInfo, PluginAlert, PluginContext, PluginDispatchPort,
     PluginEvent, PluginInfo, PluginInput, PluginLogEvent, PluginManagementPort, PluginMgmtError,
     QueueRollup, QueueStatus, RetentionSettings, UpgradeMode, event_export_name,
 };
+use crate::application::ports::plugin_ports::{LimitInfo, SettingInfo};
 use crate::common::config::PluginConfig;
 use tokio::sync::broadcast;
 
@@ -83,12 +86,21 @@ struct LoadedPlugin {
     declared: BTreeMap<String, PermissionDecl>,
     /// The same names, shared with every run's host bridge.
     declared_set: Arc<BTreeSet<String>>,
-    /// The admin's decisions (the [`GrantStore`] copy). No entry: undecided.
+    /// The admin's decisions (the [`DecisionStore`] copy). No entry: undecided.
     grants: Decisions,
     /// This plugin's upgrade mode, if the admin set one.
     mode_override: Option<UpgradeMode>,
     /// An upgrade waiting for approval.
     held: Option<HeldUpgrade>,
+    /// The author's recommended limits.
+    recommended: LimitValues,
+    /// The admin's limit overrides.
+    limit_overrides: LimitValues,
+    /// The manifest's settings schema.
+    settings_schema: SettingsSchema,
+    /// The admin's stored settings values (checked against the schema when
+    /// read, so a value an upgrade no longer accepts is not used).
+    settings_values: serde_json::Map<String, serde_json::Value>,
 }
 
 /// A stored, not running, version (see the module doc).
@@ -121,7 +133,19 @@ impl LoadedPlugin {
             grants: Decisions::new(),
             mode_override: None,
             held: None,
+            recommended: manifest.limits,
+            limit_overrides: LimitValues::new(),
+            settings_schema: manifest.settings,
+            settings_values: serde_json::Map::new(),
         }
+    }
+
+    fn limits(&self, cfg: &PluginConfig) -> (PluginLimits, Vec<LimitInfo>) {
+        limits::resolve(cfg, &self.recommended, &self.limit_overrides)
+    }
+
+    fn settings(&self) -> (serde_json::Map<String, serde_json::Value>, Vec<SettingInfo>) {
+        settings::resolve(&self.settings_schema, &self.settings_values)
     }
 
     /// Swap in a new version's manifest and executor, keeping the admin's
@@ -134,6 +158,8 @@ impl LoadedPlugin {
         self.subscribe = manifest.events.priorities();
         self.declared_set = Arc::new(manifest.permissions.keys().cloned().collect());
         self.declared = manifest.permissions;
+        self.recommended = manifest.limits;
+        self.settings_schema = manifest.settings;
         self.runtime = runtime;
         self.held = None;
     }
@@ -173,7 +199,7 @@ impl LoadedPlugin {
             .collect()
     }
 
-    fn info(&self, default_mode: UpgradeMode) -> PluginInfo {
+    fn info(&self, default_mode: UpgradeMode, cfg: &PluginConfig) -> PluginInfo {
         let mut subscriptions: Vec<String> = self.subscribe.keys().cloned().collect();
         subscriptions.sort();
         let held_upgrade = self.held.as_ref().map(|h| HeldUpgradeInfo {
@@ -197,6 +223,8 @@ impl LoadedPlugin {
             held_upgrade,
             upgrade_mode_override: self.mode_override,
             upgrade_mode: self.mode_override.unwrap_or(default_mode),
+            limits: self.limits(cfg).1,
+            settings: self.settings().1,
         }
     }
 }
@@ -224,8 +252,8 @@ pub struct ExtismPluginManager {
     /// Queue gauges, rollups and alerts, for the admin reads.
     monitor: Option<Arc<PluginMonitor>>,
     /// Where permission decisions are kept. In memory until DI wires
-    /// Postgres ([`Self::set_grant_store`]).
-    grant_store: Arc<dyn GrantStore>,
+    /// Postgres ([`Self::set_decision_store`]).
+    decision_store: Arc<dyn DecisionStore>,
 }
 
 impl ExtismPluginManager {
@@ -282,7 +310,7 @@ impl ExtismPluginManager {
                     deliveries: None,
                     calls: None,
                     monitor: None,
-                    grant_store: Arc::new(MemoryGrantStore::default()),
+                    decision_store: Arc::new(MemoryDecisionStore::default()),
                 };
             }
         };
@@ -347,7 +375,7 @@ impl ExtismPluginManager {
             deliveries: None,
             calls: None,
             monitor: None,
-            grant_store: Arc::new(MemoryGrantStore::default()),
+            decision_store: Arc::new(MemoryDecisionStore::default()),
         }
     }
 
@@ -376,17 +404,19 @@ impl ExtismPluginManager {
 
     /// Keep permission decisions in `store` from now on. DI calls this, then
     /// [`Self::load_grants`], before any delivery runs.
-    pub fn set_grant_store(&mut self, store: Arc<dyn GrantStore>) {
-        self.grant_store = store;
+    pub fn set_decision_store(&mut self, store: Arc<dyn DecisionStore>) {
+        self.decision_store = store;
     }
 
     /// Load every plugin's decisions and upgrade mode from the store.
     pub async fn load_grants(&self) -> Result<(), String> {
-        let mut all = self.grant_store.load_all().await?;
+        let mut all = self.decision_store.load_all().await?;
         for plugin in self.write_plugins().iter_mut() {
             let stored = all.remove(&plugin.id).unwrap_or_default();
             plugin.grants = stored.decisions;
             plugin.mode_override = stored.mode;
+            plugin.limit_overrides = stored.limits;
+            plugin.settings_values = stored.settings;
             if !plugin.missing_required().is_empty() {
                 tracing::info!(
                     target: "oxicloud::plugins",
@@ -396,7 +426,30 @@ impl ExtismPluginManager {
                 );
             }
         }
+        let ids: Vec<String> = self.read_plugins().iter().map(|p| p.id.clone()).collect();
+        for id in ids {
+            self.publish_limits(&id);
+        }
         Ok(())
+    }
+
+    /// Tell the scheduler the plugin's current fuel and concurrency limits
+    /// (or, when it is gone, to forget it).
+    fn publish_limits(&self, id: &str) {
+        let Some(monitor) = &self.monitor else {
+            return;
+        };
+        let fuel = self
+            .read_plugins()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.limits(&self.config).0.fuel());
+        let now = std::time::Instant::now();
+        let mut st = monitor.lock();
+        match fuel {
+            Some(f) => st.set_limits(id, f, now),
+            None => st.forget(id),
+        }
     }
 
     fn default_mode(&self) -> UpgradeMode {
@@ -412,7 +465,7 @@ impl ExtismPluginManager {
         self.read_plugins()
             .iter()
             .find(|p| p.id == id)
-            .map(|p| p.info(default))
+            .map(|p| p.info(default, &self.config))
             .ok_or(PluginMgmtError::NotFound)
     }
 
@@ -458,23 +511,20 @@ impl ExtismPluginManager {
         payload: serde_json::Value,
         delivery_id: Option<uuid::Uuid>,
     ) -> Option<InvokeResult> {
-        let (runtime, woken, declared) = {
+        let (runtime, cfg, scope) = {
             let plugins = self.read_plugins();
             let plugin = plugins.iter().find(|p| p.id == plugin_id && p.active())?;
-            (
-                plugin.runtime.clone(),
-                plugin.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED),
-                plugin.declared_set.clone(),
-            )
+            let (cfg, scope) = self.run_setup(plugin);
+            (plugin.runtime.clone(), cfg, scope)
         };
-        let host = self.host_for(plugin_id, delivery_id, woken, declared);
+        let host = self.host_for(plugin_id, delivery_id, scope, &cfg);
         let input_json = match build_input(plugin_id, event, user_id, invocation_id, payload) {
             Ok(j) => j,
             Err(e) => {
                 return Some(InvokeResult {
                     outcome: InvokeOutcome::MalformedInput {
                         size: 0,
-                        max: self.config.max_input_bytes,
+                        max: cfg.max_input_bytes,
                     },
                     logs: vec![("error".to_string(), format!("input serialization: {e}"))],
                     fuel_used: 0,
@@ -482,7 +532,7 @@ impl ExtismPluginManager {
             }
         };
         Some(runtime.invoke(
-            &self.config,
+            &cfg,
             &event_export_name(event),
             invocation_id,
             &input_json,
@@ -490,25 +540,33 @@ impl ExtismPluginManager {
         ))
     }
 
+    /// One run's config (the instance config with the plugin's limits in
+    /// place) and what its host calls may do.
+    fn run_setup(&self, plugin: &LoadedPlugin) -> (PluginConfig, RunScope) {
+        let (limits, _) = plugin.limits(&self.config);
+        let scope = RunScope {
+            subscribes_call_completed: plugin.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED),
+            declared: plugin.declared_set.clone(),
+            settings: Arc::new(plugin.settings().0),
+            max_inflight: limits.max_inflight,
+            action_timeout: Duration::from_millis(limits.action_timeout_ms),
+        };
+        (limits.apply_to(&self.config), scope)
+    }
+
     /// The host-call bridge for one run of `plugin_id`, starting now.
     fn host_for(
         &self,
         plugin_id: &str,
         delivery_id: Option<uuid::Uuid>,
-        subscribes_call_completed: bool,
-        declared: Arc<BTreeSet<String>>,
+        scope: RunScope,
+        cfg: &PluginConfig,
     ) -> Arc<dyn HostBridge> {
         match &self.calls {
             Some(calls) => {
                 let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_millis(self.config.invocation_timeout_ms);
-                calls.bridge_for(
-                    plugin_id,
-                    delivery_id,
-                    subscribes_call_completed,
-                    declared,
-                    deadline,
-                )
+                    + std::time::Duration::from_millis(cfg.invocation_timeout_ms);
+                calls.bridge_for(plugin_id, delivery_id, scope, deadline)
             }
             None => Arc::new(NoHost),
         }
@@ -689,25 +747,21 @@ impl ExtismPluginManager {
             ) else {
                 continue;
             };
-            let config = self.config.clone();
             let invocation_id = event.invocation_id.clone();
             let export = event_export_name(event.name);
             let log_store = self.log_store.clone();
-            let (woken, declared) = self
+            let Some((run_cfg, scope)) = self
                 .read_plugins()
                 .iter()
                 .find(|p| p.id == plugin_id)
-                .map(|p| {
-                    (
-                        p.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED),
-                        p.declared_set.clone(),
-                    )
-                })
-                .unwrap_or_default();
-            let host = self.host_for(&plugin_id, None, woken, declared);
+                .map(|p| self.run_setup(p))
+            else {
+                continue;
+            };
+            let host = self.host_for(&plugin_id, None, scope, &run_cfg);
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                let result = runtime.invoke(&config, &export, &invocation_id, &input_json, host);
+                let result = runtime.invoke(&run_cfg, &export, &invocation_id, &input_json, host);
                 log_store.append(&plugin_id, &invocation_id, &result.logs, &result.outcome);
             });
         }
@@ -790,7 +844,13 @@ impl ExtismPluginManager {
             .map(|s| event_export_name(s.event()))
             .collect();
         let runtime = (self.executor_factory)(&manifest.plugin.id, wasm, &self.config);
-        Self::probe(&self.config, runtime.as_ref(), &required_exports)
+        // With the limits it will run with (its recommendations, capped),
+        // so a plugin that needs more memory than the default is not
+        // refused for want of it.
+        let cfg = limits::resolve(&self.config, &manifest.limits, &LimitValues::new())
+            .0
+            .apply_to(&self.config);
+        Self::probe(&cfg, runtime.as_ref(), &required_exports)
             .map_err(PluginMgmtError::Rejected)?;
         Ok(runtime)
     }
@@ -829,7 +889,7 @@ impl ExtismPluginManager {
         }
         // Decisions left by an earlier plugin of this id (a directory deleted
         // by hand skips `remove`) must not carry over to this one.
-        self.grant_store
+        self.decision_store
             .forget(&id)
             .await
             .map_err(PluginMgmtError::Io)?;
@@ -847,8 +907,10 @@ impl ExtismPluginManager {
             return Err(PluginMgmtError::Io(e.to_string()));
         }
         let loaded = LoadedPlugin::new(manifest, target, runtime, true);
-        let info = loaded.info(self.default_mode());
+        let info = loaded.info(self.default_mode(), &self.config);
         plugins.push(loaded);
+        drop(plugins);
+        self.publish_limits(&id);
         Ok(info)
     }
 
@@ -900,6 +962,9 @@ impl ExtismPluginManager {
             let _ = std::fs::remove_dir_all(&held.dir);
         }
         plugin.replace_version(manifest, runtime);
+        drop(plugins);
+        // Its recommendations may have changed.
+        self.publish_limits(id);
         Ok(())
     }
 
@@ -952,7 +1017,7 @@ impl PluginManagementPort for ExtismPluginManager {
         let mut infos: Vec<PluginInfo> = self
             .read_plugins()
             .iter()
-            .map(|p| p.info(default))
+            .map(|p| p.info(default, &self.config))
             .collect();
         infos.sort_by(|a, b| a.id.cmp(&b.id));
         infos
@@ -1029,7 +1094,7 @@ impl PluginManagementPort for ExtismPluginManager {
             if !new.is_empty() {
                 // Recorded, so the admin view says "denied", not "undecided".
                 let denied: Vec<(String, bool)> = new.iter().map(|p| (p.clone(), false)).collect();
-                if let Err(e) = self.grant_store.decide(&id, &denied, None).await {
+                if let Err(e) = self.decision_store.decide(&id, &denied, None).await {
                     let _ = std::fs::remove_dir_all(&staged);
                     return Err(PluginMgmtError::Io(e));
                 }
@@ -1144,7 +1209,7 @@ impl PluginManagementPort for ExtismPluginManager {
             plugins.remove(pos)
         };
         // A later install of the same id starts undecided, whoever wrote it.
-        if let Err(e) = self.grant_store.forget(id).await {
+        if let Err(e) = self.decision_store.forget(id).await {
             tracing::warn!(
                 target: "oxicloud::plugins",
                 plugin_id = %id,
@@ -1155,6 +1220,7 @@ impl PluginManagementPort for ExtismPluginManager {
         if let Some(held) = &removed.held {
             let _ = std::fs::remove_dir_all(&held.dir);
         }
+        self.publish_limits(id);
         // Its pending deliveries can never run now. Cancelled (kept for the
         // record until retention prunes them), not deleted.
         if let Some(queue) = &self.deliveries {
@@ -1200,7 +1266,7 @@ impl PluginManagementPort for ExtismPluginManager {
             return Err(PluginMgmtError::Rejected("not_declared"));
         }
         let decision = [(permission.to_string(), granted)];
-        self.grant_store
+        self.decision_store
             .decide(id, &decision, Some(caller_id))
             .await
             .map_err(PluginMgmtError::Io)?;
@@ -1274,7 +1340,7 @@ impl PluginManagementPort for ExtismPluginManager {
         // does not declare these, so the stored decisions change nothing.
         let decisions: Vec<(String, bool)> =
             new.iter().map(|p| (p.clone(), grant.contains(p))).collect();
-        self.grant_store
+        self.decision_store
             .decide(id, &decisions, Some(caller_id))
             .await
             .map_err(PluginMgmtError::Io)?;
@@ -1329,6 +1395,120 @@ impl PluginManagementPort for ExtismPluginManager {
         self.info_of(id)
     }
 
+    async fn set_limits(
+        &self,
+        id: &str,
+        overrides: BTreeMap<String, Option<u64>>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        self.ensure_installed(id)?;
+        let set: LimitValues = overrides
+            .iter()
+            .filter_map(|(k, v)| v.map(|v| (k.clone(), v)))
+            .collect();
+        limits::validate_overrides(&set).map_err(PluginMgmtError::Invalid)?;
+        if let Some(k) = overrides
+            .keys()
+            .find(|k| limits::LimitKey::parse(k).is_none())
+        {
+            return Err(PluginMgmtError::Invalid(format!("unknown limit '{k}'")));
+        }
+        let changes: Vec<(String, Option<u64>)> = overrides.into_iter().collect();
+        self.decision_store
+            .set_limits(id, &changes, Some(caller_id))
+            .await
+            .map_err(PluginMgmtError::Io)?;
+        if let Some(plugin) = self.write_plugins().iter_mut().find(|p| p.id == id) {
+            for (k, v) in &changes {
+                match v {
+                    Some(v) => plugin.limit_overrides.insert(k.clone(), *v),
+                    None => plugin.limit_overrides.remove(k),
+                };
+            }
+        }
+        self.publish_limits(id);
+        tracing::info!(
+            target: "audit",
+            event = "plugin.limits_changed",
+            reason = "admin_override",
+            plugin_id = %id,
+            changes = ?changes,
+            caller_id = %caller_id,
+            "👮🏻‍♂️ plugin limits changed"
+        );
+        self.info_of(id)
+    }
+
+    async fn set_settings(
+        &self,
+        id: &str,
+        values: serde_json::Map<String, serde_json::Value>,
+        caller_id: uuid::Uuid,
+    ) -> Result<PluginInfo, PluginMgmtError> {
+        let schema = self
+            .read_plugins()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.settings_schema.clone())
+            .ok_or(PluginMgmtError::NotFound)?;
+        let mut changes: Vec<(String, Option<serde_json::Value>)> = Vec::new();
+        for (key, value) in values {
+            let spec = schema
+                .get(&key)
+                .ok_or_else(|| PluginMgmtError::Invalid(format!("unknown setting '{key}'")))?;
+            if value.is_null() {
+                changes.push((key, None));
+                continue;
+            }
+            settings::check_value(spec, &value)
+                .map_err(|why| PluginMgmtError::Invalid(format!("{key}: {why}")))?;
+            if matches!(
+                spec.kind,
+                settings::SettingKind::User | settings::SettingKind::Group
+            ) {
+                let uuid = value
+                    .as_str()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .ok_or_else(|| PluginMgmtError::Invalid(format!("{key}: not an id")))?;
+                let exists = self
+                    .decision_store
+                    .subject_exists(spec.kind, uuid)
+                    .await
+                    .map_err(PluginMgmtError::Io)?;
+                if !exists {
+                    return Err(PluginMgmtError::Invalid(format!(
+                        "{key}: no such {}",
+                        spec.kind.name()
+                    )));
+                }
+            }
+            changes.push((key, Some(value)));
+        }
+        self.decision_store
+            .set_settings(id, &changes, Some(caller_id))
+            .await
+            .map_err(PluginMgmtError::Io)?;
+        if let Some(plugin) = self.write_plugins().iter_mut().find(|p| p.id == id) {
+            for (k, v) in &changes {
+                match v {
+                    Some(v) => plugin.settings_values.insert(k.clone(), v.clone()),
+                    None => plugin.settings_values.remove(k),
+                };
+            }
+        }
+        let keys: Vec<&str> = changes.iter().map(|(k, _)| k.as_str()).collect();
+        tracing::info!(
+            target: "audit",
+            event = "plugin.settings_changed",
+            reason = "admin_edit",
+            plugin_id = %id,
+            keys = ?keys,
+            caller_id = %caller_id,
+            "👮🏻‍♂️ plugin settings changed"
+        );
+        self.info_of(id)
+    }
+
     async fn set_upgrade_mode(
         &self,
         id: &str,
@@ -1336,7 +1516,7 @@ impl PluginManagementPort for ExtismPluginManager {
         caller_id: uuid::Uuid,
     ) -> Result<PluginInfo, PluginMgmtError> {
         self.ensure_installed(id)?;
-        self.grant_store
+        self.decision_store
             .set_mode(id, mode, Some(caller_id))
             .await
             .map_err(PluginMgmtError::Io)?;

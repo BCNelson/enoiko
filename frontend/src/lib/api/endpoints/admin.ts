@@ -1048,6 +1048,49 @@ export interface PluginInfo {
 	held_upgrade?: PluginHeldUpgrade | null;
 	upgrade_mode_override?: PluginUpgradeMode | null;
 	upgrade_mode?: PluginUpgradeMode;
+	limits?: PluginLimit[];
+	settings?: PluginSetting[];
+}
+
+export type PluginLimitKey =
+	| 'memory_pages'
+	| 'run_fuel'
+	| 'run_timeout_ms'
+	| 'action_timeout_ms'
+	| 'fuel_refill_per_s'
+	| 'fuel_capacity'
+	| 'max_concurrent'
+	| 'max_inflight';
+
+/** One limit: override > recommendation > default, capped at the ceiling. */
+export interface PluginLimit {
+	key: PluginLimitKey;
+	default: number;
+	recommended: number | null;
+	override: number | null;
+	ceiling: number;
+	effective: number;
+	/** What was asked for is above the ceiling: `effective` is too low. */
+	capped: boolean;
+	/** The environment variable that raises the ceiling. */
+	ceiling_setting: string;
+	below_recommendation: boolean;
+}
+
+export type PluginSettingType = 'string' | 'integer' | 'boolean' | 'choice' | 'user' | 'group';
+export type PluginSettingValue = string | number | boolean | null;
+
+/** One `[settings]` field, rendered as a form control (never plugin markup). */
+export interface PluginSetting {
+	key: string;
+	type: PluginSettingType;
+	label: string;
+	options: string[];
+	default: PluginSettingValue;
+	value: PluginSettingValue;
+	is_set: boolean;
+	/** The stored value no longer fits (an upgrade changed the field). */
+	stored_invalid: boolean;
 }
 
 export interface PluginRetention {
@@ -1147,6 +1190,22 @@ export function setPluginUpgradeMode(
 	mode: PluginUpgradeMode | null
 ): Promise<PluginInfo> {
 	return putPluginJson(`${pluginUrl(id)}/upgrade-mode`, 'PUT', { mode });
+}
+
+/** Override limits; `null` drops an override. Keys left out are unchanged. */
+export function setPluginLimits(
+	id: string,
+	limits: Partial<Record<PluginLimitKey, number | null>>
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/limits`, 'PUT', { limits });
+}
+
+/** Set settings values; `null` returns a field to its default. */
+export function setPluginSettings(
+	id: string,
+	settings: Record<string, PluginSettingValue>
+): Promise<PluginInfo> {
+	return putPluginJson(`${pluginUrl(id)}/settings`, 'PUT', { settings });
 }
 
 export function deletePlugin(id: string): Promise<void> {

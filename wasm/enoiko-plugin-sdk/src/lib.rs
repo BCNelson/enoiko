@@ -45,6 +45,7 @@ mod raw {
         pub fn call_cancel(request: String) -> String;
         pub fn wake_on(request: String) -> String;
         pub fn wake_cancel(request: String) -> String;
+        pub fn settings(request: String) -> String;
     }
 }
 
@@ -87,9 +88,9 @@ pub struct CallError {
 /// Why the host refused a request outright.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostError {
-    /// `unknown_action`, `invalid_args`, `key_required`,
-    /// `idempotency_conflict`, `not_found`, `not_subscribed`, `limit`,
-    /// `unavailable`, …
+    /// `permission_denied`, `invalid_args`, `key_required`,
+    /// `idempotency_conflict`, `too_many_inflight`, `not_found`,
+    /// `not_subscribed`, `limit`, `unavailable`, …
     pub code: String,
     pub message: String,
 }
@@ -198,7 +199,11 @@ pub fn call_status(id: &CallId) -> Result<CallState, HostError> {
 /// Block until `mode` is satisfied for `ids` or `timeout_ms` passes, and
 /// return every call's state. Waiting costs no fuel, but it counts against
 /// the run's wall-clock limit, which also caps the timeout.
-pub fn call_wait(ids: &[CallId], mode: WaitMode, timeout_ms: u64) -> Result<Vec<CallState>, HostError> {
+pub fn call_wait(
+    ids: &[CallId],
+    mode: WaitMode,
+    timeout_ms: u64,
+) -> Result<Vec<CallState>, HostError> {
     #[derive(Deserialize)]
     struct Reply {
         states: Vec<CallState>,
@@ -239,6 +244,23 @@ pub fn wake_cancel(id: &CallId) -> Result<bool, HostError> {
     }
     let r: Reply = exchange(raw::wake_cancel, serde_json::json!({ "call_id": id }))?;
     Ok(r.cancelled)
+}
+
+/// The plugin's settings, as the admin set them in the form its manifest's
+/// `[settings]` describes: every declared key, with the stored value, else
+/// the default, else `null`. Fixed for the run: an admin's edit applies
+/// from the next run. Needs no permission.
+pub fn settings() -> Result<serde_json::Map<String, Value>, HostError> {
+    exchange(raw::settings, serde_json::json!({}))
+}
+
+/// The plugin's settings decoded into `T` (a struct mirroring `[settings]`).
+pub fn settings_as<T: serde::de::DeserializeOwned>() -> Result<T, HostError> {
+    let map = settings()?;
+    serde_json::from_value(Value::Object(map)).map_err(|e| HostError {
+        code: "bad_settings".to_string(),
+        message: e.to_string(),
+    })
 }
 
 /// Submit, wait, unwrap: the sync-looking call.

@@ -355,8 +355,8 @@ ceiling** (`PluginConfig`, extended with `max_*`).
   effective `fuel_capacity` is raised to at least the effective `run_fuel`.
 - If an upgrade raises a recommendation, an existing override stays in
   force; the UI flags the change.
-- Overrides are stored the same way the per-plugin log retention override
-  already is.
+- Overrides are stored in `plugin.limit_overrides`, one row per key with
+  who set it, beside the grants (`decisions.rs`).
 
 ## Settings
 
@@ -754,10 +754,8 @@ about what is repeated, skipped or resumed.
    `the_sandbox_refuses_mimalloc_naming_an_arena_without_killing`.
 
    **Not built yet:**
-   - The thresholds (50 % of 15 min, p95 300 s) are constants; their
-     per-plugin overrides come with the limits in step 5.
-   - "One click to apply" needs step 5's limits page. Until then the
-     alert shows the value without applying it.
+   - The thresholds (50 % of 15 min, p95 300 s) are constants.
+   - (One-click apply landed in step 5.)
    - The email and webhook channels, and the dashboard advisory flag.
    - Rollups and alerts are pruned after 30 days by the monitor's own
      loop, not by a registered job.
@@ -777,7 +775,7 @@ about what is repeated, skipped or resumed.
      with audit `plugin.permission_denied` (`not_declared` /
      `denied_by_admin`). An unknown action can never be declared, so it is
      refused the same way.
-   - The manager keeps a copy of the grants (`grants.rs`, loaded before
+   - The manager keeps a copy of the grants (`decisions.rs`, loaded before
      the delivery runner starts) to decide **active** = enabled and every
      `required` permission granted. Dispatch and the runner use active, not
      enabled.
@@ -797,12 +795,56 @@ about what is repeated, skipped or resumed.
      enabled plugin that is not active.
 
    **Not built yet:**
-   - Capped limits on the consent screen, which need step 5.
+   - (Capped limits on the consent screen landed in step 5.)
    - A Hurl pin: the plugin admin routes have none yet, and these tests
      live in `manager_test.rs` and `host_calls_test.rs`.
    - Copying a new version over a plugin's directory by hand bypasses the
      hold. It loads at the next start with its new permissions undecided.
 5. Limits and settings.
+   **Done**: `[limits]` and `[settings]` are ABI ≥ 1 only (a v0 manifest
+   with either answers `section_needs_newer_abi`, because an old host would
+   ignore them silently).
+   - **Limits** (`limits.rs`): `resolve` gives each key's default,
+     recommendation, override, ceiling and effective value, and whether it
+     is `capped` or `below_recommendation`. Ceilings are
+     `OXICLOUD_PLUGIN_LIMIT_MAX_*`, except refill
+     (`OXICLOUD_PLUGIN_FUEL_REFILL_MAX_PER_S`, from step 3) and
+     `max_concurrent` (the instance's `OXICLOUD_PLUGIN_MAX_CONCURRENT_INVOCATIONS`).
+     A probe at install uses the recommendations, so a plugin that needs
+     more memory than the default is not refused for want of it.
+   - **Where each limit bites.** Memory, run fuel and run timeout go into
+     the run's `PluginConfig`, and a warm worker loaded with other limits is
+     dropped rather than reused, so a change applies from the next run.
+     Refill, capacity and `max_concurrent` are published to the scheduler,
+     which reconfigures the existing bucket. A run refunds exactly what it
+     reserved, even if the limits changed while it ran. `max_inflight` is
+     counted in the INSERT of the call, so it holds across instances. A
+     retried call (same key) is not new and is never refused by it.
+     `action_timeout_ms` is stored on the call (`plugin.calls.timeout_ms`),
+     because a call outlives its run and recovery may execute it elsewhere.
+     It replaced the fixed 300 s. The failure code is `action_timeout`.
+   - **Settings** (`settings.rs`): the schema is checked at install, and a
+     value at every write. User and group ids are checked to exist, and a
+     user or group field cannot have a default, because an id means nothing
+     on another instance. A stored value that an upgrade's schema refuses
+     is kept but not used (`stored_invalid`), and the default applies. The
+     run reads its settings through the `settings` host op, fixed when the
+     run starts (SDK `settings()` / `settings_as::<T>()`).
+   - **UI:** the plugin dialog has a settings form rendered from the schema
+     and a limits panel. A capped limit shows the value asked for, the
+     ceiling and the setting that raises it. Because the dialog opens after
+     an install that needs consent, this also covers capped limits on the
+     consent screen. The fuel alert has "Set refill to …", which is
+     labelled a partial fix when capped.
+   - Audit: `plugin.limits_changed`, `plugin.settings_changed` (keys only,
+     never values).
+
+   **Not built yet:**
+   - A user or group field takes an id typed into a text box. A picker
+     needs a principal search the admin pages do not have yet.
+   - The alert thresholds are still constants, not per-plugin.
+   - No Hurl pin for the two routes; the cover is `manager_test.rs`,
+     `host_calls_test.rs` and `plugin_worker.rs`.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with
    the SCIM work that builds on this (Enoiko/enoiko#99). The runtime tests
    use a `deprovision` feature of `wasm/enoiko-plugin-hello` (the seventh

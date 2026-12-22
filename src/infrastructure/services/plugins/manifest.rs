@@ -11,6 +11,8 @@
 
 use std::collections::BTreeMap;
 
+use super::limits::{LimitKey, LimitValues};
+use super::settings::{self, SettingsSchema};
 use crate::application::ports::plugin_ports::{
     EVENT_PLUGIN_CALL_COMPLETED, KNOWN_EVENTS, KNOWN_PERMISSIONS, OXICLOUD_PLUGIN_ABI,
     SUPPORTED_ABIS,
@@ -33,6 +35,18 @@ pub struct PluginManifest {
     /// [`parse_and_validate`]; ABI v0 always has none.
     #[serde(skip)]
     pub permissions: BTreeMap<String, PermissionDecl>,
+    /// The author's recommended limits (ABI ≥ 1). Raw until validated.
+    #[serde(default, rename = "limits")]
+    limits_raw: BTreeMap<String, toml::Value>,
+    /// Filled by [`parse_and_validate`].
+    #[serde(skip)]
+    pub limits: LimitValues,
+    /// The settings schema (ABI ≥ 1). Raw until validated.
+    #[serde(default, rename = "settings")]
+    settings_raw: BTreeMap<String, toml::Value>,
+    /// Filled by [`parse_and_validate`].
+    #[serde(skip)]
+    pub settings: SettingsSchema,
 }
 
 /// One `[permissions]` entry: `"name" = { reason = "…", required = true }`.
@@ -140,6 +154,14 @@ pub enum ManifestError {
     PermissionNeedsReason(String),
     #[error("permission '{0}' must be {{ reason = \"…\", required = true|false }}")]
     BadPermission(String),
+    #[error("[{0}] needs ABI v1 or later")]
+    SectionNeedsNewerAbi(&'static str),
+    #[error("unknown limit '{0}'")]
+    UnknownLimit(String),
+    #[error("limit '{0}' must be a whole number of at least 1")]
+    BadLimit(String),
+    #[error("setting '{0}': {1}")]
+    BadSetting(String, String),
 }
 
 impl ManifestError {
@@ -157,6 +179,10 @@ impl ManifestError {
             ManifestError::UnknownPermission(_) => "unknown_permission",
             ManifestError::PermissionNeedsReason(_) => "permission_needs_reason",
             ManifestError::BadPermission(_) => "bad_permission",
+            ManifestError::SectionNeedsNewerAbi(_) => "section_needs_newer_abi",
+            ManifestError::UnknownLimit(_) => "unknown_limit",
+            ManifestError::BadLimit(_) => "bad_limit",
+            ManifestError::BadSetting(..) => "bad_setting",
         }
     }
 }
@@ -211,6 +237,27 @@ pub fn parse_and_validate(toml_str: &str) -> Result<PluginManifest, ManifestErro
             .map_err(|_| ManifestError::BadPermission(name.clone()))?;
         manifest.permissions.insert(name, decl);
     }
+    if manifest.plugin.abi < 1 {
+        if !manifest.limits_raw.is_empty() {
+            return Err(ManifestError::SectionNeedsNewerAbi("limits"));
+        }
+        if !manifest.settings_raw.is_empty() {
+            return Err(ManifestError::SectionNeedsNewerAbi("settings"));
+        }
+    }
+    for (key, raw) in std::mem::take(&mut manifest.limits_raw) {
+        if LimitKey::parse(&key).is_none() {
+            return Err(ManifestError::UnknownLimit(key));
+        }
+        match raw.as_integer() {
+            Some(v) if v >= 1 => {
+                manifest.limits.insert(key, v as u64);
+            }
+            _ => return Err(ManifestError::BadLimit(key)),
+        }
+    }
+    manifest.settings = settings::parse_schema(std::mem::take(&mut manifest.settings_raw))
+        .map_err(|(k, why)| ManifestError::BadSetting(k, why))?;
     for (name, decl) in &manifest.permissions {
         if !KNOWN_PERMISSIONS.contains(&name.as_str()) {
             return Err(ManifestError::UnknownPermission(name.clone()));

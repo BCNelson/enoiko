@@ -193,4 +193,26 @@ describe('plugin permission endpoints', () => {
 		expect(url).toBe('/api/admin/plugins/p/upgrade/reject');
 		expect(init.body).toBeUndefined();
 	});
+
+	// Step 5: `null` is how an override is dropped (and a setting returned to
+	// its default). A wrapper that filtered nulls out, or sent `undefined`
+	// (which JSON.stringify drops), would make "reset" a silent no-op.
+	it('sends a dropped limit override as an explicit null', async () => {
+		fetchMock.mockResolvedValueOnce(okRes({ id: 'p' }));
+		await admin.setPluginLimits('p', { run_fuel: 5, max_inflight: null });
+		const [url, init] = lastCall();
+		expect(url).toBe('/api/admin/plugins/p/limits');
+		expect(init.method).toBe('PUT');
+		expect(JSON.parse(String(init.body))).toEqual({
+			limits: { run_fuel: 5, max_inflight: null }
+		});
+	});
+
+	it('sends settings under `settings`, nulls included', async () => {
+		fetchMock.mockResolvedValueOnce(okRes({ id: 'p' }));
+		await admin.setPluginSettings('p', { links: 'keep', who: null });
+		const [url, init] = lastCall();
+		expect(url).toBe('/api/admin/plugins/p/settings');
+		expect(JSON.parse(String(init.body))).toEqual({ settings: { links: 'keep', who: null } });
+	});
 });

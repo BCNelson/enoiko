@@ -17,6 +17,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use super::limits::FuelLimits;
+use crate::common::config::PluginConfig;
+
 /// A token bucket of fuel.
 #[derive(Debug, Clone)]
 pub struct FuelBucket {
@@ -171,9 +174,61 @@ pub struct SchedulerState {
     blocked: HashMap<String, (Blocked, Instant)>,
     /// Each plugin's last sampled backlog depth (queued + retrying).
     pub depths: HashMap<String, i64>,
+    /// Each plugin's effective fuel and concurrency limits, published by the
+    /// manager whenever they change. Absent: the instance defaults.
+    limits: HashMap<String, FuelLimits>,
+    /// Runs in progress per plugin, for its `max_concurrent`.
+    running: HashMap<String, u32>,
 }
 
 impl SchedulerState {
+    /// Use `limits` for the plugin from now on. Its bucket keeps its level
+    /// (cut to the new capacity) and refills at the new rate.
+    pub fn set_limits(&mut self, plugin_id: &str, limits: FuelLimits, now: Instant) {
+        if let Some(b) = self.buckets.get_mut(plugin_id) {
+            b.reconfigure(limits.capacity, limits.refill_per_s, now);
+        }
+        self.limits.insert(plugin_id.to_string(), limits);
+    }
+
+    /// The plugin's limits: as published, else the instance defaults.
+    pub fn limits_of(&self, plugin_id: &str, cfg: &PluginConfig) -> FuelLimits {
+        self.limits
+            .get(plugin_id)
+            .copied()
+            .unwrap_or_else(|| FuelLimits::defaults(cfg))
+    }
+
+    /// The plugin's bucket, made with its limits on first use.
+    pub fn bucket_for(
+        &mut self,
+        plugin_id: &str,
+        cfg: &PluginConfig,
+        now: Instant,
+    ) -> &mut FuelBucket {
+        let l = self.limits_of(plugin_id, cfg);
+        self.bucket(plugin_id, l.capacity, l.refill_per_s, now)
+    }
+
+    /// The bucket's refill rate, as configured (for alerts and the admin).
+    pub fn refill_of(&self, plugin_id: &str, cfg: &PluginConfig) -> u64 {
+        self.limits_of(plugin_id, cfg).refill_per_s
+    }
+
+    pub fn running(&self, plugin_id: &str) -> u32 {
+        self.running.get(plugin_id).copied().unwrap_or(0)
+    }
+
+    pub fn begin_run(&mut self, plugin_id: &str) {
+        *self.running.entry(plugin_id.to_string()).or_default() += 1;
+    }
+
+    pub fn end_run(&mut self, plugin_id: &str) {
+        if let Some(n) = self.running.get_mut(plugin_id) {
+            *n = n.saturating_sub(1);
+        }
+    }
+
     pub fn bucket(
         &mut self,
         plugin_id: &str,
@@ -225,6 +280,7 @@ impl SchedulerState {
     pub fn forget(&mut self, plugin_id: &str) {
         self.buckets.remove(plugin_id);
         self.blocked.remove(plugin_id);
+        self.limits.remove(plugin_id);
     }
 }
 
@@ -286,6 +342,46 @@ impl FuelSuggestion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Step 5: an admin's limit change reaches a bucket that already exists
+    // (it is made once, on first use), and a plugin without published
+    // limits uses the instance defaults. Before per-plugin limits every
+    // bucket used the instance config, so a raised refill had no effect
+    // until restart.
+    #[test]
+    fn published_limits_reconfigure_the_existing_bucket() {
+        let cfg = PluginConfig::default();
+        let t0 = Instant::now();
+        let mut st = SchedulerState::default();
+        assert_eq!(st.limits_of("p", &cfg), FuelLimits::defaults(&cfg));
+        let full = st.bucket_for("p", &cfg, t0).level(t0);
+        assert_eq!(full, cfg.fuel_capacity);
+
+        let small = FuelLimits {
+            run_fuel: 10,
+            capacity: 100,
+            refill_per_s: 7,
+            max_concurrent: 2,
+        };
+        st.set_limits("p", small, t0);
+        assert_eq!(
+            st.bucket_for("p", &cfg, t0).level(t0),
+            100,
+            "cut to the new capacity"
+        );
+        assert_eq!(st.refill_of("p", &cfg), 7);
+
+        st.begin_run("p");
+        st.begin_run("p");
+        assert_eq!(st.running("p"), 2);
+        st.end_run("p");
+        st.end_run("p");
+        st.end_run("p");
+        assert_eq!(st.running("p"), 0, "never underflows");
+
+        st.forget("p");
+        assert_eq!(st.limits_of("p", &cfg), FuelLimits::defaults(&cfg));
+    }
 
     #[test]
     fn a_run_starts_only_with_a_full_run_of_fuel_and_unused_fuel_comes_back() {

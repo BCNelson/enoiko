@@ -4,9 +4,10 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::application::ports::plugin_ports::{
-    DeliveryInfo, DeliveryState, GrantState, LogEntry, LogPage, PermissionInfo, PluginInfo,
-    RetentionSettings, UpgradeMode,
+    DeliveryInfo, DeliveryState, GrantState, LimitInfo, LogEntry, LogPage, PermissionInfo,
+    PluginInfo, RetentionSettings, SettingInfo, UpgradeMode,
 };
+use std::collections::BTreeMap;
 
 /// A single installed plugin as returned by `GET /api/admin/plugins`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -31,6 +32,100 @@ pub struct PluginInfoDto {
     pub upgrade_mode_override: Option<UpgradeMode>,
     /// The mode in force.
     pub upgrade_mode: UpgradeMode,
+    /// Each limit: instance default, author's recommendation, admin
+    /// override, instance ceiling, and what runs use.
+    pub limits: Vec<PluginLimitDto>,
+    /// The `[settings]` form, field by field.
+    pub settings: Vec<PluginSettingDto>,
+}
+
+/// One limit of one plugin.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PluginLimitDto {
+    /// `memory_pages`, `run_fuel`, `run_timeout_ms`, `action_timeout_ms`,
+    /// `fuel_refill_per_s`, `fuel_capacity`, `max_concurrent`, `max_inflight`.
+    pub key: String,
+    pub default: u64,
+    pub recommended: Option<u64>,
+    #[serde(rename = "override")]
+    pub override_value: Option<u64>,
+    pub ceiling: u64,
+    pub effective: u64,
+    /// The value asked for is above the ceiling, so `effective` is lower
+    /// than what the plugin should have.
+    pub capped: bool,
+    /// The environment variable that raises the ceiling.
+    pub ceiling_setting: String,
+    /// The admin's override is below the author's recommendation.
+    pub below_recommendation: bool,
+}
+
+impl From<LimitInfo> for PluginLimitDto {
+    fn from(l: LimitInfo) -> Self {
+        Self {
+            key: l.key,
+            default: l.default,
+            recommended: l.recommended,
+            override_value: l.override_value,
+            ceiling: l.ceiling,
+            effective: l.effective,
+            capped: l.capped,
+            ceiling_setting: l.ceiling_setting,
+            below_recommendation: l.below_recommendation,
+        }
+    }
+}
+
+/// One `[settings]` field: a schema the admin UI renders as a form, never
+/// plugin-supplied markup.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PluginSettingDto {
+    pub key: String,
+    /// `string` | `integer` | `boolean` | `choice` | `user` | `group`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub label: String,
+    /// The allowed values of a `choice`.
+    pub options: Vec<String>,
+    #[schema(value_type = Option<Object>)]
+    pub default: Option<serde_json::Value>,
+    /// What the plugin reads.
+    #[schema(value_type = Object)]
+    pub value: serde_json::Value,
+    pub is_set: bool,
+    /// The stored value no longer fits the field (an upgrade changed it).
+    pub stored_invalid: bool,
+}
+
+impl From<SettingInfo> for PluginSettingDto {
+    fn from(s: SettingInfo) -> Self {
+        Self {
+            key: s.key,
+            kind: s.kind,
+            label: s.label,
+            options: s.options,
+            default: s.default,
+            value: s.value,
+            is_set: s.is_set,
+            stored_invalid: s.stored_invalid,
+        }
+    }
+}
+
+/// Request body for `PUT /api/admin/plugins/{id}/limits`: each key set to
+/// a value, or to `null` to drop the override. Keys left out are unchanged.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetPluginLimitsDto {
+    pub limits: BTreeMap<String, Option<u64>>,
+}
+
+/// Request body for `PUT /api/admin/plugins/{id}/settings`: each key set to
+/// a value, or to `null` to return it to its default. Keys left out are
+/// unchanged.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct SetPluginSettingsDto {
+    #[schema(value_type = Object)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One declared permission and the admin's decision on it.
@@ -81,6 +176,8 @@ impl From<PluginInfo> for PluginInfoDto {
             }),
             upgrade_mode_override: p.upgrade_mode_override,
             upgrade_mode: p.upgrade_mode,
+            limits: p.limits.into_iter().map(Into::into).collect(),
+            settings: p.settings.into_iter().map(Into::into).collect(),
         }
     }
 }

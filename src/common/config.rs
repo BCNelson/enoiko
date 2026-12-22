@@ -4153,6 +4153,19 @@ pub struct PluginConfig {
     /// (`apply_denied`). Env: `OXICLOUD_PLUGIN_UPGRADE_MODE` = `hold` |
     /// `apply_denied`; any other value keeps `hold`.
     pub hold_upgrades: bool,
+    /// Default per-plugin limits a manifest's `[limits]` or an admin override
+    /// replaces (docs/plan/plugin-actions-and-permissions.md § Limits).
+    /// How long one action may run once started. Default: 30 000.
+    /// Env: `OXICLOUD_PLUGIN_ACTION_TIMEOUT_MS`.
+    pub action_timeout_ms: u64,
+    /// Simultaneous runs of one plugin. Default: 4.
+    /// Env: `OXICLOUD_PLUGIN_MAX_CONCURRENT`.
+    pub max_concurrent_per_plugin: u32,
+    /// One plugin's calls pending or running at once. Default: 16.
+    /// Env: `OXICLOUD_PLUGIN_MAX_INFLIGHT`.
+    pub max_inflight: u32,
+    /// The most any plugin may be given, by its author or an admin.
+    pub limit_ceilings: PluginLimitCeilings,
     /// Most idle worker processes kept per plugin. Concurrent invocations of
     /// one plugin beyond this start extra workers that exit when done.
     /// Default: 2. Env: `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN`.
@@ -4168,6 +4181,40 @@ pub struct PluginConfig {
     /// set by tests, which run inside a test harness binary. Not configurable
     /// from the environment.
     pub worker_exe: Option<PathBuf>,
+}
+
+/// Instance ceilings for per-plugin limits. The fuel refill ceiling is
+/// [`PluginConfig::fuel_refill_max_per_s`] and the concurrency ceiling is
+/// [`PluginConfig::max_concurrent_invocations`]; the rest live here.
+/// Env: `OXICLOUD_PLUGIN_LIMIT_MAX_<KEY>` (`MEMORY_PAGES`, `RUN_FUEL`,
+/// `RUN_TIMEOUT_MS`, `ACTION_TIMEOUT_MS`, `FUEL_CAPACITY`, `INFLIGHT`).
+#[derive(Debug, Clone)]
+pub struct PluginLimitCeilings {
+    /// Default: 4096 (256 MiB).
+    pub memory_pages: u32,
+    /// Default: 100 000 000 000.
+    pub run_fuel: u64,
+    /// Default: 600 000 (10 min).
+    pub run_timeout_ms: u64,
+    /// Default: 600 000 (10 min).
+    pub action_timeout_ms: u64,
+    /// Default: 1 000 000 000 000.
+    pub fuel_capacity: u64,
+    /// Default: 256.
+    pub max_inflight: u32,
+}
+
+impl Default for PluginLimitCeilings {
+    fn default() -> Self {
+        Self {
+            memory_pages: 4096,
+            run_fuel: 100_000_000_000,
+            run_timeout_ms: 600_000,
+            action_timeout_ms: 600_000,
+            fuel_capacity: 1_000_000_000_000,
+            max_inflight: 256,
+        }
+    }
 }
 
 impl Default for PluginConfig {
@@ -4195,6 +4242,10 @@ impl Default for PluginConfig {
             fuel_capacity: 10_000_000_000,
             fuel_refill_max_per_s: 20_000_000_000,
             hold_upgrades: true,
+            action_timeout_ms: 30_000,
+            max_concurrent_per_plugin: 4,
+            max_inflight: 16,
+            limit_ceilings: PluginLimitCeilings::default(),
             workers_per_plugin: 2,
             allow_partial_sandbox: false,
             worker_exe: None,
@@ -5777,6 +5828,38 @@ impl AppConfig {
             .plugins
             .fuel_refill_per_s
             .min(config.plugins.fuel_refill_max_per_s);
+        let env_u64 = |name: &str| env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
+        let small = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
+        if let Some(v) = env_u64("OXICLOUD_PLUGIN_ACTION_TIMEOUT_MS") {
+            config.plugins.action_timeout_ms = v.max(1);
+        }
+        if let Some(v) = env_u64("OXICLOUD_PLUGIN_MAX_CONCURRENT") {
+            config.plugins.max_concurrent_per_plugin = small(v);
+        }
+        if let Some(v) = env_u64("OXICLOUD_PLUGIN_MAX_INFLIGHT") {
+            config.plugins.max_inflight = small(v);
+        }
+        {
+            let c = &mut config.plugins.limit_ceilings;
+            if let Some(v) = env_u64("OXICLOUD_PLUGIN_LIMIT_MAX_MEMORY_PAGES") {
+                c.memory_pages = small(v);
+            }
+            if let Some(v) = env_u64("OXICLOUD_PLUGIN_LIMIT_MAX_RUN_FUEL") {
+                c.run_fuel = v.max(1);
+            }
+            if let Some(v) = env_u64("OXICLOUD_PLUGIN_LIMIT_MAX_RUN_TIMEOUT_MS") {
+                c.run_timeout_ms = v.max(1);
+            }
+            if let Some(v) = env_u64("OXICLOUD_PLUGIN_LIMIT_MAX_ACTION_TIMEOUT_MS") {
+                c.action_timeout_ms = v.max(1);
+            }
+            if let Some(v) = env_u64("OXICLOUD_PLUGIN_LIMIT_MAX_FUEL_CAPACITY") {
+                c.fuel_capacity = v.max(1);
+            }
+            if let Some(v) = env_u64("OXICLOUD_PLUGIN_LIMIT_MAX_INFLIGHT") {
+                c.max_inflight = small(v);
+            }
+        }
         if let Ok(mode) = env::var("OXICLOUD_PLUGIN_UPGRADE_MODE") {
             match mode.trim() {
                 "hold" => config.plugins.hold_upgrades = true,

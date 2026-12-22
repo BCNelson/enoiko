@@ -8,11 +8,12 @@
 //! [`crate::application::ports::plugin_ports::PluginDispatchPort`] trait, so the
 //! Extism types here never leak past the infrastructure boundary.
 
+pub mod decisions;
 pub mod delivery_queue;
 pub mod delivery_runner;
 pub mod executor;
-pub mod grants;
 pub mod host_calls;
+pub mod limits;
 pub mod log_retention_service;
 pub mod log_store;
 pub mod manager;
@@ -20,6 +21,7 @@ pub mod manifest;
 pub mod queue_monitor;
 pub mod runtime;
 pub mod scheduler;
+pub mod settings;
 pub mod worker;
 
 pub use log_retention_service::PluginLogMaintenanceService;

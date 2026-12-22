@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::decisions::{DecisionStore, PgDecisionStore};
 use super::delivery_queue::{PgDeliveryQueue, RetryPolicy};
-use super::grants::{GrantStore, PgGrantStore};
-use super::host_calls::{PluginCallService, test_actions};
+use super::host_calls::{PluginCallService, RunScope, test_actions};
 use super::runtime::HostBridge;
+use super::settings::SettingKind;
 use crate::application::ports::plugin_ports::DeliveryState;
 use crate::integration_test_support::test_db_url;
 
@@ -43,6 +44,19 @@ async fn fixture() -> Fixture {
     Fixture { pool, queue, calls }
 }
 
+/// A run scope declaring `declared`, with roomy limits and no settings.
+fn scope_declaring(declared: &[&str]) -> RunScope {
+    RunScope {
+        subscribes_call_completed: false,
+        declared: Arc::new(declared.iter().map(|s| s.to_string()).collect()),
+        settings: Arc::new(serde_json::Map::new()),
+        max_inflight: 16,
+        action_timeout: Duration::from_secs(300),
+    }
+}
+
+const ALL_TEST: [&str; 3] = ["test.echo", "test.sleep", "test.fail"];
+
 fn plugin() -> String {
     format!("test.calls.{}", Uuid::new_v4().simple())
 }
@@ -67,13 +81,24 @@ impl Fixture {
         declared: &[&str],
         run: Duration,
     ) -> Arc<dyn HostBridge> {
-        let declared = Arc::new(declared.iter().map(|s| s.to_string()).collect());
-        self.calls
-            .bridge_for(plugin_id, None, woken, declared, Instant::now() + run)
+        let mut scope = scope_declaring(declared);
+        scope.subscribes_call_completed = woken;
+        self.bridge_scoped(plugin_id, scope, run)
     }
 
-    fn grants(&self) -> PgGrantStore {
-        PgGrantStore::new(self.pool.clone())
+    /// A bridge with an explicit scope.
+    fn bridge_scoped(
+        &self,
+        plugin_id: &str,
+        scope: RunScope,
+        run: Duration,
+    ) -> Arc<dyn HostBridge> {
+        self.calls
+            .bridge_for(plugin_id, None, scope, Instant::now() + run)
+    }
+
+    fn grants(&self) -> PgDecisionStore {
+        PgDecisionStore::new(self.pool.clone())
     }
 
     /// The plugin's `plugin.call_completed` deliveries: (priority, payload),
@@ -96,6 +121,8 @@ impl Fixture {
             "plugin.deliveries",
             "plugin.grants",
             "plugin.upgrade_modes",
+            "plugin.limit_overrides",
+            "plugin.settings",
         ] {
             sqlx::query(&format!("DELETE FROM {table} WHERE plugin_id = $1"))
                 .bind(plugin_id)
@@ -544,7 +571,7 @@ async fn the_calls_fixture_runs_end_to_end_and_is_woken() {
     manager.set_call_service(f.calls.clone());
     manager.set_monitor(monitor.clone());
     // The fixture calls both; required, so it is inactive until granted.
-    manager.set_grant_store(Arc::new(f.grants()));
+    manager.set_decision_store(Arc::new(f.grants()));
     f.grants()
         .decide(
             &p,
@@ -656,7 +683,7 @@ async fn a_revoked_permission_refuses_the_next_call_of_a_run_in_progress() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_grant_store_round_trips_and_forgets() {
+async fn the_decision_store_round_trips_and_forgets() {
     use crate::application::ports::plugin_ports::UpgradeMode::ApplyDenied;
     let f = fixture().await;
     let p = plugin();
@@ -685,6 +712,155 @@ async fn the_grant_store_round_trips_and_forgets() {
     store.set_mode(&p, None, None).await.unwrap();
     let mine = store.load_all().await.unwrap().remove(&p).unwrap();
     assert_eq!(mine.mode, None, "clearing returns to the instance default");
+
+    store.forget(&p).await.unwrap();
+    assert!(!store.load_all().await.unwrap().contains_key(&p));
+    f.cleanup(&p).await;
+}
+
+// Step 5 (limits): `max_inflight` caps a plugin's pending + running calls,
+// counted in the database so it holds across instances. A retried call
+// (same key) is not new, so a run retried while its own calls are running
+// is never refused for them: the cap must not break idempotent retries.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inflight_cap_refuses_new_calls_but_not_retried_ones() {
+    let f = fixture().await;
+    let p = plugin();
+    f.grants()
+        .decide(&p, &ALL_TEST.map(|x| (x.to_string(), true)), None)
+        .await
+        .unwrap();
+    let mut scope = scope_declaring(&ALL_TEST);
+    scope.max_inflight = 1;
+    let b = f.bridge_scoped(&p, scope, Duration::from_secs(10));
+
+    let first = host(
+        &b,
+        "call",
+        json!({ "action": "test.sleep", "args": { "ms": 2000 }, "key": "a" }),
+    )
+    .await;
+    assert!(first["call_id"].is_string(), "{first}");
+    let second = host(
+        &b,
+        "call",
+        json!({ "action": "test.sleep", "args": { "ms": 1 }, "key": "b" }),
+    )
+    .await;
+    assert_eq!(code(&second), "too_many_inflight");
+    let unkeyed = host(&b, "call", json!({ "action": "test.echo" })).await;
+    assert_eq!(code(&unkeyed), "too_many_inflight");
+    let retried = host(
+        &b,
+        "call",
+        json!({ "action": "test.sleep", "args": { "ms": 2000 }, "key": "a" }),
+    )
+    .await;
+    assert_eq!(retried["call_id"], first["call_id"], "{retried}");
+    f.cleanup(&p).await;
+}
+
+// Step 5 (limits): the action timeout is the plugin's `action_timeout_ms`,
+// stored on the call when it is made (a call outlives its run and may be
+// executed by recovery on another instance). It replaced a fixed 300 s;
+// a regression back to a constant would let this sleep finish as `done`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_action_past_the_plugins_timeout_fails_as_action_timeout() {
+    let f = fixture().await;
+    let p = plugin();
+    f.grants()
+        .decide(&p, &ALL_TEST.map(|x| (x.to_string(), true)), None)
+        .await
+        .unwrap();
+    let mut scope = scope_declaring(&ALL_TEST);
+    scope.action_timeout = Duration::from_millis(100);
+    let b = f.bridge_scoped(&p, scope, Duration::from_secs(10));
+    let r = host(
+        &b,
+        "call",
+        json!({ "action": "test.sleep", "args": { "ms": 3000 }, "key": "t" }),
+    )
+    .await;
+    let stored: i64 =
+        sqlx::query_scalar("SELECT timeout_ms FROM plugin.calls WHERE plugin_id = $1")
+            .bind(&p)
+            .fetch_one(f.pool.as_ref())
+            .await
+            .unwrap();
+    assert_eq!(stored, 100);
+    let w = host(
+        &b,
+        "call_wait",
+        json!({ "ids": [r["call_id"]], "mode": "all", "timeout_ms": 5000 }),
+    )
+    .await;
+    assert_eq!(w["states"][0]["state"], "failed", "{w}");
+    assert_eq!(w["states"][0]["error"]["code"], "action_timeout");
+    f.cleanup(&p).await;
+}
+
+// Step 5 (settings): the `settings` host call answers what the run started
+// with, so a plugin reads its configuration without a permission and an
+// admin's edit applies from the next run, never halfway through one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_settings_op_returns_the_runs_settings() {
+    let f = fixture().await;
+    let p = plugin();
+    let mut scope = scope_declaring(&[]);
+    scope.settings = Arc::new(
+        [
+            ("links".to_string(), json!("disable")),
+            ("who".to_string(), Value::Null),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let b = f.bridge_scoped(&p, scope, Duration::from_secs(10));
+    let r = host(&b, "settings", json!({})).await;
+    assert_eq!(r, json!({ "links": "disable", "who": null }));
+    f.cleanup(&p).await;
+}
+
+// Step 5: limit overrides and settings values are admin decisions kept with
+// the grants, and removing the plugin forgets them too (a reinstall starts
+// clean rather than inheriting an old override).
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_and_settings_round_trip_and_are_forgotten() {
+    let f = fixture().await;
+    let p = plugin();
+    let store = f.grants();
+    store
+        .set_limits(
+            &p,
+            &[
+                ("run_fuel".into(), Some(7)),
+                ("max_inflight".into(), Some(3)),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .set_limits(&p, &[("max_inflight".into(), None)], None)
+        .await
+        .unwrap();
+    store
+        .set_settings(&p, &[("links".into(), Some(json!("keep")))], None)
+        .await
+        .unwrap();
+    let all = store.load_all().await.unwrap();
+    let mine = &all[&p];
+    assert_eq!(mine.limits.get("run_fuel"), Some(&7));
+    assert_eq!(mine.limits.get("max_inflight"), None);
+    assert_eq!(mine.settings.get("links"), Some(&json!("keep")));
+
+    // A group setting is checked against auth.subject_groups.
+    assert!(
+        !store
+            .subject_exists(SettingKind::Group, Uuid::new_v4())
+            .await
+            .unwrap()
+    );
 
     store.forget(&p).await.unwrap();
     assert!(!store.load_all().await.unwrap().contains_key(&p));

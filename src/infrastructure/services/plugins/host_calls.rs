@@ -27,11 +27,10 @@ use crate::application::ports::plugin_ports::{
     ActionContext, ActionFailure, EVENT_PLUGIN_CALL_COMPLETED, KNOWN_PERMISSIONS, PluginAction,
 };
 
-/// Longest an action may run before it is failed as `timeout`.
-const ACTION_TIMEOUT: Duration = Duration::from_secs(300);
-/// The lease a running action holds: its timeout plus slack. Expired means
-/// the server running it is gone.
-const ACTION_LEASE: Duration = Duration::from_secs(360);
+/// What a running action's lease adds to its timeout. An expired lease
+/// means the server running it is gone. (The timeout itself is the
+/// plugin's `action_timeout_ms` limit, stored on the call row.)
+const LEASE_SLACK: Duration = Duration::from_secs(60);
 /// A pending call older than this was not picked up by the server that
 /// accepted it (it died first), so recovery starts it.
 const PENDING_GRACE: Duration = Duration::from_secs(30);
@@ -102,6 +101,22 @@ impl From<sqlx::Error> for Refusal {
 
 type OpResult = Result<Value, Refusal>;
 
+/// What one run may do, fixed when it starts: the running version's
+/// declarations and settings, and the plugin's limits.
+#[derive(Clone)]
+pub struct RunScope {
+    /// Whether `wake_on` may be used.
+    pub subscribes_call_completed: bool,
+    /// What the manifest declares; a `call` outside it is refused.
+    pub declared: Arc<BTreeSet<String>>,
+    /// What the `settings` host call answers.
+    pub settings: Arc<serde_json::Map<String, Value>>,
+    /// Calls pending or running at once; past it `call` is refused.
+    pub max_inflight: u32,
+    /// How long each action this run submits may execute.
+    pub action_timeout: Duration,
+}
+
 /// Owns call execution and answers host calls.
 pub struct PluginCallService {
     pool: Arc<PgPool>,
@@ -145,16 +160,14 @@ impl PluginCallService {
         self: &Arc<Self>,
         plugin_id: &str,
         delivery_id: Option<Uuid>,
-        subscribes_call_completed: bool,
-        declared: Arc<BTreeSet<String>>,
+        scope: RunScope,
         run_deadline: Instant,
     ) -> Arc<dyn HostBridge> {
         Arc::new(RunHost {
             svc: self.clone(),
             plugin_id: plugin_id.to_string(),
             delivery_id,
-            subscribes_call_completed,
-            declared,
+            scope,
             run_deadline,
         })
     }
@@ -163,7 +176,7 @@ impl PluginCallService {
     /// declare, or one the admin has not granted. Read from the database on
     /// every call, so a revocation stops the very next one, even mid-run.
     async fn check_permission(&self, run: &RunHost, action: &str) -> Result<(), Refusal> {
-        let reason = if !run.declared.contains(action) {
+        let reason = if !run.scope.declared.contains(action) {
             "not_declared"
         } else {
             let granted: Option<bool> = sqlx::query_scalar(
@@ -244,10 +257,16 @@ impl PluginCallService {
             ));
         }
 
+        // Inserted only while the plugin is under its in-flight cap. A call
+        // whose key already exists is not new, so it never counts against
+        // the cap: retrying a run must not be refused for its own calls.
         let id = Uuid::new_v4();
         let inserted: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO plugin.calls (id, plugin_id, action, args, idempotency_key, delivery_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
+            "INSERT INTO plugin.calls
+                    (id, plugin_id, action, args, idempotency_key, delivery_id, timeout_ms)
+             SELECT $1, $2, $3, $4, $5, $6, $7
+              WHERE (SELECT count(*) FROM plugin.calls
+                      WHERE plugin_id = $2 AND state IN ('pending', 'running')) < $8
              ON CONFLICT (plugin_id, idempotency_key) WHERE idempotency_key IS NOT NULL
              DO NOTHING
              RETURNING id",
@@ -258,6 +277,13 @@ impl PluginCallService {
         .bind(&args)
         .bind(&req.key)
         .bind(run.delivery_id)
+        .bind(
+            run.scope
+                .action_timeout
+                .as_millis()
+                .clamp(1, i64::MAX as u128) as i64,
+        )
+        .bind(i64::from(run.scope.max_inflight))
         .fetch_optional(self.pool.as_ref())
         .await?;
 
@@ -269,16 +295,31 @@ impl PluginCallService {
 
         // The key exists: the same request is the same call; a different one
         // is a conflict. jsonb equality is semantic (key order ignored).
-        let existing = sqlx::query(
-            "SELECT id, (action = $3 AND args = $4) AS same
-               FROM plugin.calls WHERE plugin_id = $1 AND idempotency_key = $2",
-        )
-        .bind(&run.plugin_id)
-        .bind(&req.key)
-        .bind(&req.action)
-        .bind(&args)
-        .fetch_one(self.pool.as_ref())
-        .await?;
+        let existing = match &req.key {
+            Some(key) => {
+                sqlx::query(
+                    "SELECT id, (action = $3 AND args = $4) AS same
+                       FROM plugin.calls WHERE plugin_id = $1 AND idempotency_key = $2",
+                )
+                .bind(&run.plugin_id)
+                .bind(key)
+                .bind(&req.action)
+                .bind(&args)
+                .fetch_optional(self.pool.as_ref())
+                .await?
+            }
+            None => None,
+        };
+        // Nothing inserted and no existing call: the cap refused it.
+        let Some(existing) = existing else {
+            return Err(Refusal::new(
+                "too_many_inflight",
+                format!(
+                    "{} calls are already pending or running (the plugin's max_inflight)",
+                    run.scope.max_inflight
+                ),
+            ));
+        };
         if existing.get::<bool, _>("same") {
             Ok(json!({ "call_id": existing.get::<Uuid, _>("id") }))
         } else {
@@ -359,7 +400,7 @@ impl PluginCallService {
             priority: i64,
             tag: Option<String>,
         }
-        if !run.subscribes_call_completed {
+        if !run.scope.subscribes_call_completed {
             return Err(Refusal::new(
                 "not_subscribed",
                 format!("subscribe to '{EVENT_PLUGIN_CALL_COMPLETED}' to be woken"),
@@ -443,12 +484,12 @@ impl PluginCallService {
         let claimed = sqlx::query(
             "UPDATE plugin.calls
                 SET state = 'running', started_at = now(),
-                    lease_until = now() + make_interval(secs => $2)
+                    lease_until = now() + make_interval(secs => timeout_ms / 1000.0 + $2)
               WHERE id = $1 AND state = 'pending'
-          RETURNING plugin_id, action, args",
+          RETURNING plugin_id, action, args, timeout_ms",
         )
         .bind(id)
-        .bind(ACTION_LEASE.as_secs_f64())
+        .bind(LEASE_SLACK.as_secs_f64())
         .fetch_optional(self.pool.as_ref())
         .await;
         let row = match claimed {
@@ -465,6 +506,7 @@ impl PluginCallService {
         };
         let action_name: String = row.get("action");
         let args: Value = row.get("args");
+        let timeout = Duration::from_millis(row.get::<i64, _>("timeout_ms").max(1) as u64);
 
         let outcome = match self.actions.get(&action_name) {
             // Unregistered since submission (a downgrade).
@@ -472,10 +514,14 @@ impl PluginCallService {
                 "unknown_action",
                 format!("'{action_name}' is no longer available"),
             )),
-            Some(action) => match tokio::time::timeout(ACTION_TIMEOUT, action.execute(&ctx, args))
-                .await
-            {
-                Err(_) => Finish::Failed(ActionFailure::new("timeout", "the action took too long")),
+            Some(action) => match tokio::time::timeout(timeout, action.execute(&ctx, args)).await {
+                Err(_) => Finish::Failed(ActionFailure::new(
+                    "action_timeout",
+                    format!(
+                        "the action ran past the plugin's action_timeout_ms ({} ms)",
+                        timeout.as_millis()
+                    ),
+                )),
                 Ok(Err(f)) => Finish::Failed(f),
                 Ok(Ok(result)) if result.to_string().len() > MAX_RESULT_BYTES => {
                     Finish::Failed(ActionFailure::new(
@@ -776,9 +822,7 @@ struct RunHost {
     svc: Arc<PluginCallService>,
     plugin_id: String,
     delivery_id: Option<Uuid>,
-    subscribes_call_completed: bool,
-    /// What the running version's manifest declares.
-    declared: Arc<BTreeSet<String>>,
+    scope: RunScope,
     run_deadline: Instant,
 }
 
@@ -799,6 +843,8 @@ impl HostBridge for RunHost {
                 "call_cancel" => svc.op_call_cancel(self, req).await,
                 "wake_on" => svc.op_wake_on(self, req).await,
                 "wake_cancel" => svc.op_wake_cancel(self, req).await,
+                // The settings the run started with; no database read.
+                "settings" => Ok(Value::Object((*self.scope.settings).clone())),
                 other => Err(Refusal::new(
                     "unknown_op",
                     format!("no host call '{other}'"),

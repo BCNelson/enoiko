@@ -640,3 +640,129 @@ async fn a_reinstall_after_remove_starts_undecided() {
         .unwrap();
     assert_eq!(grant_of(&info, "test.echo"), GrantState::Undecided);
 }
+
+// ---- step 5: limits and settings -------------------------------------------
+
+fn with_extra(version: &str, extra: &str) -> String {
+    format!("{}\n{extra}", v1_manifest(version, &[]))
+}
+
+fn limit_of<'a>(
+    info: &'a crate::application::ports::plugin_ports::PluginInfo,
+    key: &str,
+) -> &'a crate::application::ports::plugin_ports::LimitInfo {
+    info.limits.iter().find(|l| l.key == key).unwrap()
+}
+
+fn setting_of<'a>(
+    info: &'a crate::application::ports::plugin_ports::PluginInfo,
+    key: &str,
+) -> &'a crate::application::ports::plugin_ports::SettingInfo {
+    info.settings.iter().find(|s| s.key == key).unwrap()
+}
+
+// The effective limit is override > recommendation > default, capped at the
+// instance ceiling, and a capped value says so: the admin must be told that
+// what runs is below what the plugin needs (docs/plan § Limits).
+#[tokio::test]
+async fn limits_resolve_override_then_recommendation_then_default_and_report_the_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    let info = mgr
+        .install(
+            &with_extra(
+                "0.1.0",
+                "[limits]\nrun_timeout_ms = 2000\nmax_inflight = 999\n",
+            ),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    let t = limit_of(&info, "run_timeout_ms");
+    assert_eq!(
+        (t.recommended, t.effective, t.capped),
+        (Some(2000), 2000, false)
+    );
+    let m = limit_of(&info, "memory_pages");
+    assert_eq!(
+        (m.recommended, m.effective),
+        (None, cfg().max_memory_pages as u64)
+    );
+    let i = limit_of(&info, "max_inflight");
+    assert!(i.capped, "999 is over the default ceiling of 256");
+    assert_eq!(i.effective, i.ceiling);
+
+    let mut changes = std::collections::BTreeMap::new();
+    changes.insert("run_timeout_ms".to_string(), Some(500));
+    let info = mgr.set_limits(ID, changes, admin()).await.unwrap();
+    let t = limit_of(&info, "run_timeout_ms");
+    assert_eq!((t.override_value, t.effective), (Some(500), 500));
+    assert!(t.below_recommendation);
+
+    let mut changes = std::collections::BTreeMap::new();
+    changes.insert("run_timeout_ms".to_string(), None);
+    let info = mgr.set_limits(ID, changes, admin()).await.unwrap();
+    assert_eq!(limit_of(&info, "run_timeout_ms").effective, 2000);
+
+    for bad in [("no_such", Some(1)), ("run_fuel", Some(0))] {
+        let mut changes = std::collections::BTreeMap::new();
+        changes.insert(bad.0.to_string(), bad.1);
+        let err = mgr.set_limits(ID, changes, admin()).await.unwrap_err();
+        assert_eq!(err.reason(), "invalid_value", "{bad:?}");
+    }
+}
+
+// Settings are a schema the admin UI renders; every write is checked
+// against it, so a plugin never reads a value its own schema refuses.
+#[tokio::test]
+async fn settings_are_checked_against_the_schema_and_survive_an_upgrade_that_narrows_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = ExtismPluginManager::load_from_dir(cfg(), tmp.path(), InProcessExecutor::factory());
+    let schema = |opts: &str| {
+        format!(
+            "[settings]\nlinks = {{ type = \"choice\", label = \"Links\", options = [{opts}], default = \"disable\" }}\n"
+        )
+    };
+    let info = mgr
+        .install(
+            &with_extra("0.1.0", &schema("\"disable\", \"keep\"")),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        setting_of(&info, "links").value,
+        serde_json::json!("disable")
+    );
+
+    let set = |k: &str, v: serde_json::Value| {
+        let mut m = serde_json::Map::new();
+        m.insert(k.to_string(), v);
+        m
+    };
+    let info = mgr
+        .set_settings(ID, set("links", serde_json::json!("keep")), admin())
+        .await
+        .unwrap();
+    assert!(setting_of(&info, "links").is_set);
+    for bad in [
+        set("links", serde_json::json!("delete")),
+        set("links", serde_json::json!(3)),
+        set("nope", serde_json::json!("x")),
+    ] {
+        let err = mgr.set_settings(ID, bad, admin()).await.unwrap_err();
+        assert_eq!(err.reason(), "invalid_value");
+    }
+
+    // 0.2.0 drops "keep": the stored value is kept but not used.
+    let info = mgr
+        .install(
+            &with_extra("0.2.0", &schema("\"disable\"")),
+            fixture("calls.wasm"),
+        )
+        .await
+        .unwrap();
+    let s = setting_of(&info, "links");
+    assert_eq!(s.value, serde_json::json!("disable"));
+    assert!(s.stored_invalid);
+}

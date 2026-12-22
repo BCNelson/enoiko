@@ -103,6 +103,8 @@
 	import AdminJobsPanel from '$lib/components/AdminJobsPanel.svelte';
 	import PluginQueuePanel from '$lib/components/PluginQueuePanel.svelte';
 	import PluginPermissionsPanel from '$lib/components/PluginPermissionsPanel.svelte';
+	import PluginLimitsPanel from '$lib/components/PluginLimitsPanel.svelte';
+	import PluginSettingsPanel from '$lib/components/PluginSettingsPanel.svelte';
 	import { needsConsent, pluginStatus, type PluginStatus } from '$lib/utils/pluginStatus';
 	import AdminDrivePoliciesPanel from '$lib/components/AdminDrivePoliciesPanel.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
@@ -5470,7 +5472,9 @@
 
 		{#if logsPlugin}
 			<PluginPermissionsPanel plugin={logsPlugin} onchange={onPluginChanged} />
-			<PluginQueuePanel pluginId={logsPlugin.id} />
+			<PluginSettingsPanel plugin={logsPlugin} onchange={onPluginChanged} />
+			<PluginLimitsPanel plugin={logsPlugin} onchange={onPluginChanged} />
+			<PluginQueuePanel pluginId={logsPlugin.id} onchange={onPluginChanged} />
 		{/if}
 
 		<div class="logs-toolbar">
