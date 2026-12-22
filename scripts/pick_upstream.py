@@ -135,6 +135,34 @@ def main() -> int:
     run("git", "worktree", "add", "-b", branch, str(wt), "origin/main", capture=False)
     print(f"  worktree: {wt}  branch: {branch}")
 
+    # `just check` runs `cargo clippy --all-features`, which enables
+    # `bundled-assets`, whose build.rs PANICS without `static-dist/index.html`.
+    # A fresh worktree never has one — it is a build artefact, gitignored — so
+    # the obvious verification command fails for a reason that has nothing to do
+    # with the pick. Link the caller's build output when there is one.
+    #
+    # The link must ALSO be excluded explicitly. `.gitignore` says
+    # `/static-dist/` with a trailing slash, which matches a DIRECTORY — and a
+    # symlink is a FILE, so the pattern misses it: the worktree reports
+    # `?? static-dist` while the main checkout, holding a real directory, is
+    # clean. The worktree's own `info/exclude` is local, uncommittable, and
+    # does match a symlink.
+    src_dist = Path("static-dist").resolve()
+    if (src_dist / "index.html").exists() and not (wt / "static-dist").exists():
+        (wt / "static-dist").symlink_to(src_dist, target_is_directory=True)
+        excl = Path(git("-C", str(wt), "rev-parse", "--path-format=absolute",
+                        "--git-path", "info/exclude"))
+        excl.parent.mkdir(parents=True, exist_ok=True)
+        with excl.open("a", encoding="utf-8") as fh:
+            fh.write("\n# scripts/pick_upstream.py: the symlink is a FILE, so\n"
+                     "# .gitignore's `/static-dist/` directory pattern misses it.\n"
+                     "static-dist\n")
+        print(f"  linked static-dist -> {src_dist} (so --all-features can build)")
+    elif not (src_dist / "index.html").exists():
+        print("  note: no static-dist/ here either — `just check` will fail on "
+              "`bundled-assets`; use `cargo check --features dev`, or run "
+              "`just fe-build` first")
+
     # 5. pick every commit of the PR, oldest first.
     shas = git("rev-list", "--reverse", f"origin/main..{tip}").split()
     if not shas:
@@ -170,7 +198,10 @@ def main() -> int:
 
     print("\n  Done. NOT rebased and NO pull request opened — both are deliberate.")
     print("  Next:")
-    print(f"    1. build it:  cd {wt} && just check")
+    linked = (wt / "static-dist").exists()
+    print(f"    1. build it:  cd {wt} && "
+          + ("just check" if linked
+             else "cargo check --features dev   # --all-features needs static-dist/"))
     print("    2. read the diff against our own code, not just upstream's intent")
     # The row is printed FILLED IN, not as a template. A placeholder is an
     # invitation to paste it unedited, and `<sha>` in the ledger is worse than
