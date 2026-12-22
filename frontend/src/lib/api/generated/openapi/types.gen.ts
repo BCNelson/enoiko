@@ -2442,6 +2442,8 @@ export type EditorUrlResponse = {
      * Seconds until `access_token` expires.
      */
     access_token_ttl: number;
+    action: string;
+    convert_targets?: Array<string>;
     /**
      * The host page to load in an iframe, on OUR origin.
      */

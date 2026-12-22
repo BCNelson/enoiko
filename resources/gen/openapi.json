@@ -21595,7 +21595,8 @@
         "required": [
           "editor_url",
           "access_token",
-          "access_token_ttl"
+          "access_token_ttl",
+          "action"
         ],
         "properties": {
           "access_token": {
@@ -21606,6 +21607,15 @@
             "type": "integer",
             "format": "int64",
             "description": "Seconds until `access_token` expires."
+          },
+          "action": {
+            "type": "string"
+          },
+          "convert_targets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "editor_url": {
             "type": "string",
