@@ -31,6 +31,25 @@ What is applied most often while writing code, with the full statement in
 
 Where two conflict, resilience and security win, and the cost is documented.
 
+**Before proposing a change — yours or anyone's — check it against
+[`GOVERNANCE.md`](GOVERNANCE.md) § "Important axes when reviewing."** It is the
+same four axes in the form a review needs them, plus three more that apply
+directly to an agent's output:
+
+- **covered by tests** — a regression ships with a pin that would have caught
+  it, in the SAME change (§ "Every regression gets its own coverage" below says
+  which layer);
+- **maintainability** — never duplicate logic; extract before the second call
+  site (§ "Code duplication" below names the home per layer);
+- **enjoyment** — when reviewing someone's work, say what is good before what
+  is wrong and explain the *why* rather than issuing a verdict. Contributors
+  here are unpaid; a correct review delivered badly has done half its job.
+
+Reviewing a diff against those axes is not the same as reading it. Name the
+axis a finding belongs to, and say which you checked and found nothing on —
+"no data-loss path, AuthZ in the service layer, tests present" is a review;
+"looks good" is not.
+
 # Architecture
 
 This project is split into two parts:
