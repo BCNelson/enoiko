@@ -1140,8 +1140,10 @@ impl AppServiceFactory {
     /// `#[cfg(feature = "plugins")]` is confined to this body. Both are `None`
     /// when the feature is off or `OXICLOUD_ENABLE_PLUGINS` is false.
     #[allow(clippy::type_complexity)]
+    #[cfg_attr(not(feature = "plugins"), allow(unused_variables))]
     fn create_plugin_ports(
         &self,
+        maintenance_pool: &Arc<PgPool>,
     ) -> (
         Option<Arc<dyn crate::application::ports::plugin_ports::PluginDispatchPort>>,
         Option<Arc<dyn crate::application::ports::plugin_ports::PluginManagementPort>>,
@@ -1195,15 +1197,38 @@ impl AppServiceFactory {
                     ),
                 }
 
-                let manager = Arc::new(
+                use crate::infrastructure::services::plugins::delivery_queue::{
+                    PgDeliveryQueue, RetryPolicy,
+                };
+                // Events become durable deliveries (`plugin.deliveries`),
+                // drained by the runner below with retries. Background work:
+                // the maintenance pool.
+                let queue = Arc::new(PgDeliveryQueue::new(
+                    maintenance_pool.clone(),
+                    RetryPolicy {
+                        max_attempts: plugin_config.max_attempts.max(1) as i32,
+                        ..RetryPolicy::default()
+                    },
+                ));
+                let max_concurrent = plugin_config.max_concurrent_invocations;
+                let delivery_retention_days = plugin_config.delivery_retention_days;
+
+                let mut manager =
                     crate::infrastructure::services::plugins::ExtismPluginManager::load_from_dir(
                         plugin_config,
                         &dir,
                         // Every plugin runs in a sandboxed worker process;
                         // there is no in-process mode in production.
                         crate::infrastructure::services::plugins::worker::supervisor::WorkerExecutor::factory(),
-                    ),
-                );
+                    );
+                manager.set_delivery_queue(queue.clone());
+                let manager = Arc::new(manager);
+                crate::infrastructure::services::plugins::delivery_runner::DeliveryRunner::new(
+                    queue.clone(),
+                    manager.clone(),
+                    max_concurrent,
+                )
+                .start();
                 tracing::info!(
                     target: "oxicloud::plugins",
                     loaded = manager.loaded_count(),
@@ -1224,6 +1249,7 @@ impl AppServiceFactory {
                     management.clone(),
                     6, // hours between sweeps
                 )
+                .with_delivery_retention(queue, delivery_retention_days)
                 .start();
 
                 // Periodic idle-eviction of cached compiled modules: frees the
@@ -2387,7 +2413,7 @@ impl AppServiceFactory {
         // auth-services wiring below) and the management port (stored on
         // AppState for the admin API). Created once so plugins load exactly once
         // regardless of how many events they observe.
-        let (plugin_dispatch, plugin_management) = self.create_plugin_ports();
+        let (plugin_dispatch, plugin_management) = self.create_plugin_ports(&maintenance_pool);
 
         // 4. Application services (with trash + authz already wired)
         // External mount registry + router. Built before the application

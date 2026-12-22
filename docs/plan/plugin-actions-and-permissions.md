@@ -690,6 +690,16 @@ about what is repeated, skipped or resumed.
    and auto-disable (they need the durable queue, step 1).
 1. Durable queue, outbox enqueue, retries and delivery states, with v0
    handlers moved onto it (behaviour unchanged apart from retries).
+   **Done**: `plugin.deliveries`, `delivery_queue.rs` (claim with lease and
+   `SKIP LOCKED`, `enqueue_in_tx` for the outbox), `delivery_runner.rs`
+   (round-robin across plugins, `max_concurrent_invocations` cap, lease
+   recovery), admin `GET …/deliveries` and `POST …/{id}/retry|cancel`.
+   v0 producers dispatch after their own commit, so they enqueue in a
+   transaction of their own; a crash in that gap loses the event, as before.
+   Producers added from here on (the SCIM lifecycle events) use
+   `enqueue_in_tx`. A disabled plugin's deliveries wait until it is
+   re-enabled; a removed plugin's are cancelled. The admin queue view (UI)
+   comes with step 3.
 2. Async calls: call rows, `call` / `call_status` / `call_wait` /
    `call_cancel`, idempotency keys, `wake_on` / `wake_cancel`,
    `plugin.call_completed`, and `Subject::Plugin`. Then the SDK's

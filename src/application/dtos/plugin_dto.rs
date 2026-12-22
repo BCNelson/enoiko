@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
-use crate::application::ports::plugin_ports::{LogEntry, LogPage, PluginInfo, RetentionSettings};
+use crate::application::ports::plugin_ports::{
+    DeliveryInfo, DeliveryState, LogEntry, LogPage, PluginInfo, RetentionSettings,
+};
 
 /// A single installed plugin as returned by `GET /api/admin/plugins`.
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -132,4 +134,54 @@ impl From<PluginRetentionDto> for RetentionSettings {
             max_bytes: d.max_bytes,
         }
     }
+}
+
+/// One event delivery to a plugin, for the admin queue view.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct PluginDeliveryDto {
+    pub id: uuid::Uuid,
+    pub event: String,
+    pub invocation_id: String,
+    pub user_id: Option<String>,
+    /// `queued` | `running` | `done` | `retrying` | `stuck` | `cancelled`.
+    pub state: DeliveryState,
+    pub priority: i16,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    /// When a `queued` or `retrying` delivery may next run.
+    pub next_attempt_at: chrono::DateTime<chrono::Utc>,
+    /// Stable outcome key of the last failed attempt (`trap`, `timeout`, …).
+    pub last_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl From<DeliveryInfo> for PluginDeliveryDto {
+    fn from(d: DeliveryInfo) -> Self {
+        Self {
+            id: d.id,
+            event: d.event,
+            invocation_id: d.invocation_id,
+            user_id: d.user_id,
+            state: d.state,
+            priority: d.priority,
+            attempts: d.attempts,
+            max_attempts: d.max_attempts,
+            next_attempt_at: d.next_attempt_at,
+            last_reason: d.last_reason,
+            last_error: d.last_error,
+            created_at: d.created_at,
+            finished_at: d.finished_at,
+        }
+    }
+}
+
+/// Query string for `GET /api/admin/plugins/{id}/deliveries`.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct PluginDeliveryQueryDto {
+    /// Keep only deliveries in this state.
+    pub state: Option<DeliveryState>,
+    /// Max deliveries to return, newest first (default 50, at most 500).
+    pub limit: Option<usize>,
 }

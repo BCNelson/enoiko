@@ -49,6 +49,12 @@ pub fn event_export_name(event: &str) -> String {
 /// dispatch an event to every subscribed plugin. Dispatch is fire-and-forget —
 /// the implementation owns all isolation, timeouts, and fault handling, and the
 /// caller (a lifecycle hook bridge) never awaits it.
+///
+/// In production "dispatch" means "enqueue a durable delivery per subscribed
+/// plugin" (`plugin.deliveries`); a runner executes them with retries. A
+/// producer running inside a database transaction should write its deliveries
+/// in that transaction instead (the outbox: see
+/// `infrastructure::services::plugins::delivery_queue::enqueue_in_tx`).
 pub trait PluginDispatchPort: Send + Sync + 'static {
     /// Dispatch an event to every plugin subscribed to `event.name`.
     fn dispatch(&self, event: PluginEvent);
@@ -109,6 +115,92 @@ pub trait PluginManagementPort: Send + Sync + 'static {
     /// tailing. Callers filter by `plugin_id`. A lagging receiver loses the
     /// oldest buffered events (`RecvError::Lagged`) but never blocks the writer.
     fn subscribe_logs(&self) -> broadcast::Receiver<PluginLogEvent>;
+
+    /// A plugin's event deliveries, newest first, optionally in one state.
+    /// `NotFound` if no such plugin is installed.
+    async fn list_deliveries(
+        &self,
+        id: &str,
+        state: Option<DeliveryState>,
+        limit: usize,
+    ) -> Result<Vec<DeliveryInfo>, PluginMgmtError>;
+
+    /// Queue a `stuck` or `retrying` delivery to run again now, with a fresh
+    /// attempt budget. `NotFound` unless the delivery belongs to this plugin
+    /// and is in one of those states.
+    async fn retry_delivery(
+        &self,
+        id: &str,
+        delivery_id: uuid::Uuid,
+    ) -> Result<(), PluginMgmtError>;
+
+    /// Cancel a delivery that has not finished (`queued`, `retrying` or
+    /// `stuck`). A running one cannot be cancelled. `NotFound` otherwise.
+    async fn cancel_delivery(
+        &self,
+        id: &str,
+        delivery_id: uuid::Uuid,
+    ) -> Result<(), PluginMgmtError>;
+}
+
+/// Where one event delivery to one plugin is.
+/// `queued → running → done | retrying → … | stuck`, and `cancelled` from any
+/// unfinished state. See the `plugin.deliveries` migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Queued,
+    Running,
+    Done,
+    Retrying,
+    Stuck,
+    Cancelled,
+}
+
+impl DeliveryState {
+    pub const ALL: [DeliveryState; 6] = [
+        DeliveryState::Queued,
+        DeliveryState::Running,
+        DeliveryState::Done,
+        DeliveryState::Retrying,
+        DeliveryState::Stuck,
+        DeliveryState::Cancelled,
+    ];
+
+    /// The value stored in `plugin.deliveries.state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeliveryState::Queued => "queued",
+            DeliveryState::Running => "running",
+            DeliveryState::Done => "done",
+            DeliveryState::Retrying => "retrying",
+            DeliveryState::Stuck => "stuck",
+            DeliveryState::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|st| st.as_str() == s)
+    }
+}
+
+/// One delivery, as the admin view shows it.
+#[derive(Debug, Clone)]
+pub struct DeliveryInfo {
+    pub id: uuid::Uuid,
+    pub event: String,
+    pub invocation_id: String,
+    pub user_id: Option<String>,
+    pub state: DeliveryState,
+    pub priority: i16,
+    pub attempts: i32,
+    pub max_attempts: i32,
+    pub next_attempt_at: chrono::DateTime<chrono::Utc>,
+    /// Stable outcome key of the last failed attempt (`trap`, `timeout`, …).
+    pub last_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A single structured log entry — both the on-disk JSONL row and the unit the

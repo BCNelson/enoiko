@@ -10,8 +10,8 @@ use axum::{
 use crate::application::dtos::drive_dto::DriveDto;
 use crate::application::dtos::grant_dto::{GrantDto, RoleDto, SubjectDto, SubjectTypeDto};
 use crate::application::dtos::plugin_dto::{
-    PluginInfoDto, PluginLogEntryDto, PluginLogPageDto, PluginLogQueryDto, PluginRetentionDto,
-    SetEnabledDto,
+    PluginDeliveryDto, PluginDeliveryQueryDto, PluginInfoDto, PluginLogEntryDto, PluginLogPageDto,
+    PluginLogQueryDto, PluginRetentionDto, SetEnabledDto,
 };
 use crate::application::dtos::session_dto::SessionsPageDto;
 use crate::application::dtos::settings_dto::{
@@ -191,6 +191,16 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
         .route("/plugins/{id}/logs/stream", get(stream_plugin_logs))
         .route("/plugins/{id}/retention", get(get_plugin_retention))
         .route("/plugins/{id}/retention", put(set_plugin_retention))
+        // The durable delivery queue: inspect, and retry or cancel what is stuck.
+        .route("/plugins/{id}/deliveries", get(list_plugin_deliveries))
+        .route(
+            "/plugins/{id}/deliveries/{delivery_id}/retry",
+            post(retry_plugin_delivery),
+        )
+        .route(
+            "/plugins/{id}/deliveries/{delivery_id}/cancel",
+            post(cancel_plugin_delivery),
+        )
         // Search — operator flush of the shared moka results cache
         // (AuthZ audit #14, 2026-07-16). `invalidate_all()` semantics
         // touch every tenant, so this is admin-only. Lived at
@@ -2958,6 +2968,69 @@ pub async fn stream_plugin_logs(
     });
 
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+/// GET /api/admin/plugins/{id}/deliveries — the plugin's event deliveries,
+/// newest first, optionally filtered by state.
+pub async fn list_plugin_deliveries(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<PluginDeliveryQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let limit = q.limit.unwrap_or(50).clamp(1, 500);
+    let deliveries: Vec<PluginDeliveryDto> = mgmt
+        .list_deliveries(&id, q.state, limit)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?
+        .into_iter()
+        .map(PluginDeliveryDto::from)
+        .collect();
+    Ok(Json(deliveries))
+}
+
+/// POST /api/admin/plugins/{id}/deliveries/{delivery_id}/retry — run a stuck
+/// or retrying delivery again now, with a fresh attempt budget.
+pub async fn retry_plugin_delivery(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path((id, delivery_id)): Path<(String, Uuid)>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    mgmt.retry_delivery(&id, delivery_id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    tracing::info!(
+        target: "audit",
+        event = "plugin.delivery_retried",
+        plugin_id = %id,
+        delivery_id = %delivery_id,
+        admin_id = %auth_user.id,
+        "👮🏻‍♂️ plugin delivery queued again by admin"
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/admin/plugins/{id}/deliveries/{delivery_id}/cancel — cancel an
+/// unfinished delivery that is not running.
+pub async fn cancel_plugin_delivery(
+    State(state): State<Arc<AppState>>,
+    auth_user: AuthUser,
+    Path((id, delivery_id)): Path<(String, Uuid)>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    mgmt.cancel_delivery(&id, delivery_id)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    tracing::info!(
+        target: "audit",
+        event = "plugin.delivery_cancelled",
+        plugin_id = %id,
+        delivery_id = %delivery_id,
+        admin_id = %auth_user.id,
+        "👮🏻‍♂️ plugin delivery cancelled by admin"
+    );
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// GET /api/admin/plugins/{id}/retention — the plugin's effective retention.

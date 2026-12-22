@@ -15,6 +15,7 @@ use chrono::Utc;
 use tokio::time;
 use tracing::{debug, info};
 
+use super::delivery_queue::PgDeliveryQueue;
 use super::log_store::PluginLogStore;
 use crate::application::ports::plugin_ports::PluginManagementPort;
 
@@ -23,6 +24,8 @@ pub struct PluginLogMaintenanceService {
     log_store: Arc<PluginLogStore>,
     manager: Arc<dyn PluginManagementPort>,
     interval_hours: u64,
+    /// Finished deliveries are pruned on the same sweep.
+    deliveries: Option<(Arc<PgDeliveryQueue>, u32)>,
 }
 
 impl PluginLogMaintenanceService {
@@ -35,7 +38,19 @@ impl PluginLogMaintenanceService {
             log_store,
             manager,
             interval_hours: interval_hours.max(1),
+            deliveries: None,
         }
+    }
+
+    /// Also delete finished deliveries older than `retention_days` on each
+    /// sweep.
+    pub fn with_delivery_retention(
+        mut self,
+        queue: Arc<PgDeliveryQueue>,
+        retention_days: u32,
+    ) -> Self {
+        self.deliveries = Some((queue, retention_days));
+        self
     }
 
     /// Spawn the periodic sweep task.
@@ -43,6 +58,7 @@ impl PluginLogMaintenanceService {
         let log_store = self.log_store.clone();
         let manager = self.manager.clone();
         let interval_hours = self.interval_hours;
+        let deliveries = self.deliveries.clone();
 
         info!(
             "Starting plugin log maintenance job with interval of {} hours",
@@ -55,6 +71,17 @@ impl PluginLogMaintenanceService {
             loop {
                 interval.tick().await;
                 Self::sweep_all(&log_store, &manager).await;
+                if let Some((queue, days)) = &deliveries {
+                    match queue.prune(*days).await {
+                        Ok(0) => {}
+                        Ok(n) => debug!("Pruned {n} finished plugin deliveries"),
+                        Err(e) => tracing::warn!(
+                            target: "oxicloud::plugins",
+                            error = %e,
+                            "plugin delivery prune failed"
+                        ),
+                    }
+                }
             }
         });
     }

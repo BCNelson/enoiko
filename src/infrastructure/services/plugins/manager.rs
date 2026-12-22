@@ -23,14 +23,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::Semaphore;
 
+use super::delivery_queue::{NewDelivery, PgDeliveryQueue};
 use super::executor::{ExecutorFactory, PluginExecutor};
 use super::log_store::PluginLogStore;
 use super::manifest;
-use super::runtime::InvokeOutcome;
+use super::runtime::{InvokeOutcome, InvokeResult};
 use crate::application::ports::plugin_ports::{
-    LogPage, LogQuery, OXICLOUD_PLUGIN_ABI, PluginContext, PluginDispatchPort, PluginEvent,
-    PluginInfo, PluginInput, PluginLogEvent, PluginManagementPort, PluginMgmtError,
-    RetentionSettings, event_export_name,
+    DeliveryInfo, DeliveryState, LogPage, LogQuery, OXICLOUD_PLUGIN_ABI, PluginContext,
+    PluginDispatchPort, PluginEvent, PluginInfo, PluginInput, PluginLogEvent, PluginManagementPort,
+    PluginMgmtError, RetentionSettings, event_export_name,
 };
 use crate::common::config::PluginConfig;
 use tokio::sync::broadcast;
@@ -78,11 +79,15 @@ pub struct ExtismPluginManager {
     plugins: RwLock<Vec<LoadedPlugin>>,
     /// Per-plugin structured log storage (shared with the maintenance task).
     log_store: Arc<PluginLogStore>,
-    /// Caps concurrent plugin invocations across all plugins so dispatch can
-    /// shed load instead of flooding the shared blocking pool.
+    /// Caps concurrent invocations on the queue-less path
+    /// ([`Self::dispatch_direct`], unit tests). With a queue, the delivery
+    /// runner holds the equivalent cap and nothing is shed.
     invocation_sem: Arc<Semaphore>,
     /// Builds each plugin's executor (see [`super::executor`]).
     executor_factory: ExecutorFactory,
+    /// The durable queue dispatch writes to. `None` only in unit tests,
+    /// where dispatch runs the plugin directly (see [`Self::dispatch_direct`]).
+    deliveries: Option<Arc<PgDeliveryQueue>>,
 }
 
 impl ExtismPluginManager {
@@ -136,6 +141,7 @@ impl ExtismPluginManager {
                     log_store,
                     invocation_sem,
                     executor_factory,
+                    deliveries: None,
                 };
             }
         };
@@ -187,7 +193,63 @@ impl ExtismPluginManager {
             log_store,
             invocation_sem,
             executor_factory,
+            deliveries: None,
         }
+    }
+
+    /// Route dispatch through the durable queue. Production always does
+    /// (DI); without it, dispatch runs plugins directly with no retries,
+    /// which only unit tests rely on.
+    pub fn set_delivery_queue(&mut self, queue: Arc<PgDeliveryQueue>) {
+        self.deliveries = Some(queue);
+    }
+
+    /// Ids of the enabled plugins, sorted, for the delivery runner's rotation.
+    pub fn enabled_plugin_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .read_plugins()
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Run one event handler of an installed, enabled plugin, blocking until
+    /// it ends. `None` when the plugin is gone or disabled, so the caller can
+    /// give the delivery back. The delivery runner's only door into plugins.
+    pub fn execute(
+        &self,
+        plugin_id: &str,
+        event: &str,
+        user_id: Option<String>,
+        invocation_id: &str,
+        payload: serde_json::Value,
+    ) -> Option<InvokeResult> {
+        let runtime = {
+            let plugins = self.read_plugins();
+            let plugin = plugins.iter().find(|p| p.id == plugin_id && p.enabled)?;
+            plugin.runtime.clone()
+        };
+        let input_json = match build_input(plugin_id, event, user_id, invocation_id, payload) {
+            Ok(j) => j,
+            Err(e) => {
+                return Some(InvokeResult {
+                    outcome: InvokeOutcome::MalformedInput {
+                        size: 0,
+                        max: self.config.max_input_bytes,
+                    },
+                    logs: vec![("error".to_string(), format!("input serialization: {e}"))],
+                });
+            }
+        };
+        Some(runtime.invoke(
+            &self.config,
+            &event_export_name(event),
+            invocation_id,
+            &input_json,
+        ))
     }
 
     /// The shared log store, handed to the maintenance task by DI.
@@ -293,6 +355,12 @@ impl ExtismPluginManager {
         self.plugins.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn queue(&self) -> Result<&Arc<PgDeliveryQueue>, PluginMgmtError> {
+        self.deliveries
+            .as_ref()
+            .ok_or_else(|| PluginMgmtError::Io("no delivery queue configured".to_string()))
+    }
+
     /// `NotFound` unless a plugin with this id is currently installed. Checked
     /// before any log-file access so an HTTP-supplied id can't reach the
     /// filesystem for a plugin that doesn't exist.
@@ -305,85 +373,120 @@ impl ExtismPluginManager {
     }
 }
 
-impl PluginDispatchPort for ExtismPluginManager {
-    fn dispatch(&self, event: PluginEvent) {
-        for plugin in self.read_plugins().iter() {
-            if !plugin.enabled || !plugin.subscribe.contains(event.name) {
+/// Priority every delivery gets until step 3 of the plan (scheduling) reads
+/// it from the manifest's subscription.
+const DEFAULT_PRIORITY: i16 = 50;
+
+/// The JSON a handler receives (`PluginInput`).
+fn build_input(
+    plugin_id: &str,
+    event: &str,
+    user_id: Option<String>,
+    invocation_id: &str,
+    payload: serde_json::Value,
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&PluginInput {
+        abi: OXICLOUD_PLUGIN_ABI,
+        event: event.to_string(),
+        context: PluginContext {
+            plugin_id: plugin_id.to_string(),
+            user_id,
+            invocation_id: invocation_id.to_string(),
+        },
+        payload,
+    })
+}
+
+impl ExtismPluginManager {
+    /// Dispatch without a queue: run each target now, once, on the blocking
+    /// pool, shedding past `max_concurrent_invocations`. **Unit tests only**:
+    /// production always has a queue (see [`Self::set_delivery_queue`]).
+    fn dispatch_direct(&self, event: &PluginEvent, targets: Vec<(String, i16)>) {
+        for (plugin_id, _) in targets {
+            let Ok(permit) = self.invocation_sem.clone().try_acquire_owned() else {
+                tracing::warn!(
+                    target: "audit",
+                    event = "plugin.dispatch_shed",
+                    reason = "at_capacity",
+                    plugin_id = %plugin_id,
+                    invocation_id = %event.invocation_id,
+                    plugin_event = %event.name,
+                    "👮🏻‍♂️ plugin event dropped: invocation limit reached"
+                );
                 continue;
-            }
-
-            let input = PluginInput {
-                abi: OXICLOUD_PLUGIN_ABI,
-                event: event.name.to_string(),
-                context: PluginContext {
-                    plugin_id: plugin.id.clone(),
-                    user_id: event.user_id.clone(),
-                    invocation_id: event.invocation_id.clone(),
-                },
-                payload: event.payload.clone(),
             };
-            let input_json = match serde_json::to_string(&input) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "oxicloud::plugins",
-                        plugin_id = %plugin.id,
-                        error = %e,
-                        "failed to serialize plugin input; skipping"
-                    );
-                    continue;
-                }
+            let runtime = match self.read_plugins().iter().find(|p| p.id == plugin_id) {
+                Some(p) => p.runtime.clone(),
+                None => continue,
             };
-
-            // Load shedding: cap concurrent invocations so a flood of events (or
-            // slow plugins) can't exhaust the shared blocking pool. Past the cap
-            // the event is dropped — plugins are observe-only, so shedding is
-            // safe; we just record it.
-            let permit = match self.invocation_sem.clone().try_acquire_owned() {
-                Ok(p) => p,
-                Err(_) => {
-                    tracing::warn!(
-                        target: "audit",
-                        event = "plugin.dispatch_shed",
-                        reason = "at_capacity",
-                        plugin_id = %plugin.id,
-                        invocation_id = %event.invocation_id,
-                        plugin_event = %event.name,
-                        "👮🏻‍♂️ plugin event dropped: invocation limit reached"
-                    );
-                    continue;
-                }
+            let Ok(input_json) = build_input(
+                &plugin_id,
+                event.name,
+                event.user_id.clone(),
+                &event.invocation_id,
+                event.payload.clone(),
+            ) else {
+                continue;
             };
-
-            let runtime = plugin.runtime.clone();
             let config = self.config.clone();
-            let plugin_id = plugin.id.clone();
             let invocation_id = event.invocation_id.clone();
             let export = event_export_name(event.name);
             let log_store = self.log_store.clone();
-
-            // Run the synchronous wasm call off the async workers. Fire-and-forget:
-            // the upload already succeeded; plugins are post-hoc observers.
             tokio::task::spawn_blocking(move || {
-                // Hold the permit for the lifetime of the invocation.
                 let _permit = permit;
                 let result = runtime.invoke(&config, &export, &invocation_id, &input_json);
-                // Persist every invocation (the plugin's own log lines plus the
-                // host outcome) to the plugin's structured log. Ordered, async,
-                // and non-fatal — a failed write never affects the request.
                 log_store.append(&plugin_id, &invocation_id, &result.logs, &result.outcome);
-                if !result.outcome.is_ok() {
-                    tracing::warn!(
-                        target: "audit",
-                        event = "plugin.invocation_failed",
-                        reason = result.outcome.reason(),
-                        plugin_id = %plugin_id,
-                        invocation_id = %invocation_id,
-                        detail = ?result.outcome,
-                        "👮🏻‍♂️ plugin invocation failed"
-                    );
-                }
             });
+        }
+    }
+}
+
+impl PluginDispatchPort for ExtismPluginManager {
+    fn dispatch(&self, event: PluginEvent) {
+        let targets: Vec<(String, i16)> = self
+            .read_plugins()
+            .iter()
+            .filter(|p| p.enabled && p.subscribe.contains(event.name))
+            .map(|p| (p.id.clone(), DEFAULT_PRIORITY))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+
+        match &self.deliveries {
+            Some(queue) => {
+                let rows: Vec<NewDelivery> = targets
+                    .into_iter()
+                    .map(|(plugin_id, priority)| NewDelivery {
+                        plugin_id,
+                        event: event.name.to_string(),
+                        user_id: event.user_id.clone(),
+                        invocation_id: event.invocation_id.clone(),
+                        payload: event.payload.clone(),
+                        priority,
+                    })
+                    .collect();
+                let queue = queue.clone();
+                // The producers of today's v0 events call this after their
+                // own commit, off the request path, so the enqueue is
+                // spawned. A producer inside a transaction uses
+                // `delivery_queue::enqueue_in_tx` instead (the outbox).
+                tokio::spawn(async move {
+                    if let Err(e) = queue.enqueue(&rows).await {
+                        tracing::warn!(
+                            target: "audit",
+                            event = "plugin.enqueue_failed",
+                            reason = "db_error",
+                            plugin_event = %rows[0].event,
+                            invocation_id = %rows[0].invocation_id,
+                            deliveries = rows.len(),
+                            error = %e,
+                            "👮🏻‍♂️ plugin event lost: its deliveries could not be queued"
+                        );
+                    }
+                });
+            }
+            None => self.dispatch_direct(&event, targets),
         }
     }
 
@@ -567,6 +670,22 @@ impl PluginManagementPort for ExtismPluginManager {
             .position(|p| p.id == id)
             .ok_or(PluginMgmtError::NotFound)?;
         let removed = plugins.remove(pos);
+        // Its pending deliveries can never run now. Cancelled (kept for the
+        // record until retention prunes them), not deleted.
+        if let Some(queue) = &self.deliveries {
+            let queue = queue.clone();
+            let plugin_id = id.to_string();
+            tokio::spawn(async move {
+                if let Err(e) = queue.cancel_all(&plugin_id, "plugin_removed").await {
+                    tracing::warn!(
+                        target: "oxicloud::plugins",
+                        plugin_id = %plugin_id,
+                        error = %e,
+                        "cancelling a removed plugin's deliveries failed"
+                    );
+                }
+            });
+        }
         // Also reclaim the plugin's logs so a later reinstall of the same id
         // doesn't inherit stale entries.
         self.log_store.remove_plugin_logs(id);
@@ -601,6 +720,45 @@ impl PluginManagementPort for ExtismPluginManager {
         self.ensure_installed(id)?;
         self.log_store.set_retention(id, settings).await;
         Ok(())
+    }
+
+    async fn list_deliveries(
+        &self,
+        id: &str,
+        state: Option<DeliveryState>,
+        limit: usize,
+    ) -> Result<Vec<DeliveryInfo>, PluginMgmtError> {
+        self.ensure_installed(id)?;
+        self.queue()?
+            .list(id, state, limit)
+            .await
+            .map_err(|e| PluginMgmtError::Io(e.to_string()))
+    }
+
+    async fn retry_delivery(
+        &self,
+        id: &str,
+        delivery_id: uuid::Uuid,
+    ) -> Result<(), PluginMgmtError> {
+        self.ensure_installed(id)?;
+        match self.queue()?.retry(id, delivery_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(PluginMgmtError::NotFound),
+            Err(e) => Err(PluginMgmtError::Io(e.to_string())),
+        }
+    }
+
+    async fn cancel_delivery(
+        &self,
+        id: &str,
+        delivery_id: uuid::Uuid,
+    ) -> Result<(), PluginMgmtError> {
+        self.ensure_installed(id)?;
+        match self.queue()?.cancel(id, delivery_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(PluginMgmtError::NotFound),
+            Err(e) => Err(PluginMgmtError::Io(e.to_string())),
+        }
     }
 
     fn subscribe_logs(&self) -> broadcast::Receiver<PluginLogEvent> {

@@ -8,6 +8,8 @@
 //! [`crate::application::ports::plugin_ports::PluginDispatchPort`] trait, so the
 //! Extism types here never leak past the infrastructure boundary.
 
+pub mod delivery_queue;
+pub mod delivery_runner;
 pub mod executor;
 pub mod log_retention_service;
 pub mod log_store;
@@ -20,6 +22,10 @@ pub use log_retention_service::PluginLogMaintenanceService;
 pub use log_store::PluginLogStore;
 pub use manager::ExtismPluginManager;
 
+// `test` as well as the feature: its tests are its only items, so in a
+// non-test build of the lib every import would be unused.
+#[cfg(all(test, feature = "integration_tests"))]
+mod delivery_queue_test;
 #[cfg(test)]
 mod manager_test;
 #[cfg(test)]

@@ -4119,6 +4119,13 @@ pub struct PluginConfig {
     /// bundle (zip-bomb guard; the install route also caps the compressed body).
     /// Default: 64 MiB. Env: `OXICLOUD_PLUGIN_MAX_BUNDLE_DECOMPRESSED_BYTES`.
     pub max_bundle_decompressed_bytes: u64,
+    /// Attempts a delivery gets before it is `stuck` and waits for an admin.
+    /// Default: 5. Env: `OXICLOUD_PLUGIN_MAX_ATTEMPTS`.
+    pub max_attempts: u32,
+    /// Days a finished delivery (done, stuck, cancelled) is kept for the admin
+    /// view before it is pruned. Default: 7.
+    /// Env: `OXICLOUD_PLUGIN_DELIVERY_RETENTION_DAYS`.
+    pub delivery_retention_days: u32,
     /// Most idle worker processes kept per plugin. Concurrent invocations of
     /// one plugin beyond this start extra workers that exit when done.
     /// Default: 2. Env: `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN`.
@@ -4153,6 +4160,8 @@ impl Default for PluginConfig {
             log_queue_capacity: 1024,
             cache_idle_ttl_secs: 300,
             max_bundle_decompressed_bytes: 64 * 1024 * 1024,
+            max_attempts: 5,
+            delivery_retention_days: 7,
             workers_per_plugin: 2,
             allow_partial_sandbox: false,
             worker_exe: None,
@@ -5692,6 +5701,16 @@ impl AppConfig {
             && let Ok(val) = v
         {
             config.plugins.max_bundle_decompressed_bytes = val;
+        }
+        if let Ok(v) = env::var("OXICLOUD_PLUGIN_MAX_ATTEMPTS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.plugins.max_attempts = val.max(1);
+        }
+        if let Ok(v) = env::var("OXICLOUD_PLUGIN_DELIVERY_RETENTION_DAYS").map(|v| v.parse::<u32>())
+            && let Ok(val) = v
+        {
+            config.plugins.delivery_retention_days = val;
         }
         if let Ok(v) = env::var("OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN").map(|v| v.parse::<usize>())
             && let Ok(val) = v
