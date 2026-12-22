@@ -30,12 +30,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::PgPool;
+use tokio::time::Instant;
 use tracing::{debug, error, info, instrument, warn};
 use uuid::Uuid;
 
 use crate::infrastructure::services::blob_handler::BlobHandler;
+use crate::infrastructure::services::pg_queue_notifier::QueueWakeup;
 use crate::infrastructure::services::search_index::tantivy_content_index::{
     EXTRACTOR_VERSION, IndexDocRecord, TantivyContentIndex,
 };
@@ -52,9 +55,16 @@ const MAX_BATCHES_PER_TICK: u32 = 4;
 /// Stored preview head per document (snippet source).
 const PREVIEW_BYTES: usize = 16 * 1024;
 
-/// Ticks between `blob_extracted_text` orphan sweeps (~1 h at the default
-/// 1.5 s interval).
-const ORPHAN_SWEEP_TICKS: u64 = 2400;
+/// Wall-clock interval between `blob_extracted_text` orphan sweeps (1 h).
+/// Tracked with `Instant` rather than a tick counter so LISTEN/NOTIFY
+/// silence does not delay housekeeping.
+const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// Idle safety fallback when `LISTEN/NOTIFY` is healthy.
+const FALLBACK_IDLE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Max coalescing window after a `NOTIFY` so bursts merge into one batch.
+const MAX_COALESCE_MS: u64 = 250;
 
 /// Backoff before the supervisor restarts the drain loop after an abnormal
 /// exit (a panic). Long enough that a tight crash-loop can't busy-spin, short
@@ -68,6 +78,7 @@ pub struct ContentIndexWorker {
     interval_ms: u64,
     max_extract_file_bytes: u64,
     max_text_bytes: usize,
+    wakeup: Option<QueueWakeup>,
 }
 
 impl ContentIndexWorker {
@@ -88,7 +99,15 @@ impl ContentIndexWorker {
             interval_ms: interval_ms.max(200),
             max_extract_file_bytes,
             max_text_bytes,
+            wakeup: None,
         }
+    }
+
+    /// Attach a `LISTEN/NOTIFY` wakeup handle so the worker stays quiet when
+    /// idle and falls back to `interval_ms` polling only if disconnected.
+    pub fn with_wakeup(mut self, wakeup: QueueWakeup) -> Self {
+        self.wakeup = Some(wakeup);
+        self
     }
 
     /// Spawn the indexing loop, supervised. The drain loop logs and survives
@@ -101,8 +120,12 @@ impl ContentIndexWorker {
     #[instrument(skip(self))]
     pub fn start(self, needs_reseed: bool) {
         info!(
-            "Starting content-index worker (every {}ms, batch {}, reseed: {})",
-            self.interval_ms, DRAIN_BATCH, needs_reseed
+            "Starting content-index worker (fallback poll {}ms, idle {}s, notify: {}, batch {}, reseed: {})",
+            self.interval_ms,
+            FALLBACK_IDLE_INTERVAL.as_secs(),
+            self.wakeup.is_some(),
+            DRAIN_BATCH,
+            needs_reseed
         );
         let worker = Arc::new(self);
         tokio::spawn(async move {
@@ -136,11 +159,10 @@ impl ContentIndexWorker {
     /// The perpetual drain loop. Extracted from [`start`](Self::start) so the
     /// supervisor can run it in a child task and restart it after a panic.
     async fn run_loop(&self) {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(self.interval_ms));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut ticks: u64 = 0;
+        let coalesce = Duration::from_millis(self.interval_ms.min(MAX_COALESCE_MS));
+        let degraded_poll = Duration::from_millis(self.interval_ms);
+        let mut last_orphan_sweep = Instant::now();
         loop {
-            ticker.tick().await;
             for _ in 0..MAX_BATCHES_PER_TICK {
                 match self.drain_once().await {
                     Ok(0) => break,
@@ -157,9 +179,19 @@ impl ContentIndexWorker {
                 }
             }
 
-            ticks += 1;
-            if ticks.is_multiple_of(ORPHAN_SWEEP_TICKS) {
+            if last_orphan_sweep.elapsed() >= ORPHAN_SWEEP_INTERVAL {
                 self.sweep_orphaned_text().await;
+                last_orphan_sweep = Instant::now();
+            }
+
+            match &self.wakeup {
+                Some(w) => {
+                    w.wait_next(coalesce, FALLBACK_IDLE_INTERVAL, degraded_poll)
+                        .await;
+                }
+                None => {
+                    tokio::time::sleep(degraded_poll).await;
+                }
             }
         }
     }

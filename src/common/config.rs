@@ -259,10 +259,12 @@ pub struct StorageConfig {
     /// quota fresh for all mutations without recomputing on the request path.
     /// Default: 600 (10 min). Env: `OXICLOUD_STORAGE_USAGE_RECONCILE_SECS`.
     pub usage_reconcile_secs: u64,
-    /// Interval (milliseconds) of the background job that drains
-    /// `storage.tree_etag_dirty` and bumps folder `tree_modified_at`
-    /// (collection ETags). Write paths only enqueue — this is the upper
-    /// bound on how stale an ancestor folder's ETag can be after a change.
+    /// Fallback polling interval (milliseconds) for the background job that
+    /// drains `storage.tree_etag_dirty` and bumps folder `tree_modified_at`
+    /// (collection ETags). Normally woken immediately via PostgreSQL
+    /// `LISTEN/NOTIFY` (with a 60 s idle safety check); this interval only
+    /// applies while the listener is disconnected and also caps the
+    /// post-notify coalescing window (max 200 ms).
     /// Default: 500. Env: `OXICLOUD_TREE_ETAG_FLUSH_MS`.
     pub tree_etag_flush_ms: u64,
     /// Startup background migration that re-chunks legacy whole-file blobs
@@ -3790,9 +3792,11 @@ pub struct ContentSearchConfig {
     /// Index directory. Default: `{storage_path}/.search-index`.
     /// Env: `OXICLOUD_CONTENT_INDEX_DIR`.
     pub index_dir: Option<PathBuf>,
-    /// Worker drain cadence in milliseconds — the upper bound on how long a
-    /// new upload takes to become content-searchable. Default: 1500.
-    /// Env: `OXICLOUD_CONTENT_INDEX_FLUSH_MS`.
+    /// Fallback worker drain cadence in milliseconds. Normally woken
+    /// immediately via PostgreSQL `LISTEN/NOTIFY` (with a 60 s idle safety
+    /// check); this interval only applies while the listener is disconnected
+    /// and also caps the post-notify coalescing window (max 250 ms).
+    /// Default: 1500. Env: `OXICLOUD_CONTENT_INDEX_FLUSH_MS`.
     pub flush_interval_ms: u64,
     /// Files larger than this are indexed by NAME only (no text extraction).
     /// Default: 32 MiB. Env: `OXICLOUD_CONTENT_INDEX_MAX_FILE_BYTES`.
