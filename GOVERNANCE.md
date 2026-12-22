@@ -48,6 +48,34 @@ already happens. These are the obligations that are actually scarce:
 - **Leave the project better documented than you found it.** A decision that
   lives only in your head is a bus-factor problem being recreated.
 
+## Important axes when reviewing
+
+The first four are [`VISION.md`](VISION.md)'s axes, in the form a reviewer
+needs them. The last two are how we keep the first four true over time.
+
+- **Resilience** — Enoiko stores people's data: no change may risk losing or
+  corrupting it. **Absolute**, not traded against anything.
+- **Security** — never introduce a weakness. Prefer deny-by-default over
+  assert-later; AuthZ belongs in the service layer, never a handler.
+  **Absolute.**
+- **Performance** — measured at 10k users, not on a dev instance. Watch the
+  complexity of the hot paths: listing, thumbnails and auth. A per-row query
+  there is a real regression even when it looks harmless.
+- **Privacy** — end-to-end encryption is the target, so a design that assumes
+  the server can always read plaintext is building something we will have to
+  undo.
+- **Covered by tests** — a *regression* ships with a test that would have
+  caught it, in the **same** pull request; a *feature* ships with coverage of
+  the behaviour it adds. The strict form, and which layer the test belongs in,
+  is in [`AGENTS.md`](AGENTS.md) § "Every regression gets its own coverage".
+- **Maintainability** — the code must stay simple and cheap to change. Never
+  duplicate logic: extract it before writing the second call site
+  ([`AGENTS.md`](AGENTS.md) names the home for each layer).
+
+**Where two conflict, resilience and security win, and the cost is
+documented.** That sentence is the point of the list — without it a reviewer
+weighing "faster but slightly riskier" has nothing to decide with.
+
 ## Deciding whether to accept a pull request
 
 In order. The first failing gate is the answer, and the reviewer says which
