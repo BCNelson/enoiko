@@ -166,8 +166,11 @@ by a plugin, reacting to the lifecycle events this plan emits. See
 - Manual: point Authentik's or Okta's SCIM test connector at
   `http://localhost:8086/scim/v2` and run a full sync.
 
-## Open questions
+## What happens without a plugin
 
-- Without a deprovisioning plugin, a deactivated user's files, shares and
-  links are kept indefinitely. Should a first-party deprovisioning plugin
-  ship bundled, or is "retain" the right default?
+Nothing beyond the state change. A deactivated user's files, shares and links
+are **retained** until an admin acts or installs a deprovisioning plugin.
+First-party plugins are separate downloads and are not installed by default
+([plugin plan](./plugin-actions-and-permissions.md) § First-party plugins),
+so "retain" is the out-of-the-box behaviour, and the safe one: nothing is
+lost because a plugin was missing.
