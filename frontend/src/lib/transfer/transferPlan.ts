@@ -21,11 +21,7 @@ import {
 } from '$lib/upload/conflictPlan';
 
 export type TransferBulkAction =
-	| 'skip_all'
-	| 'keep_both_all'
-	| 'replace_all'
-	| 'replace_if_newer'
-	| 'merge_all_folders';
+	'skip_all' | 'keep_both_all' | 'replace_all' | 'replace_if_newer' | 'merge_all_folders';
 
 export interface NestedFolderConflicts {
 	files: TransferFileConflictDto[];
