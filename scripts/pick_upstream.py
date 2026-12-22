@@ -83,7 +83,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pr", type=int, help="upstream pull request number")
-    ap.add_argument("--worktree", help="where to create the worktree "
+    ap.add_argument("--worktree", help="worktree to use. An EXISTING one is "
+                    "reused — the branch is checked out there, keeping its "
+                    "`target/` build cache, which is the difference between a "
+                    "minute and an hour. Created if absent. "
                     "(default: .claude/worktrees/pick-<pr>)")
     ap.add_argument("--allow-missing-ledger", action="store_true",
                     help="proceed without a ledger row — for a change you are "
@@ -129,11 +132,24 @@ def main() -> int:
     #    HEAD: this repository is someone's live checkout.
     branch = f"pick/{args.pr}-{slug(meta['title'])}"
     wt = Path(args.worktree or f".claude/worktrees/pick-{args.pr}")
-    if wt.exists():
-        die(f"{wt} already exists — remove it or pass --worktree")
     git("fetch", "origin", "main")
-    run("git", "worktree", "add", "-b", branch, str(wt), "origin/main", capture=False)
-    print(f"  worktree: {wt}  branch: {branch}")
+
+    if wt.exists():
+        # REUSING a worktree is the normal case, not a fallback. A fresh one
+        # gets a fresh `target/`, so every pick would pay a full rebuild of
+        # ~700 dependencies; checking the branch out where the cache already
+        # exists is the difference between a minute and an hour.
+        known = git("worktree", "list", "--porcelain")
+        if f"worktree {wt.resolve()}" not in known:
+            die(f"{wt} exists but is not a worktree of this repository")
+        dirty = git("-C", str(wt), "status", "--porcelain", "--untracked-files=no")
+        if dirty:
+            die(f"{wt} has uncommitted changes — commit or stash them first:\n{dirty}")
+        run("git", "-C", str(wt), "switch", "-c", branch, "origin/main", capture=False)
+        print(f"  reused worktree: {wt} (build cache kept)  branch: {branch}")
+    else:
+        run("git", "worktree", "add", "-b", branch, str(wt), "origin/main", capture=False)
+        print(f"  worktree: {wt}  branch: {branch}")
 
     # `just check` runs `cargo clippy --all-features`, which enables
     # `bundled-assets`, whose build.rs PANICS without `static-dist/index.html`.

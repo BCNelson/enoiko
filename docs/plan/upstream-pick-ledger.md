@@ -31,7 +31,8 @@ Provenance in git answers "where did this commit come from". It cannot answer
 thing needing judgement:
 
 ```bash
-scripts/pick_upstream.py 903
+# reuse a worktree you already built in — the usual form
+scripts/pick_upstream.py 903 --worktree .claude/worktrees/picks
 ```
 
 1. **Ledger gate.** It refuses to run unless the PR already has a row here.
@@ -44,10 +45,21 @@ scripts/pick_upstream.py 903
    `refs/remotes/upstream-pick/<pr>` — a named ref, because `FETCH_HEAD` is
    per-worktree and fetching in one checkout while picking in another finds
    nothing.
-3. **Its own worktree**, `.claude/worktrees/pick-<pr>`, on a branch off
-   `origin/main`. It never switches your HEAD: this repository is someone's
-   live checkout, and a background process that moved it once already cost an
-   afternoon.
+3. **A worktree**, on a branch off `origin/main` — never your HEAD, because
+   this repository is someone's live checkout.
+
+   **Point `--worktree` at one you already have.** A fresh worktree gets a
+   fresh `target/`, so each pick would rebuild ~700 dependencies; reusing one
+   keeps the cache (currently ~700 MB) and turns an hour into a minute. The
+   script checks the branch out there, refusing if the tree is dirty. Without
+   `--worktree` it creates `.claude/worktrees/pick-<pr>`, which is correct but
+   slow the first time.
+
+   It also links your `static-dist/` into the worktree, because `just check`
+   runs `--all-features`, which enables `bundled-assets`, whose `build.rs`
+   panics without `static-dist/index.html` — a fresh worktree never has one.
+   The link is written to the worktree's `info/exclude`, since `.gitignore`'s
+   `/static-dist/` is a DIRECTORY pattern and a symlink is a file.
 4. **`cherry-pick -x` every commit**, oldest first, preserving the upstream
    contributor as AUTHOR — we are only the committer.
 5. **Delegates provenance** to `scripts/upstream_provenance.py --fix`, never
