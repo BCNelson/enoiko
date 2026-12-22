@@ -5,6 +5,83 @@ Most runtime variables use the `OXICLOUD_` prefix. A few build-time or allocator
 Every variable below can also be written in a TOML config file — the key is the name with the
 `OXICLOUD_` prefix dropped, lower-cased. See [toml.md](./toml.md).
 
+## Secrets from files (`*_FILE`)
+
+Every secret listed below can be supplied as **`<NAME>_FILE`** holding a path,
+instead of `<NAME>` holding the value. The server reads the file at boot.
+
+This exists because an environment variable is not private. Anyone who can run
+`docker inspect`, read `/proc/<pid>/environ`, or see the output of a crash
+reporter sees the value — and it is inherited by every child process. A file
+mounted as a Docker or Kubernetes secret is readable only by the process, never
+appears in `docker inspect`, and is not inherited.
+
+```bash
+# instead of
+OXICLOUD_JWT_SECRET=hunter2
+# use
+OXICLOUD_JWT_SECRET_FILE=/run/secrets/jwt_secret
+```
+
+```yaml
+services:
+  enoiko:
+    environment:
+      OXICLOUD_JWT_SECRET_FILE: /run/secrets/jwt_secret
+    secrets: [jwt_secret]
+secrets:
+  jwt_secret:
+    file: ./secrets/jwt_secret.txt
+```
+
+### Rules
+
+| situation | behaviour |
+|---|---|
+| `<NAME>` set, `<NAME>_FILE` unset | the value is used |
+| `<NAME>_FILE` set, `<NAME>` unset | the file's contents are used |
+| **both set** | **fatal at boot** — `FATAL: both <NAME> and <NAME>_FILE are set; set only one.` |
+| `<NAME>_FILE` set but unreadable | **fatal at boot**, naming the variable and the path |
+| neither set | the variable's normal default applies |
+
+Both failures stop the server rather than falling back, because a secret
+silently read as empty is worse than a server that refuses to start — it looks
+configured and authenticates nobody.
+
+**Exactly one trailing line ending is stripped** — `\n`, `\r\n`, or a lone
+`\r`. Everything else is kept verbatim, including spaces and interior newlines,
+so a value written by `echo "$SECRET" > file` works and a multi-line key such as
+a PEM block is preserved. A file ending in two newlines keeps one.
+
+An unreadable-file error names the variable and the path but **never the
+value**, so it is safe in a log.
+
+### Which variables support it
+
+| variable | what it holds |
+|---|---|
+| `OXICLOUD_DB_CONNECTION_STRING` | PostgreSQL DSN, which embeds the password |
+| `OXICLOUD_JWT_SECRET` | session token signing key |
+| `OXICLOUD_OIDC_CLIENT_SECRET` | OIDC client secret |
+| `OXICLOUD_SMTP_PASS` | SMTP password |
+| `OXICLOUD_WOPI_SECRET` | WOPI shared secret |
+| `OXICLOUD_S3_ACCESS_KEY` | S3 access key |
+| `OXICLOUD_S3_SECRET_KEY` | S3 secret key |
+| `OXICLOUD_AZURE_ACCOUNT_KEY` | Azure storage account key |
+| `OXICLOUD_AZURE_SAS_TOKEN` | Azure SAS token |
+| `OXICLOUD_STORAGE_ENCRYPTION_KEY` | at-rest encryption key |
+
+The per-backend forms take `_FILE` too, where `<name>` is the backend's name:
+
+- `OXICLOUD_STORAGE_<name>_S3_ACCESS_KEY`
+- `OXICLOUD_STORAGE_<name>_S3_SECRET_KEY`
+- `OXICLOUD_STORAGE_<name>_AZURE_ACCOUNT_KEY`
+- `OXICLOUD_STORAGE_<name>_AZURE_SAS_TOKEN`
+- `OXICLOUD_STORAGE_<name>_ENCRYPTION_KEY`
+
+Variables not in this list have no `_FILE` form; setting one is ignored, not an
+error. They are the ones that are not secrets.
+
 ## Server
 
 | Variable | Default | Description |
