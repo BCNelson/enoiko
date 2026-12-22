@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
 use super::delivery_queue::{NewDelivery, PgDeliveryQueue, enqueue_in_tx};
@@ -120,7 +120,14 @@ pub struct RunScope {
 /// Owns call execution and answers host calls.
 pub struct PluginCallService {
     pool: Arc<PgPool>,
-    actions: ActionRegistry,
+    /// Installed once the services the actions run on exist, which DI
+    /// builds after the plugin host (see [`Self::new_pending`]).
+    actions: Arc<arc_swap::ArcSwap<ActionRegistry>>,
+    /// Whether `actions` is installed. Nothing executes before it is: a
+    /// call recovered at startup would otherwise fail as `unknown_action`,
+    /// for good, because its action had not been registered YET.
+    ready: watch::Receiver<bool>,
+    set_ready: Arc<watch::Sender<bool>>,
     queue: Arc<PgDeliveryQueue>,
     /// Fires the id of every call this instance finishes, for `call_wait`.
     completed: broadcast::Sender<Uuid>,
@@ -130,14 +137,43 @@ pub struct PluginCallService {
 impl PluginCallService {
     /// Must be called on the Tokio runtime that will run actions.
     pub fn new(pool: Arc<PgPool>, actions: ActionRegistry, queue: Arc<PgDeliveryQueue>) -> Self {
+        let svc = Self::new_pending(pool, queue);
+        svc.actions.store(Arc::new(actions));
+        svc.set_ready.send_replace(true);
+        svc
+    }
+
+    /// A service whose actions are installed later ([`Self::install_actions`]).
+    /// Until then nothing executes, and `call` answers `unavailable`.
+    pub fn new_pending(pool: Arc<PgPool>, queue: Arc<PgDeliveryQueue>) -> Self {
         let (completed, _) = broadcast::channel(1024);
+        let (set_ready, ready) = watch::channel(false);
         Self {
             pool,
-            actions,
+            actions: Arc::new(arc_swap::ArcSwap::from_pointee(ActionRegistry::default())),
+            ready,
+            set_ready: Arc::new(set_ready),
             queue,
             completed,
             runtime: tokio::runtime::Handle::current(),
         }
+    }
+
+    /// Add `extra` to the registered actions and start executing.
+    pub fn install_actions(&self, extra: ActionRegistry) {
+        let mut all = (**self.actions.load()).clone();
+        for (_, a) in extra.0 {
+            all.register(a);
+        }
+        self.actions.store(Arc::new(all));
+        self.set_ready.send_replace(true);
+    }
+
+    /// Wait until the actions are installed.
+    pub async fn wait_ready(&self) {
+        let mut rx = self.ready.clone();
+        // Err only if the sender is gone, which `self` holds.
+        let _ = rx.wait_for(|r| *r).await;
     }
 
     /// Spawn the recovery loop: start pending calls nobody picked up, and
@@ -225,7 +261,14 @@ impl PluginCallService {
         // Before anything else, so a revoked permission refuses even a call
         // whose idempotency key would return an existing id.
         self.check_permission(run, &req.action).await?;
-        let action = self.actions.get(&req.action).ok_or_else(|| {
+        if !*self.ready.borrow() {
+            return Err(Refusal::new(
+                "unavailable",
+                "the server is still starting; retry the run",
+            ));
+        }
+        let actions = self.actions.load();
+        let action = actions.get(&req.action).ok_or_else(|| {
             Refusal::new(
                 "unknown_action",
                 format!("no action named '{}'", req.action),
@@ -481,6 +524,7 @@ impl PluginCallService {
     /// Claim a pending call and run its action. A call that was cancelled,
     /// or claimed by another instance, is left alone.
     async fn execute(&self, id: Uuid) {
+        self.wait_ready().await;
         let claimed = sqlx::query(
             "UPDATE plugin.calls
                 SET state = 'running', started_at = now(),
@@ -508,7 +552,8 @@ impl PluginCallService {
         let args: Value = row.get("args");
         let timeout = Duration::from_millis(row.get::<i64, _>("timeout_ms").max(1) as u64);
 
-        let outcome = match self.actions.get(&action_name) {
+        let actions = self.actions.load_full();
+        let outcome = match actions.get(&action_name) {
             // Unregistered since submission (a downgrade).
             None => Finish::Failed(ActionFailure::new(
                 "unknown_action",
@@ -699,6 +744,8 @@ impl PluginCallService {
         Arc::new(PluginCallService {
             pool: self.pool.clone(),
             actions: self.actions.clone(),
+            ready: self.ready.clone(),
+            set_ready: self.set_ready.clone(),
             queue: self.queue.clone(),
             completed: self.completed.clone(),
             runtime: self.runtime.clone(),

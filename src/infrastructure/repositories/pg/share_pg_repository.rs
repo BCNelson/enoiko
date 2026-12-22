@@ -36,6 +36,84 @@ impl SharePgRepository {
         .map_err(|e| DomainError::internal_error("Share", format!("password lookup: {e}")))
     }
 
+    /// Pause every live public link `creator` made: stamp it disabled and
+    /// move its token grants to `storage.disabled_link_grants`, in one
+    /// transaction (migration 20261222170000 says why the grants move rather
+    /// than a filter being added). Returns how many links it paused; a link
+    /// already disabled is left alone, so a retry changes nothing.
+    pub async fn disable_links_of(&self, creator: Uuid) -> Result<u64, DomainError> {
+        let db =
+            |e: sqlx::Error| DomainError::internal_error("Share", format!("disable links: {e}"));
+        let mut tx = self.db_pool.begin().await.map_err(db)?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE storage.shares SET disabled_at = now()
+              WHERE created_by = $1 AND disabled_at IS NULL
+          RETURNING id",
+        )
+        .bind(creator)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "WITH moved AS (
+                DELETE FROM storage.role_grants
+                 WHERE subject_type = 'token' AND subject_id = ANY($1)
+             RETURNING id, subject_id, resource_type, resource_id, role,
+                       granted_by, granted_at, expires_at
+             )
+             INSERT INTO storage.disabled_link_grants
+                    (id, share_id, resource_type, resource_id, role,
+                     granted_by, granted_at, expires_at)
+             SELECT id, subject_id, resource_type, resource_id, role,
+                    granted_by, granted_at, expires_at
+               FROM moved",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(ids.len() as u64)
+    }
+
+    /// Undo [`Self::disable_links_of`]: the grants come back unchanged
+    /// (same id, role and expiry, so a link that expired meanwhile stays
+    /// expired). Returns how many links it restored.
+    pub async fn enable_links_of(&self, creator: Uuid) -> Result<u64, DomainError> {
+        let db =
+            |e: sqlx::Error| DomainError::internal_error("Share", format!("enable links: {e}"));
+        let mut tx = self.db_pool.begin().await.map_err(db)?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE storage.shares SET disabled_at = NULL
+              WHERE created_by = $1 AND disabled_at IS NOT NULL
+          RETURNING id",
+        )
+        .bind(creator)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "WITH moved AS (
+                DELETE FROM storage.disabled_link_grants WHERE share_id = ANY($1)
+             RETURNING id, share_id, resource_type, resource_id, role,
+                       granted_by, granted_at, expires_at
+             )
+             INSERT INTO storage.role_grants
+                    (id, subject_type, subject_id, resource_type, resource_id,
+                     role, granted_by, granted_at, expires_at)
+             SELECT id, 'token', share_id, resource_type, resource_id,
+                    role, granted_by, granted_at, expires_at
+               FROM moved
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(ids.len() as u64)
+    }
+
     /// Creates a stub instance for testing — never hits PG.
     #[cfg(test)]
     pub fn new_stub() -> Self {
@@ -154,6 +232,7 @@ impl ShareStoragePort for SharePgRepository {
             UPDATE storage.shares s
                SET access_count = s.access_count + 1
              WHERE s.token = $1
+               AND s.disabled_at IS NULL
                AND COALESCE(
                      (SELECT MIN(ag.expires_at)
                         FROM storage.role_grants ag
@@ -202,6 +281,7 @@ impl ShareStoragePort for SharePgRepository {
                 s.created_at, s.created_by, s.access_count, s.max_downloads, s.download_count
             FROM storage.shares s
             WHERE s.token = $1
+              AND s.disabled_at IS NULL
             "#,
         )
         .bind(token)

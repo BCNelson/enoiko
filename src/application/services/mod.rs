@@ -37,6 +37,11 @@ pub mod ops_banner_service;
 pub mod overwrite_service;
 pub mod people_service;
 pub mod places_service;
+#[cfg(feature = "plugins")]
+pub mod plugin_actions;
+#[cfg(all(test, feature = "plugins", feature = "integration_tests"))]
+#[allow(dead_code)]
+mod plugin_actions_test;
 pub mod recent_service;
 pub mod recipient_notification_service;
 pub mod registration_policy;

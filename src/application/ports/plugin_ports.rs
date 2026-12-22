@@ -57,12 +57,17 @@ pub const KNOWN_EVENTS: &[&str] = &[
 /// refuses to register an action that is not listed here, so this is the one
 /// declaration of what exists.
 ///
-/// Only the `test.*` actions exist so far, in `test_utils` builds. The
-/// deprovisioning actions arrive with step 6 of
-/// docs/plan/plugin-actions-and-permissions.md, and data permissions
-/// (`user.profile:read`) with the first lookup that honours one: a grant
-/// that changes nothing would mislead the admin who gives it.
+/// The deprovisioning actions are step 6 of
+/// docs/plan/plugin-actions-and-permissions.md; `test.*` exist only in
+/// `test_utils` builds. Data permissions (`user.profile:read`) arrive with
+/// the first lookup that honours one: a grant that changes nothing would
+/// mislead the admin who gives it.
 pub const KNOWN_PERMISSIONS: &[&str] = &[
+    ACTION_LINKS_DISABLE,
+    ACTION_LINKS_ENABLE,
+    ACTION_SHARES_REVOKE_OUTGOING,
+    ACTION_DRIVE_REMOVE_MEMBER,
+    ACTION_DRIVE_REASSIGN_OWNER,
     #[cfg(feature = "test_utils")]
     "test.echo",
     #[cfg(feature = "test_utils")]
@@ -656,12 +661,52 @@ pub struct PluginOutput {
 
 // ---- Actions: what a plugin's `call` runs ----------------------------------
 
-/// Who is acting, for an action's audit lines and (from step 6 of the plan)
-/// its authorization: the calling plugin, never a user.
+/// Pause a user's public links: reversible with [`ACTION_LINKS_ENABLE`].
+pub const ACTION_LINKS_DISABLE: &str = "links.disable";
+/// Restore the public links [`ACTION_LINKS_DISABLE`] paused.
+pub const ACTION_LINKS_ENABLE: &str = "links.enable";
+/// Revoke what a user shared with other users and groups (not links).
+pub const ACTION_SHARES_REVOKE_OUTGOING: &str = "shares.revoke_outgoing";
+/// Remove a user from a shared drive (never its last owner).
+pub const ACTION_DRIVE_REMOVE_MEMBER: &str = "drive.remove_member";
+/// Hand a user's ownership of a shared drive to another user.
+pub const ACTION_DRIVE_REASSIGN_OWNER: &str = "drive.reassign_owner";
+
+/// Who is acting, for an action's audit lines and its authorization: the
+/// calling plugin, never a user.
 #[derive(Debug, Clone)]
 pub struct ActionContext {
     pub plugin_id: String,
     pub call_id: uuid::Uuid,
+}
+
+impl ActionContext {
+    /// The id this plugin is recorded under where a user id is expected
+    /// (`role_grants.granted_by`, an audit line's `by`): stable per plugin
+    /// id, never a user's, and never a row in `auth.users`. See
+    /// [`plugin_actor_id`].
+    pub fn actor_id(&self) -> uuid::Uuid {
+        plugin_actor_id(&self.plugin_id)
+    }
+}
+
+/// A plugin's stable actor id: a version-8 UUID from the BLAKE3 hash of
+/// `plugin:<id>`. Deterministic, so the grants a plugin made can be found
+/// again after a restart; namespaced, so it cannot equal a user's (v4/v7)
+/// id.
+pub fn plugin_actor_id(plugin_id: &str) -> uuid::Uuid {
+    let hash = blake3::hash(format!("plugin:{plugin_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.as_bytes()[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
+/// Whether the admin has granted `permission` to `plugin_id` right now.
+/// Actions ask at EXECUTION, after the host asked at submission: a call
+/// runs after the run that made it, and a revocation in between must win.
+#[async_trait]
+pub trait PluginGrantPort: Send + Sync + 'static {
+    async fn is_granted(&self, plugin_id: &str, permission: &str) -> Result<bool, String>;
 }
 
 /// Why an accepted action failed. `code` is stable and machine-readable.

@@ -1150,6 +1150,8 @@ impl AppServiceFactory {
         // Hands plugin alerts the notification service, which DI builds
         // later; `None` when plugins are off.
         Option<PluginNotifierSlot>,
+        // Installs the plugin actions once the services they run on exist.
+        Option<PluginActionsSlot>,
     ) {
         #[cfg(feature = "plugins")]
         {
@@ -1233,20 +1235,12 @@ impl AppServiceFactory {
                         crate::infrastructure::services::plugins::worker::supervisor::WorkerExecutor::factory(),
                     );
                 manager.set_delivery_queue(queue.clone());
-                // Host calls (ABI v1). No production actions are registered
-                // yet: they arrive with the deprovisioning work (plan step 6),
-                // and an unregistered action answers `unknown_action`. Builds
-                // with `test_utils` get the `test.*` actions the suites call.
-                #[cfg(feature = "test_utils")]
-                let actions =
-                    crate::infrastructure::services::plugins::host_calls::test_actions::registry();
-                #[cfg(not(feature = "test_utils"))]
-                let actions =
-                    crate::infrastructure::services::plugins::host_calls::ActionRegistry::default();
+                // Host calls (ABI v1). The actions run on services DI builds
+                // later, so they are installed through `PluginActionsSlot`;
+                // until then nothing executes and the runner does not start.
                 let calls = Arc::new(
-                    crate::infrastructure::services::plugins::host_calls::PluginCallService::new(
+                    crate::infrastructure::services::plugins::host_calls::PluginCallService::new_pending(
                         maintenance_pool.clone(),
-                        actions,
                         queue.clone(),
                     ),
                 );
@@ -1272,6 +1266,7 @@ impl AppServiceFactory {
                             max_concurrent,
                         );
                     let manager = manager.clone();
+                    let calls = calls.clone();
                     tokio::spawn(async move {
                         if let Err(e) = manager.load_grants().await {
                             tracing::error!(
@@ -1280,6 +1275,9 @@ impl AppServiceFactory {
                                 "loading plugin permission grants failed; none are granted"
                             );
                         }
+                        // And the actions: a run started before they are
+                        // installed would have its calls refused.
+                        calls.wait_ready().await;
                         runner.start();
                     });
                 }
@@ -1305,7 +1303,7 @@ impl AppServiceFactory {
                     6, // hours between sweeps
                 )
                 .with_delivery_retention(queue, delivery_retention_days)
-                .with_call_retention(calls, call_retention_days)
+                .with_call_retention(calls.clone(), call_retention_days)
                 .start();
 
                 // Periodic idle-eviction of cached compiled modules: frees the
@@ -1324,10 +1322,44 @@ impl AppServiceFactory {
 
                 let slot: PluginNotifierSlot =
                     Box::new(move |notifier| monitor.set_notifier(notifier));
-                return (Some(dispatch), Some(management), Some(slot));
+                let grants_pool = maintenance_pool.clone();
+                let actions_slot: PluginActionsSlot = Box::new(move |deps| {
+                    use crate::application::services::plugin_actions::{
+                        PluginActionDeps, PluginActionService,
+                    };
+                    let svc = PluginActionService::new(PluginActionDeps {
+                        grants: Arc::new(
+                            crate::infrastructure::services::plugins::decisions::PgDecisionStore::new(
+                                grants_pool,
+                            ),
+                        ),
+                        shares: deps.shares,
+                        authz: deps.authz,
+                        drives: deps.drives,
+                        users: deps.users,
+                    });
+                    // Builds with `test_utils` also get the `test.*` actions
+                    // the suites call.
+                    #[cfg(feature = "test_utils")]
+                    let mut registry =
+                        crate::infrastructure::services::plugins::host_calls::test_actions::registry();
+                    #[cfg(not(feature = "test_utils"))]
+                    let mut registry =
+                        crate::infrastructure::services::plugins::host_calls::ActionRegistry::default();
+                    for action in svc.actions() {
+                        registry.register(action);
+                    }
+                    calls.install_actions(registry);
+                });
+                return (
+                    Some(dispatch),
+                    Some(management),
+                    Some(slot),
+                    Some(actions_slot),
+                );
             }
         }
-        (None, None, None)
+        (None, None, None, None)
     }
 
     /// Creates the audio metadata service (extracts ID3 tags from audio files)
@@ -2471,7 +2503,7 @@ impl AppServiceFactory {
         // auth-services wiring below) and the management port (stored on
         // AppState for the admin API). Created once so plugins load exactly once
         // regardless of how many events they observe.
-        let (plugin_dispatch, plugin_management, plugin_notifier_slot) =
+        let (plugin_dispatch, plugin_management, plugin_notifier_slot, plugin_actions_slot) =
             self.create_plugin_ports(&maintenance_pool);
 
         // 4. Application services (with trash + authz already wired)
@@ -4745,6 +4777,21 @@ impl AppServiceFactory {
             });
         }
 
+        // Plugin actions run on services built above; installing them is
+        // what lets the delivery runner start (`PluginCallService::wait_ready`).
+        if let Some(slot) = plugin_actions_slot {
+            slot(PluginActionInputs {
+                shares: Arc::new(
+                    crate::infrastructure::repositories::pg::SharePgRepository::new(pool.clone()),
+                ),
+                authz: authorization.clone(),
+                drives: app_state.drive_management_service.clone(),
+                users: Arc::new(
+                    crate::infrastructure::repositories::pg::UserPgRepository::new(pool.clone()),
+                ),
+            });
+        }
+
         Ok(app_state)
     }
 }
@@ -5683,6 +5730,17 @@ impl crate::application::ports::collab_ports::DocContentWriter for FileBlobDocCo
 
 /// Hands the plugin queue monitor the notification service, once DI has
 /// built it (after the plugin subsystem).
+/// What the plugin actions run on, handed over once DI has built it.
+pub struct PluginActionInputs {
+    pub shares: Arc<crate::infrastructure::repositories::pg::SharePgRepository>,
+    pub authz: Arc<crate::infrastructure::services::pg_acl_engine::PgAclEngine>,
+    pub drives: Arc<crate::application::services::drive_management_service::DriveManagementService>,
+    pub users: Arc<crate::infrastructure::repositories::pg::UserPgRepository>,
+}
+
+/// Installs the plugin actions (`plugin_actions.rs`) on the call service.
+type PluginActionsSlot = Box<dyn FnOnce(PluginActionInputs) + Send>;
+
 type PluginNotifierSlot = Box<
     dyn FnOnce(
             Arc<crate::application::services::notification_application_service::NotificationApplicationService>,

@@ -94,6 +94,21 @@ fn db(e: sqlx::Error) -> String {
 }
 
 #[async_trait]
+impl crate::application::ports::plugin_ports::PluginGrantPort for PgDecisionStore {
+    async fn is_granted(&self, plugin_id: &str, permission: &str) -> Result<bool, String> {
+        let granted: Option<bool> = sqlx::query_scalar(
+            "SELECT granted FROM plugin.grants WHERE plugin_id = $1 AND permission = $2",
+        )
+        .bind(plugin_id)
+        .bind(permission)
+        .fetch_optional(self.pool.as_ref())
+        .await
+        .map_err(db)?;
+        Ok(granted == Some(true))
+    }
+}
+
+#[async_trait]
 impl DecisionStore for PgDecisionStore {
     async fn load_all(&self) -> Result<HashMap<String, StoredDecisions>, String> {
         let mut out: HashMap<String, StoredDecisions> = HashMap::new();

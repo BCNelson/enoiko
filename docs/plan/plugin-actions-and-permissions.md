@@ -846,7 +846,52 @@ about what is repeated, skipped or resumed.
    - No Hurl pin for the two routes; the cover is `manager_test.rs`,
      `host_calls_test.rs` and `plugin_worker.rs`.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with
-   the SCIM work that builds on this (Enoiko/enoiko#99). The runtime tests
+   the SCIM work that builds on this (Enoiko/enoiko#99).
+   **Done (first half):** `links.disable` / `links.enable`,
+   `shares.revoke_outgoing`, `drive.remove_member`, `drive.reassign_owner`
+   (`application/services/plugin_actions.rs`).
+   - **The principal.** A plugin is not a user and is not a `Subject`. The
+     plan's `Subject::Plugin` became a capability check instead: the
+     engine's grants say who may read a resource, but a plugin's authority
+     is the actions it was granted, which no resource row can express. The
+     service re-checks the grant at EXECUTION (`PluginGrantPort`), because
+     the host's check at submission is from before the call ran, and a
+     revocation in between must win (`plugin.action_denied`,
+     `not_granted_at_execution`). Where a service needs a caller id it gets
+     the plugin's actor id: a v8 UUID from BLAKE3 of `plugin:<id>`, stable,
+     never a user's, never a row in `auth.users`. The drive service's own
+     audit lines then say `via_admin = true, by = <actor id>`, so
+     `plugin.action_executed` (with `plugin_id` and `actor_id`) is the line
+     that ties them back.
+   - **Invariants, whatever was granted:** the instance Owner is never a
+     target; the recipient of a hand-over is an active internal user; the
+     drive service's last-owner and personal-drive guards still apply (the
+     admin bypass skips only the per-drive `Manage` check);
+     `shares.revoke_outgoing` revokes file and folder grants to users and
+     groups only. A drive-scope grant is membership, and revoking a drive
+     Owner grant there would bypass the last-owner guard.
+   - **A disabled link is reversible.** Its token grants MOVE to
+     `storage.disabled_link_grants` (same id, role and expiry), and the
+     link is stamped `disabled_at`, in one transaction. The access check is
+     untouched (the hottest query in the system, so no filter there); the
+     token landing and visit counter skip disabled links. The reverse
+     cascade that deletes a link when its last token grant goes
+     (20260801000001) now skips disabled links. Without that guard,
+     disabling deleted the link, and the FK took the stash with it. The
+     round-trip test caught it.
+   - **Startup.** Actions run on services DI builds after the plugin host,
+     so they are installed through `PluginActionsSlot`. Until then nothing
+     executes and the runner does not start. Otherwise a call recovered at
+     startup would fail permanently as `unknown_action`.
+
+   **Not built yet:**
+   - `drive.transfer_personal` (reclassify the personal drive in place) and
+     `user.delete`. Both are irreversible, so they come in a separate change
+     with their own review.
+   - `user.profile:read` and the `deprovision` test fixture.
+   - A disabled link is absent from its owner's "shared by me" list, which
+     reads the grants. That is fine for a departed user, but an admin view
+     of disabled links does not exist yet. The runtime tests
    use a `deprovision` feature of `wasm/enoiko-plugin-hello` (the seventh
    fixture, on the pinned toolchain). The real deprovisioning plugin is a
    first-party plugin in its own repository (§ First-party plugins).
