@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Prepare a cherry-pick of an upstream OxiCloud pull request.
+
+Enoiko tracks upstream by cherry-picking, and the mechanical half of that is
+easy to get wrong in ways that are invisible afterwards:
+
+* a contributor's PR lives on THEIR fork under a branch name you have to look
+  up — it is not a ref in this repository;
+* ``FETCH_HEAD`` is per-worktree, so fetching in one checkout and picking in
+  another silently finds nothing;
+* ``cherry-pick -x`` records the upstream SHA but leaves the message's issue
+  references pointing at OUR tracker, so ``(#556)`` resolves to the wrong
+  issue;
+* and the decision itself goes unrecorded unless someone remembers the ledger.
+
+This script does that mechanical half and stops at the first thing needing
+judgement. It deliberately does NOT rebase and does NOT open a pull request:
+a rebase of an unverified pick just moves conflicts around, and creating the
+PR would skip the moment where someone should read the diff.
+
+Two things it cannot do, by construction:
+
+* decide whether the bug still exists HERE. Enoiko has diverged from the fork
+  point by hundreds of commits, concentrated in AuthZ, so a fix that is
+  correct upstream may already be fixed differently here — and cherry-picking
+  that one REVERTS our work with an older patch. That is the triage question,
+  and it is answered by reading code, not by this tool.
+* resolve a conflict. It reports which files and which commit, and leaves the
+  tree for you.
+
+Usage::
+
+    scripts/pick_upstream.py 903
+    scripts/pick_upstream.py 903 --worktree /tmp/pick-903
+
+It refuses to run unless the PR already has a row in the ledger
+(``docs/plan/upstream-pick-ledger.md``). That is not bureaucracy: the ledger is
+the only place recording why a change was NOT taken, and a tool that lets you
+skip it is a tool that lets the ledger go stale.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+UPSTREAM_REPO = os.environ.get("UPSTREAM_REPO", "AtalayaLabs/OxiCloud")
+LEDGER = Path("docs/plan/upstream-pick-ledger.md")
+PROVENANCE = Path("scripts/upstream_provenance.py")
+
+
+def run(*args: str, check: bool = True, capture: bool = True,
+        cwd: str | Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        args, check=check, text=True, cwd=cwd,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+    )
+
+
+def git(*args: str, check: bool = True) -> str:
+    return run("git", *args, check=check).stdout.strip()
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def slug(title: str) -> str:
+    """A short, filesystem-safe branch suffix from the PR title."""
+    s = re.sub(r"\([^)]*\)", "", title)            # drop "(#556)" and scopes
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()
+    return "-".join(s.split("-")[:5])[:48] or "pick"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("pr", type=int, help="upstream pull request number")
+    ap.add_argument("--worktree", help="where to create the worktree "
+                    "(default: .claude/worktrees/pick-<pr>)")
+    ap.add_argument("--allow-missing-ledger", action="store_true",
+                    help="proceed without a ledger row — for a change you are "
+                         "about to add a row for, not a way to skip the record")
+    args = ap.parse_args()
+
+    if not LEDGER.exists() or not PROVENANCE.exists():
+        die("run me from the repository root")
+
+    # 1. the ledger gate, before anything is fetched or created.
+    if not args.allow_missing_ledger:
+        text = LEDGER.read_text(encoding="utf-8")
+        if f"#{args.pr}" not in text:
+            die(f"#{args.pr} has no row in {LEDGER}.\n"
+                f"       Triage it first and record the decision — that record is\n"
+                f"       the point of the ledger. Then re-run, or pass\n"
+                f"       --allow-missing-ledger if you are adding the row now.")
+
+    # 2. resolve the PR's fork and head ref. A PR from a fork is not a ref here.
+    try:
+        meta = json.loads(run(
+            "gh", "pr", "view", str(args.pr), "--repo", UPSTREAM_REPO,
+            "--json", "headRefName,headRepositoryOwner,headRepository,title,state,commits",
+        ).stdout)
+    except subprocess.CalledProcessError as e:
+        die(f"could not read {UPSTREAM_REPO}#{args.pr}: {e.stderr.strip()}")
+
+    head_ref = meta["headRefName"]
+    owner = meta["headRepositoryOwner"]["login"]
+    repo = meta["headRepository"]["name"]
+    commits = meta["commits"]
+    print(f"  {UPSTREAM_REPO}#{args.pr} [{meta['state']}] {len(commits)} commit(s)")
+    print(f"  head: {owner}/{repo}@{head_ref}")
+
+    # 3. fetch into a NAMED ref. FETCH_HEAD is per-worktree and would not be
+    #    visible from the worktree we are about to create.
+    remote_url = f"https://github.com/{owner}/{repo}.git"
+    tracking = f"refs/remotes/upstream-pick/{args.pr}"
+    run("git", "fetch", remote_url, f"refs/heads/{head_ref}:{tracking}", capture=False)
+    tip = git("rev-parse", tracking)
+
+    # 4. branch off origin/main, in its OWN worktree. Never switch the caller's
+    #    HEAD: this repository is someone's live checkout.
+    branch = f"pick/{args.pr}-{slug(meta['title'])}"
+    wt = Path(args.worktree or f".claude/worktrees/pick-{args.pr}")
+    if wt.exists():
+        die(f"{wt} already exists — remove it or pass --worktree")
+    git("fetch", "origin", "main")
+    run("git", "worktree", "add", "-b", branch, str(wt), "origin/main", capture=False)
+    print(f"  worktree: {wt}  branch: {branch}")
+
+    # 5. pick every commit of the PR, oldest first.
+    shas = git("rev-list", "--reverse", f"origin/main..{tip}").split()
+    if not shas:
+        die("nothing to pick — is the PR already merged into origin/main?")
+    for sha in shas:
+        subject = git("log", "-1", "--format=%s", sha)
+        print(f"  picking {sha[:9]}  {subject[:60]}")
+        r = run("git", "-C", str(wt), "cherry-pick", "-x", sha, check=False)
+        if r.returncode != 0:
+            conflicted = git("-C", str(wt), "diff", "--name-only", "--diff-filter=U")
+            print("\n  CONFLICT — stopping here, as designed.", file=sys.stderr)
+            print(f"  commit : {sha}", file=sys.stderr)
+            print(f"  files  :\n{conflicted}", file=sys.stderr)
+            print(f"\n  Resolve in {wt}, then:", file=sys.stderr)
+            print("    git -C %s cherry-pick --continue" % wt, file=sys.stderr)
+            print("    %s --fix origin/main..HEAD" % PROVENANCE, file=sys.stderr)
+            print("\n  Conflicts in AuthZ code are the signal to STOP and ask whether\n"
+                  "  this bug still exists here at all.", file=sys.stderr)
+            return 2
+
+    # 6. normalise provenance — delegated, never reimplemented, so the rewrite
+    #    rule has exactly one definition.
+    # It rewrites HEAD's history, so it must run with the WORKTREE as cwd —
+    # running it here would rewrite the caller's branch instead.
+    prov = str(PROVENANCE.resolve())
+    run(sys.executable, "-I", prov, "--fix", "origin/main..HEAD",
+        capture=False, cwd=wt)
+    check = run(sys.executable, "-I", prov, "--check", "origin/main..HEAD",
+                check=False, capture=False, cwd=wt)
+    if check.returncode != 0:
+        die("provenance still not clean after --fix — do not open a PR from this "
+            "branch until that is understood", code=3)
+
+    print("\n  Done. NOT rebased and NO pull request opened — both are deliberate.")
+    print("  Next:")
+    print(f"    1. build it:  cd {wt} && just check")
+    print("    2. read the diff against our own code, not just upstream's intent")
+    # The row is printed FILLED IN, not as a template. A placeholder is an
+    # invitation to paste it unedited, and `<sha>` in the ledger is worse than
+    # no row at all — it looks recorded and names nothing.
+    head = git("-C", str(wt), "rev-parse", "--short", "HEAD")
+    authors = sorted({git("log", "-1", "--format=%an", s) for s in shas})
+    print(f"    3. once merged, update the ledger row for #{args.pr} to:")
+    print(f"       | [#{args.pr}](https://github.com/{UPSTREAM_REPO}/pull/{args.pr}) "
+          f"| {', '.join(authors)} | <area> | — | `merged` | `{head}` | {meta['title']} |")
+    print("       (`area` stays yours — the ledger says it is a judgement, not a "
+          "title read)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

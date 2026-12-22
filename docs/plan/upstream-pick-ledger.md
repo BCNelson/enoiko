@@ -22,10 +22,57 @@ Provenance in git answers "where did this commit come from". It cannot answer
 1. Before picking anything, search this file for the upstream ref.
 2. After deciding, add a row — **including `declined` and `superseded`**. A
    decision missing from here will be made again.
-3. When picking, use `scripts/upstream_provenance.py --fix`, which normalises
-   the `cherry picked from commit` trailer and rewrites bare `#123` references
-   to `AtalayaLabs/oxicloud#123` so they resolve from this repo.
-4. Author stays the upstream contributor; we appear as committer only.
+3. Then run `scripts/pick_upstream.py <pr>`, which is described below and
+   refuses to start if step 2 was skipped.
+
+## Modus operandi
+
+`scripts/pick_upstream.py <pr>` does the mechanical half and stops at the first
+thing needing judgement:
+
+```bash
+scripts/pick_upstream.py 903
+```
+
+1. **Ledger gate.** It refuses to run unless the PR already has a row here.
+   Not bureaucracy — this file is the only record of why something was *not*
+   taken, and a tool that lets you skip it is a tool that lets it go stale.
+   `--allow-missing-ledger` exists for the case where you are adding the row
+   in the same change, not as a way around the record.
+2. **Resolves the fork.** A contributor's PR lives on THEIR repository under a
+   branch name you have to look up; it is not a ref here. It fetches into
+   `refs/remotes/upstream-pick/<pr>` — a named ref, because `FETCH_HEAD` is
+   per-worktree and fetching in one checkout while picking in another finds
+   nothing.
+3. **Its own worktree**, `.claude/worktrees/pick-<pr>`, on a branch off
+   `origin/main`. It never switches your HEAD: this repository is someone's
+   live checkout, and a background process that moved it once already cost an
+   afternoon.
+4. **`cherry-pick -x` every commit**, oldest first, preserving the upstream
+   contributor as AUTHOR — we are only the committer.
+5. **Delegates provenance** to `scripts/upstream_provenance.py --fix`, never
+   reimplementing the rewrite rule, so `#556` → `AtalayaLabs/OxiCloud#556` has
+   exactly one definition. It then re-runs `--check` and refuses to finish if
+   the result is still unclean.
+6. **Prints the ledger row filled in** — real author, real SHA. A `<sha>`
+   placeholder in this file is worse than no row: it looks recorded and names
+   nothing.
+
+**On conflict it stops**, naming the commit and the files, and leaves the tree.
+A conflict in AuthZ code is not a merge problem to solve — it is the signal to
+go back to the triage question, because it usually means we already fixed that
+bug differently.
+
+**What it deliberately does not do:** rebase, or open the pull request.
+Rebasing an unverified pick only moves conflicts around, and `gh pr create`
+would skip the moment where someone should read the diff against *our* code
+rather than against upstream's intent.
+
+**What it cannot do:** answer the triage question, or resolve a conflict.
+Both need someone who knows what this repository changed since the fork.
+
+After it finishes: build (`just check` in the worktree), read the diff, open the
+PR by hand, and update the row to `merged` once it lands.
 
 ## Decisions
 
