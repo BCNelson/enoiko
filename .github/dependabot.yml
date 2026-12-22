@@ -142,6 +142,24 @@ updates:
       cargo-minor-patch:
         update-types: ["minor", "patch"]
     ignore:
+      # `ort` is PINNED EXACTLY (`=2.0.0-rc.12`) and must stay that way.
+      #
+      # It is a prerelease crate that breaks its API BETWEEN RELEASE
+      # CANDIDATES, so an "rc.12 -> rc.15" bump reads as a patch to Dependabot
+      # and is a breaking change in fact. PR #54 is the proof: rc.15 gave
+      # `Session::builder()` a required `&Environment` parameter and deleted
+      # `EnvironmentBuilder::commit()`, so `onnx_face_analyzer.rs` stopped
+      # compiling.
+      #
+      # Without `=`, the requirement `"2.0.0-rc.12"` means `^2.0.0-rc.12`,
+      # which resolves to `>=2.0.0-rc.12, <3.0.0` — and because the requirement
+      # itself names a prerelease, LATER prereleases of 2.0.0 satisfy it. That
+      # is how the lockfile could move at all. The pin closes the resolution;
+      # this rule stops the PR being proposed in the first place.
+      #
+      # A deliberate upgrade means reading ort's changelog and fixing the call
+      # sites by hand, which is not a Dependabot job.
+      - dependency-name: "ort"
       # NO MAJORS. A bump needs a reason — a security issue or a bug it fixes.
       # "A newer version exists" is not one, and a major is where the breaking
       # changes live, so proposing one unprompted generates work that gets

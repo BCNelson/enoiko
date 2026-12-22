@@ -292,7 +292,7 @@ nom-exif = "3.6.1"
 extism = { version = "1.42", optional = true }
 toml = "1.1.2"
 file-rotate = { version = "0.7.6", optional = true }
-ort = { version = "2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "tracing", "api-24"], optional = true }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "tracing", "api-24"], optional = true }
 ndarray = { version = "0.17.2", optional = true }
 # `bench_support::process_metrics` uses `getrusage(RUSAGE_SELF)` for
 # portable CPU/RSS measurement across Linux + Darwin (replaces the
