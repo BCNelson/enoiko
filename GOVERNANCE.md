@@ -51,7 +51,9 @@ already happens. These are the obligations that are actually scarce:
 ## Important axes when reviewing
 
 The first four are [`VISION.md`](VISION.md)'s axes, in the form a reviewer
-needs them. The last two are how we keep the first four true over time.
+needs them. The next two are how we keep those true over time. The last is
+about the people doing the work, and it is here on purpose: a project nobody
+enjoys contributing to has no reviewers to apply the rest.
 
 - **Resilience** — Enoiko stores people's data: no change may risk losing or
   corrupting it. **Absolute**, not traded against anything.
@@ -71,9 +73,16 @@ needs them. The last two are how we keep the first four true over time.
 - **Maintainability** — the code must stay simple and cheap to change. Never
   duplicate logic: extract it before writing the second call site
   ([`AGENTS.md`](AGENTS.md) names the home for each layer).
+- **Enjoyment** — take pleasure in working on this. Nobody here is paid to
+  contribute, so a review that is slow, curt or dismissive costs more than the
+  bug it catches: it costs the next contribution, and then the one after. Say
+  what is good before what is wrong, explain the *why* rather than issuing a
+  verdict, and leave people glad they sent it. This is not a licence to wave
+  things through — the axes above still hold — but a correct review delivered
+  badly has only done half its job.
 
-**Where two conflict, resilience and security win, and the cost is
-documented.** That sentence is the point of the list — without it a reviewer
+**Where two of the technical axes conflict, resilience and security win, and
+the cost is documented.** That sentence is the point of the list — without it a reviewer
 weighing "faster but slightly riskier" has nothing to decide with.
 
 ## Deciding whether to accept a pull request
