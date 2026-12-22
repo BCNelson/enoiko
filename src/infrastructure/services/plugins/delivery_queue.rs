@@ -46,6 +46,22 @@ pub struct ClaimedDelivery {
     /// This attempt's number, from 1.
     pub attempt: i32,
     pub max_attempts: i32,
+    /// When it became ready to run: its enqueue, or the end of its retry
+    /// backoff. Claim time minus this is the queue wait.
+    pub ready_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One plugin's backlog, for gauges and rollups.
+#[derive(Debug, Clone, Default)]
+pub struct Backlog {
+    pub plugin_id: String,
+    /// Queued or retrying.
+    pub depth: i64,
+    pub bytes: i64,
+    pub running: i64,
+    pub stuck: i64,
+    /// Seconds the oldest READY row has waited; 0 when none is ready.
+    pub oldest_ready_wait_s: f64,
 }
 
 /// How an attempt ended, from the queue's point of view.
@@ -138,6 +154,11 @@ impl PgDeliveryQueue {
         }
     }
 
+    /// The pool it writes to.
+    pub fn pool(&self) -> Arc<PgPool> {
+        self.pool.clone()
+    }
+
     pub fn policy(&self) -> RetryPolicy {
         self.policy
     }
@@ -186,7 +207,7 @@ impl PgDeliveryQueue {
                      LIMIT 1
                      FOR UPDATE SKIP LOCKED)
           RETURNING d.id, d.plugin_id, d.event, d.user_id, d.invocation_id,
-                    d.payload, d.attempts, d.max_attempts",
+                    d.payload, d.attempts, d.max_attempts, d.next_attempt_at",
         )
         .bind(plugin_id)
         .bind(lease.as_secs_f64())
@@ -201,7 +222,52 @@ impl PgDeliveryQueue {
             payload: r.get("payload"),
             attempt: r.get("attempts"),
             max_attempts: r.get("max_attempts"),
+            ready_at: r.get("next_attempt_at"),
         }))
+    }
+
+    /// Whether the plugin has a delivery ready to run now.
+    pub async fn has_ready(&self, plugin_id: &str) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM plugin.deliveries
+                             WHERE plugin_id = $1 AND state IN ('queued', 'retrying')
+                               AND next_attempt_at <= now())",
+        )
+        .bind(plugin_id)
+        .fetch_one(self.pool.as_ref())
+        .await
+    }
+
+    /// Every plugin's backlog. One grouped scan of the unfinished rows,
+    /// which the partial indexes keep small.
+    pub async fn backlogs(&self) -> Result<Vec<Backlog>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT plugin_id,
+                    count(*) FILTER (WHERE state IN ('queued', 'retrying')) AS depth,
+                    coalesce(sum(octet_length(payload::text))
+                             FILTER (WHERE state IN ('queued', 'retrying')), 0)::bigint AS bytes,
+                    count(*) FILTER (WHERE state = 'running') AS running,
+                    count(*) FILTER (WHERE state = 'stuck') AS stuck,
+                    coalesce(extract(epoch FROM now() - min(next_attempt_at)
+                             FILTER (WHERE state IN ('queued', 'retrying')
+                                       AND next_attempt_at <= now())), 0)::float8 AS oldest
+               FROM plugin.deliveries
+              WHERE state IN ('queued', 'retrying', 'running', 'stuck')
+              GROUP BY plugin_id",
+        )
+        .fetch_all(self.pool.as_ref())
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| Backlog {
+                plugin_id: r.get("plugin_id"),
+                depth: r.get("depth"),
+                bytes: r.get("bytes"),
+                running: r.get("running"),
+                stuck: r.get("stuck"),
+                oldest_ready_wait_s: r.get("oldest"),
+            })
+            .collect())
     }
 
     /// Record how `claimed`'s attempt ended. Returns the state it moved to,

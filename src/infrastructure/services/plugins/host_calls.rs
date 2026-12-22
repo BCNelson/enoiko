@@ -465,7 +465,8 @@ impl PluginCallService {
                 SET state = $3, result = $4, error_code = $5, error_message = $6,
                     lease_until = NULL, finished_at = now()
               WHERE id = $1 AND state = $2
-          RETURNING plugin_id, state, action, idempotency_key, result, error_code, error_message",
+          RETURNING plugin_id, state, action, idempotency_key, result, error_code, error_message,
+                    extract(epoch FROM now() - created_at)::float8 AS latency_s",
         )
         .bind(id)
         .bind(from)
@@ -480,6 +481,12 @@ impl PluginCallService {
         };
         let plugin_id: String = row.get("plugin_id");
         let snapshot = CallSnapshot::from_row(id, &row);
+        metrics::histogram!(
+            "oxicloud_plugin_call_seconds",
+            "plugin" => plugin_id.clone(),
+            "action" => snapshot.action.clone()
+        )
+        .record(row.get::<f64, _>("latency_s"));
         let fired = fire_wakeup(
             &mut tx,
             &plugin_id,

@@ -16,6 +16,10 @@
 //! - **Crash-safe.** A claimed row carries a lease. A runner that dies leaves
 //!   it to [`PgDeliveryQueue::reclaim_expired`], which this loop calls
 //!   periodically, so a delivery is never lost — at worst delivered twice.
+//! - **Fuel-budgeted.** A plugin's head starts only when its bucket holds
+//!   `run_fuel` ([`super::scheduler`]); the reservation is refunded down to
+//!   what the run used. A plugin waiting for fuel is skipped, not waited on,
+//!   so it never holds up another plugin's runs.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +28,9 @@ use tokio::sync::Semaphore;
 
 use super::delivery_queue::{AttemptResult, ClaimedDelivery, PgDeliveryQueue};
 use super::manager::ExtismPluginManager;
+use super::queue_monitor::PluginMonitor;
 use super::runtime::InvokeOutcome;
+use super::scheduler::Blocked;
 use crate::application::ports::plugin_ports::DeliveryState;
 
 /// How long a claim is leased. A run is bounded well below this by the
@@ -40,6 +46,7 @@ const RECLAIM_EVERY: Duration = Duration::from_secs(30);
 pub struct DeliveryRunner {
     queue: Arc<PgDeliveryQueue>,
     manager: Arc<ExtismPluginManager>,
+    monitor: Arc<PluginMonitor>,
     concurrency: Arc<Semaphore>,
 }
 
@@ -47,11 +54,13 @@ impl DeliveryRunner {
     pub fn new(
         queue: Arc<PgDeliveryQueue>,
         manager: Arc<ExtismPluginManager>,
+        monitor: Arc<PluginMonitor>,
         max_concurrent: usize,
     ) -> Self {
         Self {
             queue,
             manager,
+            monitor,
             concurrency: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
@@ -82,21 +91,70 @@ impl DeliveryRunner {
                 }
             }
 
-            let Ok(permit) = self.concurrency.clone().acquire_owned().await else {
-                return; // semaphore closed: shutting down
+            let permit = match self.concurrency.clone().try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    // Every slot is taken: plugins with a backlog are held
+                    // back by concurrency, which more fuel would not fix.
+                    let waiting = self.mark_concurrency_blocked();
+                    let Ok(p) = self.concurrency.clone().acquire_owned().await else {
+                        return; // semaphore closed: shutting down
+                    };
+                    let now = Instant::now();
+                    let mut st = self.monitor.lock();
+                    for id in &waiting {
+                        st.set_blocked(id, None, now);
+                    }
+                    p
+                }
             };
 
             let ids = self.manager.enabled_plugin_ids();
             let mut claimed = None;
+            // The soonest a fuel-blocked plugin can run, to sleep no longer.
+            let mut fuel_wake: Option<Duration> = None;
+            let cfg = self.monitor.config().clone();
             for i in 0..ids.len() {
                 let id = &ids[(cursor + i) % ids.len()];
+                let now = Instant::now();
+                let short = {
+                    let mut st = self.monitor.lock();
+                    let b = st.bucket(id, cfg.fuel_capacity, cfg.fuel_refill_per_s, now);
+                    let wait = b.time_until(cfg.run_fuel, now);
+                    (!wait.is_zero()).then_some(wait)
+                };
+                if let Some(wait) = short {
+                    // Held back by fuel only if it has something ready.
+                    let ready = self.queue.has_ready(id).await.unwrap_or(false);
+                    let mut st = self.monitor.lock();
+                    if ready {
+                        st.set_blocked(id, Some(Blocked::Fuel), now);
+                        fuel_wake = Some(fuel_wake.map_or(wait, |w| w.min(wait)));
+                    } else {
+                        st.set_blocked(id, None, now);
+                    }
+                    continue;
+                }
                 match self.queue.claim(id, LEASE).await {
                     Ok(Some(d)) => {
+                        let now = Instant::now();
+                        let mut st = self.monitor.lock();
+                        st.set_blocked(id, None, now);
+                        st.bucket(id, cfg.fuel_capacity, cfg.fuel_refill_per_s, now)
+                            .try_reserve(cfg.run_fuel, now);
+                        let wait = (chrono::Utc::now() - d.ready_at)
+                            .to_std()
+                            .unwrap_or_default();
+                        st.stats(id).record_wait(wait);
+                        metrics::histogram!("oxicloud_plugin_queue_wait_seconds", "plugin" => id.clone())
+                            .record(wait.as_secs_f64());
                         cursor = (cursor + i + 1) % ids.len();
                         claimed = Some(d);
                         break;
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        self.monitor.lock().set_blocked(id, None, Instant::now());
+                    }
                     Err(e) => {
                         tracing::warn!(
                             target: "oxicloud::plugins",
@@ -112,16 +170,18 @@ impl DeliveryRunner {
                 Some(delivery) => {
                     let queue = self.queue.clone();
                     let manager = self.manager.clone();
+                    let monitor = self.monitor.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        run_one(&queue, &manager, delivery).await;
+                        run_one(&queue, &manager, &monitor, delivery).await;
                     });
                 }
                 None => {
                     drop(permit);
+                    let sleep = fuel_wake.map_or(POLL, |w| w.min(POLL));
                     tokio::select! {
                         _ = self.queue.notified() => {}
-                        _ = tokio::time::sleep(POLL) => {}
+                        _ = tokio::time::sleep(sleep) => {}
                     }
                 }
             }
@@ -129,8 +189,32 @@ impl DeliveryRunner {
     }
 }
 
+impl DeliveryRunner {
+    /// Charge waiting-for-a-slot to every enabled plugin with a backlog.
+    /// Returns those plugins, to clear once a slot frees.
+    fn mark_concurrency_blocked(&self) -> Vec<String> {
+        let now = Instant::now();
+        let ids = self.manager.enabled_plugin_ids();
+        let mut st = self.monitor.lock();
+        let waiting: Vec<String> = ids
+            .into_iter()
+            .filter(|id| st.depths.get(id).is_some_and(|d| *d > 0))
+            .collect();
+        for id in &waiting {
+            st.set_blocked(id, Some(Blocked::Concurrency), now);
+        }
+        waiting
+    }
+}
+
 /// Run one claimed delivery and record its outcome.
-async fn run_one(queue: &PgDeliveryQueue, manager: &Arc<ExtismPluginManager>, d: ClaimedDelivery) {
+async fn run_one(
+    queue: &PgDeliveryQueue,
+    manager: &Arc<ExtismPluginManager>,
+    monitor: &Arc<PluginMonitor>,
+    d: ClaimedDelivery,
+) {
+    let started = Instant::now();
     let mgr = manager.clone();
     let job = d.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -148,7 +232,18 @@ async fn run_one(queue: &PgDeliveryQueue, manager: &Arc<ExtismPluginManager>, d:
     let result = match result {
         Ok(Some(r)) => r,
         Ok(None) => {
-            // Disabled or removed since the claim: give it back uncounted.
+            // Disabled or removed since the claim: give it back uncounted,
+            // and its fuel with it.
+            let cfg = monitor.config();
+            monitor
+                .lock()
+                .bucket(
+                    &d.plugin_id,
+                    cfg.fuel_capacity,
+                    cfg.fuel_refill_per_s,
+                    Instant::now(),
+                )
+                .refund(cfg.run_fuel, Instant::now());
             if let Err(e) = queue.release(&d).await {
                 tracing::warn!(target: "oxicloud::plugins", error = %e, "plugin delivery release failed");
             }
@@ -156,10 +251,10 @@ async fn run_one(queue: &PgDeliveryQueue, manager: &Arc<ExtismPluginManager>, d:
         }
         Err(join_err) => {
             // The executor panicked. Contained here; counted as a failure.
-            super::runtime::InvokeResult {
-                outcome: InvokeOutcome::WorkerFailed(format!("executor panicked: {join_err}")),
-                logs: Vec::new(),
-            }
+            super::runtime::InvokeResult::not_run(
+                InvokeOutcome::WorkerFailed(format!("executor panicked: {join_err}")),
+                Vec::new(),
+            )
         }
     };
 
@@ -169,6 +264,29 @@ async fn run_one(queue: &PgDeliveryQueue, manager: &Arc<ExtismPluginManager>, d:
         &result.logs,
         &result.outcome,
     );
+
+    // Refund what the run did not use, and count it.
+    {
+        let cfg = monitor.config();
+        let used = result.fuel_used.min(cfg.run_fuel);
+        let now = Instant::now();
+        let mut st = monitor.lock();
+        st.bucket(&d.plugin_id, cfg.fuel_capacity, cfg.fuel_refill_per_s, now)
+            .refund(cfg.run_fuel - used, now);
+        let stats = st.stats(&d.plugin_id);
+        stats.runs += 1;
+        stats.fuel_used += used;
+    }
+    let labels = [("plugin", d.plugin_id.clone())];
+    metrics::histogram!("oxicloud_plugin_run_fuel", &labels).record(result.fuel_used as f64);
+    metrics::histogram!("oxicloud_plugin_run_seconds", &labels)
+        .record(started.elapsed().as_secs_f64());
+    metrics::counter!(
+        "oxicloud_plugin_runs_total",
+        "plugin" => d.plugin_id.clone(),
+        "outcome" => result.outcome.reason()
+    )
+    .increment(1);
 
     let attempt = attempt_result(&result.outcome);
     if !result.outcome.is_ok() {
@@ -186,16 +304,21 @@ async fn run_one(queue: &PgDeliveryQueue, manager: &Arc<ExtismPluginManager>, d:
         );
     }
     match queue.complete(&d, &attempt).await {
-        Ok(Some(DeliveryState::Stuck)) => tracing::warn!(
-            target: "audit",
-            event = "plugin.delivery_stuck",
-            reason = result.outcome.reason(),
-            plugin_id = %d.plugin_id,
-            delivery_id = %d.id,
-            plugin_event = %d.event,
-            attempts = d.attempt,
-            "👮🏻‍♂️ plugin delivery gave up; an admin can retry or cancel it"
-        ),
+        Ok(Some(DeliveryState::Stuck)) => {
+            tracing::warn!(
+                target: "audit",
+                event = "plugin.delivery_stuck",
+                reason = result.outcome.reason(),
+                plugin_id = %d.plugin_id,
+                delivery_id = %d.id,
+                plugin_event = %d.event,
+                attempts = d.attempt,
+                "👮🏻‍♂️ plugin delivery gave up; an admin can retry or cancel it"
+            );
+            monitor
+                .delivery_stuck(&d.plugin_id, d.id, result.outcome.reason())
+                .await;
+        }
         Ok(_) => {}
         Err(e) => tracing::warn!(
             target: "oxicloud::plugins",

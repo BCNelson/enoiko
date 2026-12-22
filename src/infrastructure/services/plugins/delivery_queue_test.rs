@@ -294,12 +294,18 @@ fn manager_with_runner(
         log_dir: Some(tmp.path().join("logs")),
         ..Default::default()
     };
+    let monitor = Arc::new(super::queue_monitor::PluginMonitor::new(
+        queue.pool(),
+        queue.clone(),
+        config.clone(),
+    ));
     let mut manager =
         super::ExtismPluginManager::load_from_dir(config, tmp.path(), InProcessExecutor::factory());
     assert_eq!(manager.loaded_count(), 1, "fixture loads");
     manager.set_delivery_queue(queue.clone());
+    manager.set_monitor(monitor.clone());
     let manager = Arc::new(manager);
-    DeliveryRunner::new(queue, manager.clone(), 4).start();
+    DeliveryRunner::new(queue, manager.clone(), monitor, 4).start();
     (tmp, id, manager)
 }
 

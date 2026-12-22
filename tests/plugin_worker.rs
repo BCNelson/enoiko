@@ -213,19 +213,15 @@ fn a_trap_is_contained_and_the_worker_survives_it() {
 fn a_spinning_plugin_times_out_inside_the_worker() {
     // Extism's timeout thread is the one part of the worker that needs
     // `clone`; this pins that thread creation survives the seccomp filter.
-    let ex = executor("sleep.wasm");
-    assert_eq!(
-        ex.check_loadable(&cfg(), &upload_export()),
-        InvokeOutcome::Ok
-    );
+    // Fuel to spare, so the clock is what stops it.
+    let cfg = PluginConfig {
+        run_fuel: u64::MAX / 2,
+        ..cfg()
+    };
+    let ex = WorkerExecutor::new("com.example.test", fixture("sleep.wasm"), &cfg);
+    assert_eq!(ex.check_loadable(&cfg, &upload_export()), InvokeOutcome::Ok);
     let start = Instant::now();
-    let r = ex.invoke(
-        &cfg(),
-        "on_file_uploaded",
-        "inv",
-        &upload_input(),
-        no_host(),
-    );
+    let r = ex.invoke(&cfg, "on_file_uploaded", "inv", &upload_input(), no_host());
     assert_eq!(r.outcome, InvokeOutcome::Timeout);
     assert!(
         start.elapsed() < Duration::from_secs(3),
@@ -352,6 +348,22 @@ fn the_sandbox_refuses_to_open_a_file() {
     // Answered EACCES, not killed: wasmtime's compiler probes cgroup files
     // and must survive the refusal. Exit 11 = refused; 10 = it opened.
     let out = self_test("open");
+    assert_eq!(
+        out.status.code(),
+        Some(11),
+        "{:?}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn the_sandbox_refuses_mimalloc_naming_an_arena_without_killing() {
+    // Regression: mimalloc calls prctl(PR_SET_VMA) whenever it reserves an
+    // arena. The allowlist killed on it, so a worker died whenever a run
+    // needed a new arena after the sandbox was installed: load-dependent,
+    // so intermittent (it surfaced when fuel metering raised memory use).
+    let out = self_test("vma_name");
     assert_eq!(
         out.status.code(),
         Some(11),
@@ -492,4 +504,29 @@ fn a_v0_plugin_still_loads_beside_v1() {
         no_host(),
     );
     assert_eq!(r.outcome, InvokeOutcome::Ok);
+}
+
+#[test]
+fn fuel_crosses_the_worker_boundary() {
+    // The run's fuel limit goes to the worker with the other limits, and
+    // the fuel it used comes back with the result.
+    let ex = executor("hello.wasm");
+    let r = ex.invoke(
+        &cfg(),
+        "on_file_uploaded",
+        "inv",
+        &upload_input(),
+        no_host(),
+    );
+    assert_eq!(r.outcome, InvokeOutcome::Ok);
+    assert!(r.fuel_used > 0);
+
+    let cfg = PluginConfig {
+        run_fuel: 10_000_000,
+        invocation_timeout_ms: 10_000,
+        ..cfg()
+    };
+    let ex = WorkerExecutor::new("com.example.test", fixture("sleep.wasm"), &cfg);
+    let r = ex.invoke(&cfg, "on_file_uploaded", "inv", &upload_input(), no_host());
+    assert_eq!(r.outcome, InvokeOutcome::FuelExhausted);
 }

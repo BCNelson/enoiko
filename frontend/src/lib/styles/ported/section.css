@@ -304,6 +304,24 @@
             'bound bound';
     }
 
+    /* Plugin deliveries (PluginQueuePanel). */
+    .section-page .section-table--plugin-deliveries tbody tr,
+    .section-table--plugin-deliveries tbody tr {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+            'event state'
+            'attempts created'
+            'actions actions';
+    }
+
+    .section-page .section-table--plugin-rollups tbody tr,
+    .section-table--plugin-rollups tbody tr {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        grid-template-areas:
+            'minute minute runs'
+            'depth fuel wait';
+    }
+
     .section-page .section-table--sessions tbody td[data-area='who'] {
         min-width: 0;
     }

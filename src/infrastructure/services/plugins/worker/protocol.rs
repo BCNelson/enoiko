@@ -21,7 +21,7 @@ use super::sandbox::SandboxReport;
 /// Bumped on any incompatible change. The worker announces it in
 /// [`FromWorker::Ready`] and the server refuses a mismatch, which can only
 /// happen if the binary on disk is swapped mid-spawn.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Cap on a frame sent BY the worker. Holds an outcome plus capped log lines
 /// (see [`MAX_LOG_LINES`] / [`MAX_LOG_LINE_BYTES`]), with room to spare.
@@ -40,6 +40,7 @@ pub struct WorkerLimits {
     pub invocation_timeout_ms: u64,
     pub max_memory_pages: u32,
     pub max_input_bytes: usize,
+    pub run_fuel: u64,
 }
 
 /// Server → worker.
@@ -100,6 +101,7 @@ pub enum FromWorker {
     Invoked {
         outcome: InvokeOutcome,
         logs: Vec<(String, String)>,
+        fuel_used: u64,
     },
     /// The running plugin made a v1 host call. The worker blocks until the
     /// server's [`ToWorker::HostResult`]: the worker decides nothing.
@@ -274,6 +276,7 @@ mod tests {
             invocation_timeout_ms: 250,
             max_memory_pages: 16,
             max_input_bytes: 1024,
+            run_fuel: 1_000_000,
         };
         let mut buf = Vec::new();
         write_frame(&mut buf, &ToWorker::load("p", &wasm, &[], limits)).unwrap();

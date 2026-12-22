@@ -4977,6 +4977,29 @@ export type PlaylistShareInfoDto = {
 };
 
 /**
+ * Payload of a [`kind::PLUGIN_ALERT`] notification.
+ *
+ * For `fuel_starved`, the numbers let the bell say the whole truth: the
+ * ideal refill rate, the instance ceiling, and — when the ceiling is below
+ * the ideal — the share of the load the ceiling would cover.
+ */
+export type PluginAlertPayload = {
+    /**
+     * `fuel_starved` or `delivery_stuck`.
+     */
+    alert: string;
+    ceiling_refill_per_s?: number | null;
+    coverage_pct?: number | null;
+    delivery_id?: string | null;
+    ideal_refill_per_s?: number | null;
+    plugin_id: string;
+    /**
+     * `open`, `capped` or `resolved`.
+     */
+    state: string;
+};
+
+/**
  * What changing a default would do, computed WITHOUT applying it.
  *
  * The point of the whole feature: an admin sees the blast radius before

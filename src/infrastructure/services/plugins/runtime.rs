@@ -175,6 +175,8 @@ pub enum InvokeOutcome {
     Trap(String),
     /// The wall-clock timeout cancelled the call.
     Timeout,
+    /// The run used its whole `run_fuel` (compute budget per run).
+    FuelExhausted,
     /// The instance could not be built (bad/unloadable wasm, unresolved import).
     LoadError(String),
     /// `abi_version` returned a value the host does not speak.
@@ -207,6 +209,7 @@ impl InvokeOutcome {
             InvokeOutcome::PluginError(e) => ("warn", e.clone()),
             InvokeOutcome::Trap(e) => ("error", e.clone()),
             InvokeOutcome::Timeout => ("error", "wall-clock timeout".to_string()),
+            InvokeOutcome::FuelExhausted => ("error", "ran out of fuel".to_string()),
             InvokeOutcome::LoadError(e) => ("error", e.clone()),
             InvokeOutcome::AbiMismatch { got } => {
                 ("error", format!("abi mismatch: plugin reported {got}"))
@@ -230,6 +233,7 @@ impl InvokeOutcome {
             InvokeOutcome::PluginError(_) => "plugin_error",
             InvokeOutcome::Trap(_) => "trap",
             InvokeOutcome::Timeout => "timeout",
+            InvokeOutcome::FuelExhausted => "fuel_exhausted",
             InvokeOutcome::LoadError(_) => "load_error",
             InvokeOutcome::AbiMismatch { .. } => "abi_mismatch",
             InvokeOutcome::MissingExport(_) => "missing_export",
@@ -245,6 +249,19 @@ impl InvokeOutcome {
 pub struct InvokeResult {
     pub outcome: InvokeOutcome,
     pub logs: Vec<(String, String)>,
+    /// Fuel the event handler consumed; 0 when it never ran.
+    pub fuel_used: u64,
+}
+
+impl InvokeResult {
+    /// A result for a run that never reached the handler.
+    pub fn not_run(outcome: InvokeOutcome, logs: Vec<(String, String)>) -> Self {
+        Self {
+            outcome,
+            logs,
+            fuel_used: 0,
+        }
+    }
 }
 
 /// A loaded plugin: the wasm bytes plus a lazily-built, idle-evictable compiled
@@ -282,9 +299,12 @@ impl PluginRuntime {
             .with_timeout(Duration::from_millis(cfg.invocation_timeout_ms))
             .disallow_all_hosts(); // no outbound network
         // No allowed_paths -> no filesystem. with_wasi(false) -> no ambient authority.
+        // Fuel meters compute per call: `run_fuel` is the most one run may
+        // use, and what it did use is what the scheduler's bucket is charged.
         let mut builder = PluginBuilder::new(manifest)
             .with_wasi(false)
-            .with_cache_disabled();
+            .with_cache_disabled()
+            .with_fuel_limit(cfg.run_fuel);
         // `log` in both namespaces; the v1 host calls in v1 only. A v0 module
         // imports none of the v1 symbols, so offering them changes nothing
         // for it.
@@ -400,13 +420,13 @@ impl PluginRuntime {
         host: Arc<dyn HostBridge>,
     ) -> InvokeResult {
         if input_json.len() > cfg.max_input_bytes {
-            return InvokeResult {
-                outcome: InvokeOutcome::MalformedInput {
+            return InvokeResult::not_run(
+                InvokeOutcome::MalformedInput {
                     size: input_json.len(),
                     max: cfg.max_input_bytes,
                 },
-                logs: Vec::new(),
-            };
+                Vec::new(),
+            );
         }
 
         let lines = Arc::new(Mutex::new(Vec::new()));
@@ -415,10 +435,7 @@ impl PluginRuntime {
         let mut plugin = match self.instantiate(cfg) {
             Ok(p) => p,
             Err(outcome) => {
-                return InvokeResult {
-                    outcome,
-                    logs: drain(),
-                };
+                return InvokeResult::not_run(outcome, drain());
             }
         };
 
@@ -426,16 +443,10 @@ impl PluginRuntime {
         match plugin.call::<(), u32>("abi_version", ()) {
             Ok(v) if SUPPORTED_ABIS.contains(&v) => {}
             Ok(v) => {
-                return InvokeResult {
-                    outcome: InvokeOutcome::AbiMismatch { got: v },
-                    logs: drain(),
-                };
+                return InvokeResult::not_run(InvokeOutcome::AbiMismatch { got: v }, drain());
             }
             Err(e) => {
-                return InvokeResult {
-                    outcome: classify_call_error(e),
-                    logs: drain(),
-                };
+                return InvokeResult::not_run(classify_call_error(e), drain());
             }
         }
 
@@ -448,9 +459,10 @@ impl PluginRuntime {
         };
 
         // The actual call. Traps, timeouts, and OOM all surface here as Err.
-        let outcome = match plugin
-            .call_with_host_context::<&str, String, LogSink>(export, input_json, sink)
-        {
+        let called =
+            plugin.call_with_host_context::<&str, String, LogSink>(export, input_json, sink);
+        let fuel_used = plugin.fuel_consumed().unwrap_or(0);
+        let outcome = match called {
             Ok(out) => match serde_json::from_str::<PluginOutput>(&out) {
                 Ok(parsed) if parsed.ok => InvokeOutcome::Ok,
                 Ok(parsed) => {
@@ -464,6 +476,7 @@ impl PluginRuntime {
         InvokeResult {
             outcome,
             logs: drain(),
+            fuel_used,
         }
         // `plugin` (instance) dropped here -> sandbox memory reclaimed. The
         // compiled module stays cached for the next invocation.
@@ -474,8 +487,11 @@ impl PluginRuntime {
 /// else from a `call` is a trap (panic, `unreachable`, OOM, etc.).
 fn classify_call_error(e: extism::Error) -> InvokeOutcome {
     let msg = e.to_string();
-    if msg.to_ascii_lowercase().contains("timeout") {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("timeout") {
         InvokeOutcome::Timeout
+    } else if lower.contains("out of fuel") {
+        InvokeOutcome::FuelExhausted
     } else {
         InvokeOutcome::Trap(msg)
     }

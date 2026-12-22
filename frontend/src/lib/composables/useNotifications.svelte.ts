@@ -51,6 +51,7 @@ import {
 } from '$lib/api/endpoints/notifications';
 import type { Notification, SharegrantedPayload } from '$lib/api/types';
 import { NOTIFICATION_KIND } from '$lib/api/types';
+import { formatFuel } from '$lib/utils/pluginAlerts';
 import log from 'loglevel';
 
 const bellLog = log.getLogger('oxi:notifications');
@@ -65,6 +66,49 @@ const PAGE_SIZE = 50;
  * Rich Svelte rendering lives in `NotificationRow.svelte`. This is
  * the string-only equivalent for toasts and aria-labels.
  */
+/**
+ * A `plugin_alert` row. For a fuel alert whose ideal rate is above the
+ * instance ceiling, BOTH numbers and the covered share are in the text: a
+ * capped suggestion must never read as a complete fix
+ * (docs/plan/plugin-actions-and-permissions.md § Queue metrics and fuel alerts).
+ */
+export function pluginAlertText(payload: unknown): string {
+	const p = (typeof payload === 'object' && payload !== null ? payload : {}) as Record<
+		string,
+		unknown
+	>;
+	const plugin = String(p.plugin_id ?? 'a plugin');
+	if (p.state === 'resolved') {
+		return t(
+			'notifications.persistent.plugin_alert_resolved',
+			{ plugin },
+			`Plugin ${plugin} is back to normal.`
+		);
+	}
+	if (p.alert === 'delivery_stuck') {
+		return t(
+			'notifications.persistent.plugin_delivery_stuck',
+			{ plugin },
+			`Plugin ${plugin} has a stuck delivery that needs an admin.`
+		);
+	}
+	const ideal = typeof p.ideal_refill_per_s === 'number' ? p.ideal_refill_per_s : null;
+	const ceiling = typeof p.ceiling_refill_per_s === 'number' ? p.ceiling_refill_per_s : null;
+	if (ideal !== null && ceiling !== null && ideal > ceiling) {
+		const coverage = typeof p.coverage_pct === 'number' ? p.coverage_pct : 0;
+		return t(
+			'notifications.persistent.plugin_fuel_capped',
+			{ plugin, ideal: formatFuel(ideal), ceiling: formatFuel(ceiling), coverage },
+			`Plugin ${plugin} is short of fuel. Ideal: ${formatFuel(ideal)}/s; instance maximum: ${formatFuel(ceiling)}/s, which covers about ${coverage} % of its load.`
+		);
+	}
+	return t(
+		'notifications.persistent.plugin_fuel',
+		{ plugin },
+		`Plugin ${plugin} is short of fuel: its queue is waiting.`
+	);
+}
+
 export function summaryFor(row: Notification): string {
 	switch (row.kind) {
 		case NOTIFICATION_KIND.SHARE_GRANTED: {
@@ -90,6 +134,8 @@ export function summaryFor(row: Notification): string {
 				'notifications.persistent.quota_threshold',
 				'You are approaching your storage quota.'
 			);
+		case NOTIFICATION_KIND.PLUGIN_ALERT:
+			return pluginAlertText(row.payload);
 		default:
 			return t(
 				'notifications.persistent.generic',

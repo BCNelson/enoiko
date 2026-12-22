@@ -7,7 +7,12 @@ vi.mock('$lib/api/endpoints/notifications', async (original) => ({
 	markAllNotificationsRead: vi.fn(async () => undefined)
 }));
 
-import { markEverythingRead, mergeById, notifications } from './useNotifications.svelte';
+import {
+	markEverythingRead,
+	mergeById,
+	notifications,
+	pluginAlertText
+} from './useNotifications.svelte';
 import { markAllNotificationsRead } from '$lib/api/endpoints/notifications';
 import { ui } from '$lib/stores/ui.svelte';
 import type { Notification } from '$lib/api/types';
@@ -86,5 +91,33 @@ describe('markEverythingRead', () => {
 		// The server has to be told, or the next fetch brings the rows back
 		// unread on every other device.
 		await vi.waitFor(() => expect(markAllNotificationsRead).toHaveBeenCalled());
+	});
+});
+
+describe('pluginAlertText', () => {
+	it('names both numbers when the ceiling is below the ideal', () => {
+		// The bell must not present a capped refill rate as the fix: with the
+		// ideal above the instance maximum, the text carries both and the
+		// share of the load the maximum covers.
+		const text = pluginAlertText({
+			plugin_id: 'com.example.p',
+			alert: 'fuel_starved',
+			state: 'capped',
+			ideal_refill_per_s: 8e9,
+			ceiling_refill_per_s: 5e9,
+			coverage_pct: 62
+		});
+		expect(text).toContain('8 G');
+		expect(text).toContain('5 G');
+		expect(text).toContain('62');
+	});
+
+	it('distinguishes stuck deliveries and resolutions', () => {
+		expect(pluginAlertText({ plugin_id: 'p', alert: 'delivery_stuck', state: 'open' })).toContain(
+			'stuck'
+		);
+		expect(pluginAlertText({ plugin_id: 'p', alert: 'fuel_starved', state: 'resolved' })).toContain(
+			'back to normal'
+		);
 	});
 });

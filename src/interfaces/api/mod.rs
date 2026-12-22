@@ -603,6 +603,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             // as "never used" by the spec linter; see the guard at the top
             // of `components(`.
             crate::domain::entities::notification::SharegrantedPayload,
+            crate::domain::entities::notification::PluginAlertPayload,
             HeaderPayload,
             ProgressHeader,
             OidcExchangeDto,

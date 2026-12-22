@@ -170,11 +170,13 @@ fn serve(io: Arc<Mutex<WorkerIo>>) -> i32 {
                     FromWorker::Invoked {
                         outcome: result.outcome,
                         logs: protocol::cap_logs(result.logs),
+                        fuel_used: result.fuel_used,
                     }
                 }
                 None => FromWorker::Invoked {
                     outcome: InvokeOutcome::LoadError("no plugin loaded".to_string()),
                     logs: Vec::new(),
+                    fuel_used: 0,
                 },
             },
         };
@@ -211,6 +213,20 @@ fn self_test(args: &[String]) -> Option<i32> {
             }
         },
         "socket" => format!("{:?}", std::net::UdpSocket::bind("127.0.0.1:0").map(|_| ())),
+        // What mimalloc does when it reserves an arena: must be refused
+        // with an error, never killed.
+        #[cfg(target_os = "linux")]
+        "vma_name" => {
+            let name = c"probe";
+            // SAFETY: names no mapping (addr 0, len 0); the call only tests
+            // the filter.
+            let rc = unsafe { libc::prctl(0x5356_4d41, 0, 0, 0, name.as_ptr()) };
+            if rc == -1 {
+                eprintln!("plugin-worker self-test vma_name refused");
+                return Some(11);
+            }
+            format!("prctl returned {rc}")
+        }
         "exec" => format!("{:?}", std::process::Command::new("/bin/true").status()),
         "fork" => {
             // SAFETY: the child exits immediately and touches nothing.
@@ -231,6 +247,7 @@ fn config_from(limits: &WorkerLimits) -> PluginConfig {
         invocation_timeout_ms: limits.invocation_timeout_ms,
         max_memory_pages: limits.max_memory_pages,
         max_input_bytes: limits.max_input_bytes,
+        run_fuel: limits.run_fuel,
         ..PluginConfig::default()
     }
 }

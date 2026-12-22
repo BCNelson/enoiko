@@ -86,6 +86,7 @@ impl WorkerExecutor {
             invocation_timeout_ms: cfg.invocation_timeout_ms,
             max_memory_pages: cfg.max_memory_pages,
             max_input_bytes: cfg.max_input_bytes,
+            run_fuel: cfg.run_fuel,
         };
         let load = ToWorker::load(&self.plugin_id, &self.wasm, required, limits);
         match worker.request(&load, LOAD_DEADLINE)? {
@@ -121,10 +122,7 @@ impl PluginExecutor for WorkerExecutor {
         input_json: &str,
         host: Arc<dyn HostBridge>,
     ) -> InvokeResult {
-        let fail = |outcome| InvokeResult {
-            outcome,
-            logs: Vec::new(),
-        };
+        let fail = |outcome| InvokeResult::not_run(outcome, Vec::new());
         // Checked here as well as in the worker, so an oversized input never
         // costs a worker start.
         if input_json.len() > cfg.max_input_bytes {
@@ -162,13 +160,21 @@ impl PluginExecutor for WorkerExecutor {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match worker.read(remaining.max(Duration::from_millis(1))) {
-                Ok(FromWorker::Invoked { outcome, logs }) => {
+                Ok(FromWorker::Invoked {
+                    outcome,
+                    logs,
+                    fuel_used,
+                }) => {
                     // A plugin that trapped or timed out may have left nothing
                     // behind (each run is a fresh instance), so the worker is
                     // reusable whatever the outcome.
                     worker.last_used = Instant::now();
                     self.put_idle(worker, cfg);
-                    return InvokeResult { outcome, logs };
+                    return InvokeResult {
+                        outcome,
+                        logs,
+                        fuel_used,
+                    };
                 }
                 Ok(FromWorker::HostCall { op, request }) => {
                     // The worker caps requests itself; one that arrives

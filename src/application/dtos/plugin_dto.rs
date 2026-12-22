@@ -177,6 +177,20 @@ impl From<DeliveryInfo> for PluginDeliveryDto {
     }
 }
 
+/// Query string for `GET /api/admin/plugins/{id}/rollups`.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct PluginRollupQueryDto {
+    /// How far back, in minutes (default 360, at most 43 200 = 30 days).
+    pub minutes: Option<u32>,
+}
+
+/// Query string for the alert lists.
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct PluginAlertQueryDto {
+    /// Include resolved alerts (default false).
+    pub include_resolved: Option<bool>,
+}
+
 /// Query string for `GET /api/admin/plugins/{id}/deliveries`.
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct PluginDeliveryQueryDto {

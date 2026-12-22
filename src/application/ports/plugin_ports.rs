@@ -156,6 +156,77 @@ pub trait PluginManagementPort: Send + Sync + 'static {
         id: &str,
         delivery_id: uuid::Uuid,
     ) -> Result<(), PluginMgmtError>;
+
+    /// The plugin's queue now: backlog, fuel bucket, and what holds it back.
+    async fn queue_status(&self, id: &str) -> Result<QueueStatus, PluginMgmtError>;
+
+    /// The plugin's per-minute rollups over the last `minutes`, oldest first.
+    async fn queue_rollups(
+        &self,
+        id: &str,
+        minutes: u32,
+    ) -> Result<Vec<QueueRollup>, PluginMgmtError>;
+
+    /// Alerts, newest first: one plugin's, or every plugin's with `None`.
+    /// Unresolved only unless `include_resolved`.
+    async fn alerts(
+        &self,
+        id: Option<&str>,
+        include_resolved: bool,
+    ) -> Result<Vec<PluginAlert>, PluginMgmtError>;
+}
+
+/// What one plugin's queue looks like now, for the admin UI.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct QueueStatus {
+    pub depth: i64,
+    pub bytes: i64,
+    pub running: i64,
+    pub stuck: i64,
+    /// Seconds the oldest ready delivery has waited.
+    pub oldest_ready_wait_s: f64,
+    pub fuel_level: u64,
+    pub run_fuel: u64,
+    pub fuel_capacity: u64,
+    pub fuel_refill_per_s: u64,
+    pub fuel_refill_max_per_s: u64,
+    /// What the head is waiting for, if it is held back.
+    pub blocked: Option<String>,
+}
+
+/// One minute of one plugin's queue.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct QueueRollup {
+    pub minute: chrono::DateTime<chrono::Utc>,
+    pub max_depth: i32,
+    pub max_bytes: i64,
+    pub wait_p50_ms: Option<i64>,
+    pub wait_p95_ms: Option<i64>,
+    pub fuel_blocked_ms: i64,
+    pub concurrency_blocked_ms: i64,
+    pub runs: i64,
+    pub fuel_used: i64,
+    pub enqueued: i64,
+}
+
+/// An alert, open or past.
+#[derive(Debug, Clone, serde::Serialize, utoipa::ToSchema)]
+pub struct PluginAlert {
+    pub id: uuid::Uuid,
+    pub plugin_id: String,
+    /// `fuel_starved` or `delivery_stuck`.
+    pub kind: String,
+    /// `open`, `capped` or `resolved`.
+    pub state: String,
+    pub delivery_id: Option<uuid::Uuid>,
+    /// For `fuel_starved`: `ideal_refill_per_s`, `ceiling_refill_per_s`,
+    /// `suggested_refill_per_s`, `coverage_pct`, `current_refill_per_s`,
+    /// `fuel_blocked_ratio`, `ceiling_setting`.
+    #[schema(value_type = Object)]
+    pub detail: serde_json::Value,
+    pub opened_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Where one event delivery to one plugin is.

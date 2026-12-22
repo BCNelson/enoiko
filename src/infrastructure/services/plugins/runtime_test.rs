@@ -157,9 +157,14 @@ fn contains_a_panicking_plugin() {
 
 #[test]
 fn enforces_timeout() {
+    // Fuel to spare, so the clock is what stops it.
+    let cfg = PluginConfig {
+        run_fuel: u64::MAX / 2,
+        ..cfg()
+    };
     let rt = PluginRuntime::new("com.example.sleep", fixture("sleep.wasm"));
     let start = Instant::now();
-    let result = rt.invoke(&cfg(), "on_file_uploaded", "inv", &file_uploaded_input());
+    let result = rt.invoke(&cfg, "on_file_uploaded", "inv", &file_uploaded_input());
     let elapsed = start.elapsed();
 
     assert!(
@@ -348,5 +353,71 @@ fn manifest_rejects_nonempty_permissions() {
     assert_eq!(
         manifest::parse_and_validate(&toml).unwrap_err().reason(),
         "permissions_not_empty"
+    );
+}
+
+#[test]
+fn a_run_stops_when_its_fuel_is_spent() {
+    // The compute budget per run: a spinning plugin with little fuel ends
+    // `fuel_exhausted` long before its wall-clock timeout.
+    let cfg = PluginConfig {
+        run_fuel: 10_000_000,
+        invocation_timeout_ms: 10_000,
+        ..cfg()
+    };
+    let rt = PluginRuntime::new("com.example.sleep", fixture("sleep.wasm"));
+    let start = Instant::now();
+    let result = rt.invoke(&cfg, "on_file_uploaded", "inv", &file_uploaded_input());
+    assert_eq!(result.outcome, InvokeOutcome::FuelExhausted);
+    assert_eq!(result.outcome.reason(), "fuel_exhausted");
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_run_reports_the_fuel_it_used() {
+    // The scheduler charges the bucket with this and refunds the rest.
+    let rt = PluginRuntime::new("com.example.hello", fixture("hello.wasm"));
+    let result = rt.invoke(&cfg(), "on_file_uploaded", "inv", &file_uploaded_input());
+    assert_eq!(result.outcome, InvokeOutcome::Ok);
+    assert!(result.fuel_used > 0);
+    assert!(result.fuel_used < cfg().run_fuel);
+}
+
+#[test]
+fn manifest_subscriptions_carry_a_priority() {
+    let toml = VALID_MANIFEST.replace("abi = 0", "abi = 1").replace(
+        "subscribe = [\"file.uploaded\"]",
+        "subscribe = [{ event = \"file.uploaded\", priority = 80 }, \"user.login\"]",
+    );
+    let m = manifest::parse_and_validate(&toml).expect("valid");
+    let p = m.events.priorities();
+    assert_eq!(p["file.uploaded"], 80);
+    assert_eq!(p["user.login"], manifest::DEFAULT_PRIORITY);
+}
+
+#[test]
+fn manifest_rejects_bad_subscriptions() {
+    let v1 = VALID_MANIFEST.replace("abi = 0", "abi = 1");
+    let bad = |sub: &str| {
+        manifest::parse_and_validate(&v1.replace("subscribe = [\"file.uploaded\"]", sub))
+            .unwrap_err()
+            .reason()
+    };
+    assert_eq!(
+        bad("subscribe = [{ event = \"file.uploaded\", priority = 101 }]"),
+        "bad_priority"
+    );
+    assert_eq!(
+        bad("subscribe = [\"file.uploaded\", \"file.uploaded\"]"),
+        "duplicate_event"
+    );
+    // A ranked entry is v1 syntax.
+    let v0 = VALID_MANIFEST.replace(
+        "subscribe = [\"file.uploaded\"]",
+        "subscribe = [{ event = \"file.uploaded\", priority = 60 }]",
+    );
+    assert_eq!(
+        manifest::parse_and_validate(&v0).unwrap_err().reason(),
+        "event_needs_newer_abi"
     );
 }

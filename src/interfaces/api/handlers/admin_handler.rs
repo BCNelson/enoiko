@@ -201,6 +201,11 @@ pub fn admin_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>> {
             "/plugins/{id}/deliveries/{delivery_id}/cancel",
             post(cancel_plugin_delivery),
         )
+        // Scheduling: the live queue, its per-minute history, and alerts.
+        .route("/plugins/{id}/queue", get(get_plugin_queue))
+        .route("/plugins/{id}/rollups", get(get_plugin_rollups))
+        .route("/plugins/{id}/alerts", get(list_plugin_alerts))
+        .route("/plugins/alerts", get(list_all_plugin_alerts))
         // Search — operator flush of the shared moka results cache
         // (AuthZ audit #14, 2026-07-16). `invalidate_all()` semantics
         // touch every tenant, so this is admin-only. Lived at
@@ -2987,6 +2992,60 @@ pub async fn list_plugin_deliveries(
         .map(PluginDeliveryDto::from)
         .collect();
     Ok(Json(deliveries))
+}
+
+/// GET /api/admin/plugins/{id}/queue — backlog, fuel bucket, and what holds
+/// the queue's head back.
+pub async fn get_plugin_queue(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let status = mgmt.queue_status(&id).await.map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(status))
+}
+
+/// GET /api/admin/plugins/{id}/rollups — per-minute queue history.
+pub async fn get_plugin_rollups(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<crate::application::dtos::plugin_dto::PluginRollupQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let minutes = q.minutes.unwrap_or(360).clamp(1, 43_200);
+    let rollups = mgmt
+        .queue_rollups(&id, minutes)
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(rollups))
+}
+
+/// GET /api/admin/plugins/{id}/alerts — one plugin's alerts.
+pub async fn list_plugin_alerts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(q): Query<crate::application::dtos::plugin_dto::PluginAlertQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let alerts = mgmt
+        .alerts(Some(&id), q.include_resolved.unwrap_or(false))
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(alerts))
+}
+
+/// GET /api/admin/plugins/alerts — every plugin's alerts: the dashboard's
+/// advisory flag.
+pub async fn list_all_plugin_alerts(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<crate::application::dtos::plugin_dto::PluginAlertQueryDto>,
+) -> Result<impl IntoResponse, AppError> {
+    let mgmt = plugin_mgmt(&state)?;
+    let alerts = mgmt
+        .alerts(None, q.include_resolved.unwrap_or(false))
+        .await
+        .map_err(|e| map_mgmt_err(&e))?;
+    Ok(Json(alerts))
 }
 
 /// POST /api/admin/plugins/{id}/deliveries/{delivery_id}/retry — run a stuck

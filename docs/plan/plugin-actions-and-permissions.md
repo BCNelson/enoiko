@@ -150,7 +150,7 @@ cardinality is bounded by installed plugins:
 | `oxicloud_plugin_queue_depth{plugin}` | gauge | runs waiting |
 | `oxicloud_plugin_queue_bytes{plugin}` | gauge | payload bytes waiting |
 | `oxicloud_plugin_queue_wait_seconds{plugin}` | histogram | enqueue → start latency |
-| `oxicloud_plugin_blocked_seconds_total{plugin,reason}` | counter | time the head of the queue was ready but held back, by `reason = fuel / concurrency` |
+| `oxicloud_plugin_blocked_milliseconds_total{plugin,reason}` | counter | time the head of the queue was ready but held back, by `reason = fuel / concurrency` (milliseconds: the `metrics` crate's counters are integers, and whole seconds would lose every short wait) |
 | `oxicloud_plugin_fuel_level{plugin}` | gauge | current bucket level |
 | `oxicloud_plugin_run_fuel{plugin}` | histogram | fuel actually used per run |
 | `oxicloud_plugin_run_seconds{plugin}` | histogram | run duration |
@@ -728,6 +728,39 @@ about what is repeated, skipped or resumed.
    resource, so nothing needs it sooner.
 3. Scheduling: per-plugin priority queue, fuel budget, metrics, rollups,
    and the fuel-starvation and stuck-delivery alerts.
+   **Done**: a subscription may carry a priority
+   (`{ event, priority }`, 0–100, default 50; ABI ≥ 1), which its
+   deliveries take. Every run is metered (`run_fuel`, default 1e9) and
+   ends as `fuel_exhausted` when it runs out. `scheduler.rs` holds one
+   in-memory bucket per plugin: a run reserves `run_fuel` and the unused
+   part is refunded, so the bucket gates on the worst case and charges
+   the real cost. The bucket is per process, which is fine while one
+   process runs the deliveries. The runner records why the head of each
+   queue waited (fuel vs a concurrency slot), and `queue_monitor.rs`
+   samples the gauges, writes `plugin.queue_rollups` once a minute and
+   opens or resolves `plugin.alerts`. A fuel-starved alert carries the
+   ideal, suggested and ceiling rates and the covered share. It is
+   **capped** when the ideal is above the ceiling and the plugin already
+   has the ceiling, and it resolves only after a full clear window. Admins
+   get an in-app `plugin_alert` notification on open and on resolve. The
+   admin plugin dialog shows the queue, both charts, the alerts and the
+   deliveries with retry and cancel. Wording that shows the capped number
+   alone is pinned against in `pluginAlerts.test.ts` and
+   `useNotifications.test.ts`.
+
+   Enabling fuel exposed a sandbox bug: mimalloc names a new arena with
+   `prctl(PR_SET_VMA, …)`, which the allowlist killed. The worker now
+   answers it with `EINVAL`, pinned by
+   `the_sandbox_refuses_mimalloc_naming_an_arena_without_killing`.
+
+   **Not built yet:**
+   - The thresholds (50 % of 15 min, p95 300 s) are constants; their
+     per-plugin overrides come with the limits in step 5.
+   - "One click to apply" needs step 5's limits page. Until then the
+     alert shows the value without applying it.
+   - The email and webhook channels, and the dashboard advisory flag.
+   - Rollups and alerts are pruned after 30 days by the monitor's own
+     loop, not by a registered job.
 4. Permissions: manifest, grants, upgrade hold, consent UI.
 5. Limits and settings.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with

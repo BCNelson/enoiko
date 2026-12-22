@@ -24843,6 +24843,59 @@
           }
         }
       },
+      "PluginAlertPayload": {
+        "type": "object",
+        "description": "Payload of a [`kind::PLUGIN_ALERT`] notification.\n\nFor `fuel_starved`, the numbers let the bell say the whole truth: the\nideal refill rate, the instance ceiling, and — when the ceiling is below\nthe ideal — the share of the load the ceiling would cover.",
+        "required": [
+          "plugin_id",
+          "alert",
+          "state"
+        ],
+        "properties": {
+          "alert": {
+            "type": "string",
+            "description": "`fuel_starved` or `delivery_stuck`."
+          },
+          "ceiling_refill_per_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "coverage_pct": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "delivery_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "ideal_refill_per_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "plugin_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "description": "`open`, `capped` or `resolved`."
+          }
+        }
+      },
       "PolicyDefaultsImpactDto": {
         "type": "object",
         "description": "What changing a default would do, computed WITHOUT applying it.\n\nThe point of the whole feature: an admin sees the blast radius before\ncommitting, rather than discovering it in a compliance report afterwards.",

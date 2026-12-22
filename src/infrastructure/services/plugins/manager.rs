@@ -15,7 +15,7 @@
 //! persisted as a `.disabled` marker file in the plugin's own directory so it
 //! survives a restart without a database.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -28,11 +28,13 @@ use super::executor::{ExecutorFactory, PluginExecutor};
 use super::host_calls::PluginCallService;
 use super::log_store::PluginLogStore;
 use super::manifest;
+use super::queue_monitor::PluginMonitor;
 use super::runtime::{HostBridge, InvokeOutcome, InvokeResult, NoHost};
 use crate::application::ports::plugin_ports::{
     DeliveryInfo, DeliveryState, EVENT_PLUGIN_CALL_COMPLETED, LogPage, LogQuery,
-    OXICLOUD_PLUGIN_ABI, PluginContext, PluginDispatchPort, PluginEvent, PluginInfo, PluginInput,
-    PluginLogEvent, PluginManagementPort, PluginMgmtError, RetentionSettings, event_export_name,
+    OXICLOUD_PLUGIN_ABI, PluginAlert, PluginContext, PluginDispatchPort, PluginEvent, PluginInfo,
+    PluginInput, PluginLogEvent, PluginManagementPort, PluginMgmtError, QueueRollup, QueueStatus,
+    RetentionSettings, event_export_name,
 };
 use crate::common::config::PluginConfig;
 use tokio::sync::broadcast;
@@ -47,7 +49,8 @@ struct LoadedPlugin {
     name: String,
     version: String,
     abi: u32,
-    subscribe: HashSet<String>,
+    /// Subscribed events, each with the priority its deliveries get.
+    subscribe: HashMap<String, i16>,
     /// Whether dispatch delivers events to this plugin. Mirrors the on-disk
     /// `.disabled` marker.
     enabled: bool,
@@ -59,7 +62,7 @@ struct LoadedPlugin {
 
 impl LoadedPlugin {
     fn info(&self) -> PluginInfo {
-        let mut subscriptions: Vec<String> = self.subscribe.iter().cloned().collect();
+        let mut subscriptions: Vec<String> = self.subscribe.keys().cloned().collect();
         subscriptions.sort();
         PluginInfo {
             id: self.id.clone(),
@@ -92,6 +95,8 @@ pub struct ExtismPluginManager {
     /// Answers v1 host calls. `None`: every host call is refused as
     /// `unavailable` (v0 plugins never make one).
     calls: Option<Arc<PluginCallService>>,
+    /// Queue gauges, rollups and alerts, for the admin reads.
+    monitor: Option<Arc<PluginMonitor>>,
 }
 
 impl ExtismPluginManager {
@@ -147,6 +152,7 @@ impl ExtismPluginManager {
                     executor_factory,
                     deliveries: None,
                     calls: None,
+                    monitor: None,
                 };
             }
         };
@@ -200,6 +206,7 @@ impl ExtismPluginManager {
             executor_factory,
             deliveries: None,
             calls: None,
+            monitor: None,
         }
     }
 
@@ -208,6 +215,11 @@ impl ExtismPluginManager {
     /// which only unit tests rely on.
     pub fn set_delivery_queue(&mut self, queue: Arc<PgDeliveryQueue>) {
         self.deliveries = Some(queue);
+    }
+
+    /// Wire the queue monitor. Set once, at startup, by DI.
+    pub fn set_monitor(&mut self, monitor: Arc<PluginMonitor>) {
+        self.monitor = Some(monitor);
     }
 
     /// Wire the host-call service. Set once, at startup, by DI.
@@ -245,7 +257,7 @@ impl ExtismPluginManager {
             let plugin = plugins.iter().find(|p| p.id == plugin_id && p.enabled)?;
             (
                 plugin.runtime.clone(),
-                plugin.subscribe.contains(EVENT_PLUGIN_CALL_COMPLETED),
+                plugin.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED),
             )
         };
         let host = self.host_for(plugin_id, delivery_id, woken);
@@ -258,6 +270,7 @@ impl ExtismPluginManager {
                         max: self.config.max_input_bytes,
                     },
                     logs: vec![("error".to_string(), format!("input serialization: {e}"))],
+                    fuel_used: 0,
                 });
             }
         };
@@ -324,7 +337,7 @@ impl ExtismPluginManager {
             .events
             .subscribe
             .iter()
-            .map(|e| event_export_name(e))
+            .map(|s| event_export_name(s.event()))
             .collect();
         Self::probe(config, runtime.as_ref(), &required_exports)?;
 
@@ -333,7 +346,7 @@ impl ExtismPluginManager {
             name: manifest.plugin.name,
             version: manifest.plugin.version,
             abi: manifest.plugin.abi,
-            subscribe: manifest.events.subscribe.into_iter().collect(),
+            subscribe: manifest.events.priorities(),
             enabled: !dir.join(DISABLED_MARKER).exists(),
             dir: dir.to_path_buf(),
             runtime,
@@ -390,6 +403,12 @@ impl ExtismPluginManager {
         self.plugins.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn monitor(&self) -> Result<&Arc<PluginMonitor>, PluginMgmtError> {
+        self.monitor
+            .as_ref()
+            .ok_or_else(|| PluginMgmtError::Io("no queue monitor configured".to_string()))
+    }
+
     fn queue(&self) -> Result<&Arc<PgDeliveryQueue>, PluginMgmtError> {
         self.deliveries
             .as_ref()
@@ -407,10 +426,6 @@ impl ExtismPluginManager {
         }
     }
 }
-
-/// Priority every delivery gets until step 3 of the plan (scheduling) reads
-/// it from the manifest's subscription.
-const DEFAULT_PRIORITY: i16 = 50;
 
 /// The JSON a handler receives (`PluginInput`).
 fn build_input(
@@ -471,7 +486,7 @@ impl ExtismPluginManager {
                 &plugin_id,
                 None,
                 self.read_plugins().iter().any(|p| {
-                    p.id == plugin_id && p.subscribe.contains(EVENT_PLUGIN_CALL_COMPLETED)
+                    p.id == plugin_id && p.subscribe.contains_key(EVENT_PLUGIN_CALL_COMPLETED)
                 }),
             );
             tokio::task::spawn_blocking(move || {
@@ -488,8 +503,12 @@ impl PluginDispatchPort for ExtismPluginManager {
         let targets: Vec<(String, i16)> = self
             .read_plugins()
             .iter()
-            .filter(|p| p.enabled && p.subscribe.contains(event.name))
-            .map(|p| (p.id.clone(), DEFAULT_PRIORITY))
+            .filter_map(|p| {
+                p.enabled
+                    .then(|| p.subscribe.get(event.name))
+                    .flatten()
+                    .map(|prio| (p.id.clone(), *prio))
+            })
             .collect();
         if targets.is_empty() {
             return;
@@ -535,7 +554,7 @@ impl PluginDispatchPort for ExtismPluginManager {
     fn has_subscribers(&self, event: &str) -> bool {
         self.read_plugins()
             .iter()
-            .any(|p| p.enabled && p.subscribe.contains(event))
+            .any(|p| p.enabled && p.subscribe.contains_key(event))
     }
 }
 
@@ -586,7 +605,7 @@ impl PluginManagementPort for ExtismPluginManager {
             .events
             .subscribe
             .iter()
-            .map(|e| event_export_name(e))
+            .map(|s| event_export_name(s.event()))
             .collect();
         let runtime = (self.executor_factory)(&manifest.plugin.id, wasm.clone(), &self.config);
         Self::probe(&self.config, runtime.as_ref(), &required_exports)
@@ -625,7 +644,7 @@ impl PluginManagementPort for ExtismPluginManager {
             name: manifest.plugin.name.clone(),
             version: manifest.plugin.version.clone(),
             abi: manifest.plugin.abi,
-            subscribe: manifest.events.subscribe.iter().cloned().collect(),
+            subscribe: manifest.events.priorities(),
             enabled: true,
             dir: target,
             runtime,
@@ -805,6 +824,40 @@ impl PluginManagementPort for ExtismPluginManager {
 
     fn subscribe_logs(&self) -> broadcast::Receiver<PluginLogEvent> {
         self.log_store.subscribe()
+    }
+
+    async fn queue_status(&self, id: &str) -> Result<QueueStatus, PluginMgmtError> {
+        self.ensure_installed(id)?;
+        self.monitor()?
+            .status(id)
+            .await
+            .map_err(|e| PluginMgmtError::Io(e.to_string()))
+    }
+
+    async fn queue_rollups(
+        &self,
+        id: &str,
+        minutes: u32,
+    ) -> Result<Vec<QueueRollup>, PluginMgmtError> {
+        self.ensure_installed(id)?;
+        self.monitor()?
+            .rollups(id, minutes)
+            .await
+            .map_err(|e| PluginMgmtError::Io(e.to_string()))
+    }
+
+    async fn alerts(
+        &self,
+        id: Option<&str>,
+        include_resolved: bool,
+    ) -> Result<Vec<PluginAlert>, PluginMgmtError> {
+        if let Some(id) = id {
+            self.ensure_installed(id)?;
+        }
+        self.monitor()?
+            .alerts(id, include_resolved)
+            .await
+            .map_err(|e| PluginMgmtError::Io(e.to_string()))
     }
 }
 

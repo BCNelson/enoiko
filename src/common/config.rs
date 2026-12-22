@@ -4131,6 +4131,22 @@ pub struct PluginConfig {
     /// must outlast any retry a plugin could still make. Default: 30.
     /// Env: `OXICLOUD_PLUGIN_CALL_RETENTION_DAYS`.
     pub call_retention_days: u32,
+    /// Most fuel one run may use: wasmtime's compute meter, roughly one unit
+    /// per wasm instruction. A run that uses it all ends `fuel_exhausted`.
+    /// Default: 1 000 000 000. Env: `OXICLOUD_PLUGIN_RUN_FUEL`.
+    pub run_fuel: u64,
+    /// Each plugin's fuel bucket refills at this rate. The head of a plugin's
+    /// queue starts only when its bucket holds `run_fuel`; what a run does not
+    /// use is refunded. Default: 2 000 000 000/s.
+    /// Env: `OXICLOUD_PLUGIN_FUEL_REFILL_PER_S`.
+    pub fuel_refill_per_s: u64,
+    /// The bucket's size: how much burst a plugin may spend at once. At least
+    /// `run_fuel`. Default: 10 × `run_fuel`. Env: `OXICLOUD_PLUGIN_FUEL_CAPACITY`.
+    pub fuel_capacity: u64,
+    /// The instance ceiling for any plugin's refill rate. A fuel-starvation
+    /// alert whose ideal rate is above it says so, and names this setting.
+    /// Default: 20 000 000 000/s. Env: `OXICLOUD_PLUGIN_FUEL_REFILL_MAX_PER_S`.
+    pub fuel_refill_max_per_s: u64,
     /// Most idle worker processes kept per plugin. Concurrent invocations of
     /// one plugin beyond this start extra workers that exit when done.
     /// Default: 2. Env: `OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN`.
@@ -4168,6 +4184,10 @@ impl Default for PluginConfig {
             max_attempts: 5,
             delivery_retention_days: 7,
             call_retention_days: 30,
+            run_fuel: 1_000_000_000,
+            fuel_refill_per_s: 2_000_000_000,
+            fuel_capacity: 10_000_000_000,
+            fuel_refill_max_per_s: 20_000_000_000,
             workers_per_plugin: 2,
             allow_partial_sandbox: false,
             worker_exe: None,
@@ -5724,6 +5744,32 @@ impl AppConfig {
             // Never 0: a key must outlive the delivery retries that reuse it.
             config.plugins.call_retention_days = val.max(1);
         }
+        for (name, slot) in [
+            ("OXICLOUD_PLUGIN_RUN_FUEL", &mut config.plugins.run_fuel),
+            (
+                "OXICLOUD_PLUGIN_FUEL_REFILL_PER_S",
+                &mut config.plugins.fuel_refill_per_s,
+            ),
+            (
+                "OXICLOUD_PLUGIN_FUEL_CAPACITY",
+                &mut config.plugins.fuel_capacity,
+            ),
+            (
+                "OXICLOUD_PLUGIN_FUEL_REFILL_MAX_PER_S",
+                &mut config.plugins.fuel_refill_max_per_s,
+            ),
+        ] {
+            if let Ok(Ok(val)) = env::var(name).map(|v| v.parse::<u64>()) {
+                *slot = val.max(1);
+            }
+        }
+        // A bucket smaller than one run would never start one; a refill rate
+        // above the ceiling is the ceiling.
+        config.plugins.fuel_capacity = config.plugins.fuel_capacity.max(config.plugins.run_fuel);
+        config.plugins.fuel_refill_per_s = config
+            .plugins
+            .fuel_refill_per_s
+            .min(config.plugins.fuel_refill_max_per_s);
         if let Ok(v) = env::var("OXICLOUD_PLUGIN_WORKERS_PER_PLUGIN").map(|v| v.parse::<usize>())
             && let Ok(val) = v
         {

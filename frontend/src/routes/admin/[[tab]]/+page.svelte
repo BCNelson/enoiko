@@ -101,6 +101,7 @@
 	import ContentSection from '$lib/components/ContentSection.svelte';
 	import IPGeoLoc from '$lib/components/IPGeoLoc.svelte';
 	import AdminJobsPanel from '$lib/components/AdminJobsPanel.svelte';
+	import PluginQueuePanel from '$lib/components/PluginQueuePanel.svelte';
 	import AdminDrivePoliciesPanel from '$lib/components/AdminDrivePoliciesPanel.svelte';
 	import Icon from '$lib/icons/Icon.svelte';
 	import {
@@ -5425,6 +5426,10 @@
 					{t('admin.plugins_retention_save', 'Save retention')}
 				</button>
 			</form>
+		{/if}
+
+		{#if logsPlugin}
+			<PluginQueuePanel pluginId={logsPlugin.id} />
 		{/if}
 
 		<div class="logs-toolbar">

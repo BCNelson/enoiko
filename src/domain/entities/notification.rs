@@ -40,6 +40,29 @@ pub mod kind {
     /// (e.g. 80 %, 95 %). Payload carries `used_bytes` / `quota_bytes`
     /// and the crossed percentage.
     pub const STORAGE_QUOTA_THRESHOLD: &str = "storage_quota_threshold";
+
+    /// A plugin alert opened, changed or resolved (fuel starvation, a stuck
+    /// delivery). Sent to every administrator. Payload:
+    /// [`super::PluginAlertPayload`]. Clicking opens the plugin's admin page.
+    pub const PLUGIN_ALERT: &str = "plugin_alert";
+}
+
+/// Payload of a [`kind::PLUGIN_ALERT`] notification.
+///
+/// For `fuel_starved`, the numbers let the bell say the whole truth: the
+/// ideal refill rate, the instance ceiling, and — when the ceiling is below
+/// the ideal — the share of the load the ceiling would cover.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct PluginAlertPayload {
+    pub plugin_id: String,
+    /// `fuel_starved` or `delivery_stuck`.
+    pub alert: String,
+    /// `open`, `capped` or `resolved`.
+    pub state: String,
+    pub delivery_id: Option<Uuid>,
+    pub ideal_refill_per_s: Option<u64>,
+    pub ceiling_refill_per_s: Option<u64>,
+    pub coverage_pct: Option<u8>,
 }
 
 /// One notification row.

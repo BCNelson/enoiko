@@ -68,6 +68,8 @@
 				return 'check-circle';
 			case NOTIFICATION_KIND.STORAGE_QUOTA_THRESHOLD:
 				return 'database';
+			case NOTIFICATION_KIND.PLUGIN_ALERT:
+				return 'exclamation-triangle';
 			default:
 				return 'bell';
 		}

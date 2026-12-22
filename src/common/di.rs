@@ -1147,6 +1147,9 @@ impl AppServiceFactory {
     ) -> (
         Option<Arc<dyn crate::application::ports::plugin_ports::PluginDispatchPort>>,
         Option<Arc<dyn crate::application::ports::plugin_ports::PluginManagementPort>>,
+        // Hands plugin alerts the notification service, which DI builds
+        // later; `None` when plugins are off.
+        Option<PluginNotifierSlot>,
     ) {
         #[cfg(feature = "plugins")]
         {
@@ -1213,6 +1216,13 @@ impl AppServiceFactory {
                 let max_concurrent = plugin_config.max_concurrent_invocations;
                 let delivery_retention_days = plugin_config.delivery_retention_days;
                 let call_retention_days = plugin_config.call_retention_days;
+                let monitor = Arc::new(
+                    crate::infrastructure::services::plugins::queue_monitor::PluginMonitor::new(
+                        maintenance_pool.clone(),
+                        queue.clone(),
+                        plugin_config.clone(),
+                    ),
+                );
 
                 let mut manager =
                     crate::infrastructure::services::plugins::ExtismPluginManager::load_from_dir(
@@ -1242,13 +1252,16 @@ impl AppServiceFactory {
                 );
                 calls.start_recovery();
                 manager.set_call_service(calls.clone());
+                manager.set_monitor(monitor.clone());
                 let manager = Arc::new(manager);
                 crate::infrastructure::services::plugins::delivery_runner::DeliveryRunner::new(
                     queue.clone(),
                     manager.clone(),
+                    monitor.clone(),
                     max_concurrent,
                 )
                 .start();
+                monitor.start();
                 tracing::info!(
                     target: "oxicloud::plugins",
                     loaded = manager.loaded_count(),
@@ -1287,10 +1300,12 @@ impl AppServiceFactory {
                     });
                 }
 
-                return (Some(dispatch), Some(management));
+                let slot: PluginNotifierSlot =
+                    Box::new(move |notifier| monitor.set_notifier(notifier));
+                return (Some(dispatch), Some(management), Some(slot));
             }
         }
-        (None, None)
+        (None, None, None)
     }
 
     /// Creates the audio metadata service (extracts ID3 tags from audio files)
@@ -2434,7 +2449,8 @@ impl AppServiceFactory {
         // auth-services wiring below) and the management port (stored on
         // AppState for the admin API). Created once so plugins load exactly once
         // regardless of how many events they observe.
-        let (plugin_dispatch, plugin_management) = self.create_plugin_ports(&maintenance_pool);
+        let (plugin_dispatch, plugin_management, plugin_notifier_slot) =
+            self.create_plugin_ports(&maintenance_pool);
 
         // 4. Application services (with trash + authz already wired)
         // External mount registry + router. Built before the application
@@ -3508,6 +3524,10 @@ impl AppServiceFactory {
             ),
         );
             app_state.notification_service = Some(notification_service.clone());
+            // Plugin alerts notify every admin through it.
+            if let Some(slot) = plugin_notifier_slot {
+                slot(notification_service.clone());
+            }
 
             // Retention sweep — daily; deletes read notifications
             // older than OXICLOUD_NOTIFICATIONS_RETENTION_DAYS. Same
@@ -5638,3 +5658,11 @@ impl crate::application::ports::collab_ports::DocContentWriter for FileBlobDocCo
         Ok(new_hash)
     }
 }
+
+/// Hands the plugin queue monitor the notification service, once DI has
+/// built it (after the plugin subsystem).
+type PluginNotifierSlot = Box<
+    dyn FnOnce(
+            Arc<crate::application::services::notification_application_service::NotificationApplicationService>,
+        ) + Send,
+>;

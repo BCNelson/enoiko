@@ -42,9 +42,55 @@ pub struct PluginSection {
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventsSection {
-    /// Events this plugin wants. Each must be one of `KNOWN_EVENTS`
-    /// (`"file.uploaded"`, `"user.login"`); an unknown name rejects the plugin.
-    pub subscribe: Vec<String>,
+    /// Events this plugin wants. Each must be one of `KNOWN_EVENTS`; an
+    /// unknown name rejects the plugin. An entry is a name, delivered at
+    /// [`DEFAULT_PRIORITY`], or `{ event = "…", priority = 0..=100 }`, so an
+    /// author can rank core events against their own wake-ups.
+    pub subscribe: Vec<Subscription>,
+}
+
+/// Priority of a subscription that names none, and of v0 deliveries.
+pub const DEFAULT_PRIORITY: i16 = 50;
+
+/// One `events.subscribe` entry.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(untagged)]
+pub enum Subscription {
+    Name(String),
+    Ranked(RankedSubscription),
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RankedSubscription {
+    pub event: String,
+    pub priority: i16,
+}
+
+impl Subscription {
+    pub fn event(&self) -> &str {
+        match self {
+            Subscription::Name(e) => e,
+            Subscription::Ranked(r) => &r.event,
+        }
+    }
+
+    pub fn priority(&self) -> i16 {
+        match self {
+            Subscription::Name(_) => DEFAULT_PRIORITY,
+            Subscription::Ranked(r) => r.priority,
+        }
+    }
+}
+
+impl EventsSection {
+    /// Each subscribed event with its priority.
+    pub fn priorities(&self) -> std::collections::HashMap<String, i16> {
+        self.subscribe
+            .iter()
+            .map(|s| (s.event().to_string(), s.priority()))
+            .collect()
+    }
 }
 
 /// Why a manifest was rejected. `reason()` yields the stable, machine-readable
@@ -63,6 +109,10 @@ pub enum ManifestError {
     PermissionsNotEmpty(String),
     #[error("event '{0}' needs ABI v1 or later")]
     EventNeedsNewerAbi(String),
+    #[error("event '{0}': priority must be 0 to 100")]
+    BadPriority(String),
+    #[error("event '{0}' is subscribed twice")]
+    DuplicateEvent(String),
 }
 
 impl ManifestError {
@@ -75,6 +125,8 @@ impl ManifestError {
             ManifestError::UnknownEvent(_) => "unknown_event",
             ManifestError::PermissionsNotEmpty(_) => "permissions_not_empty",
             ManifestError::EventNeedsNewerAbi(_) => "event_needs_newer_abi",
+            ManifestError::BadPriority(_) => "bad_priority",
+            ManifestError::DuplicateEvent(_) => "duplicate_event",
         }
     }
 }
@@ -95,13 +147,25 @@ pub fn parse_and_validate(toml_str: &str) -> Result<PluginManifest, ManifestErro
     if manifest.events.subscribe.is_empty() {
         return Err(ManifestError::NoEvents);
     }
-    for event in &manifest.events.subscribe {
+    let mut seen = std::collections::HashSet::new();
+    for sub in &manifest.events.subscribe {
+        let event = sub.event().to_string();
         if !KNOWN_EVENTS.contains(&event.as_str()) {
-            return Err(ManifestError::UnknownEvent(event.clone()));
+            return Err(ManifestError::UnknownEvent(event));
         }
         // A v0 plugin cannot make the calls this event reports on.
         if event == EVENT_PLUGIN_CALL_COMPLETED && manifest.plugin.abi < 1 {
-            return Err(ManifestError::EventNeedsNewerAbi(event.clone()));
+            return Err(ManifestError::EventNeedsNewerAbi(event));
+        }
+        // Ranked entries are v1: a v0 host would not have parsed them.
+        if matches!(sub, Subscription::Ranked(_)) && manifest.plugin.abi < 1 {
+            return Err(ManifestError::EventNeedsNewerAbi(event));
+        }
+        if !(0..=100).contains(&sub.priority()) {
+            return Err(ManifestError::BadPriority(event));
+        }
+        if !seen.insert(event.clone()) {
+            return Err(ManifestError::DuplicateEvent(event));
         }
     }
 

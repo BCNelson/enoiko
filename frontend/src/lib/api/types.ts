@@ -755,7 +755,8 @@ export const NOTIFICATION_KIND = {
 	SHARE_GRANTED: 'share_granted',
 	NEW_LOGIN_FROM_NEW_DEVICE: 'new_login_from_new_device',
 	JOB_COMPLETED_FOR_YOU: 'job_completed_for_you',
-	STORAGE_QUOTA_THRESHOLD: 'storage_quota_threshold'
+	STORAGE_QUOTA_THRESHOLD: 'storage_quota_threshold',
+	PLUGIN_ALERT: 'plugin_alert'
 } as const;
 
 // `share_granted` notification payload. Authoritative on the

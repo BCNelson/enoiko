@@ -284,8 +284,14 @@ mod imp {
     ///    killing would only break compilation. The `access` family is
     ///    included because Landlock does not cover it: it would otherwise
     ///    reveal which files exist.
-    /// 3. The allowlist ([`allowed_syscalls`]), with `clone` limited to
-    ///    thread creation and `prctl` to `PR_SET_NAME`. Everything else —
+    /// 3. `prctl(PR_SET_VMA)` → `EINVAL`. mimalloc names each arena it
+    ///    reserves; many kernels lack `CONFIG_ANON_VMA_NAME` and answer
+    ///    `EINVAL` anyway, and mimalloc ignores the answer. Killing on it
+    ///    killed a worker whenever a run needed a NEW arena after the sandbox
+    ///    was installed, which is load-dependent and so intermittent.
+    /// 4. The allowlist ([`allowed_syscalls`]), with `clone` limited to
+    ///    thread creation and `prctl` to `PR_SET_NAME` (and `PR_SET_VMA`, for
+    ///    filter 3 to answer). Everything else —
     ///    `socket`, `execve`, `fork`, `ptrace`, … — kills the process.
     fn build_and_install() -> Result<(), String> {
         let arch = arch()?;
@@ -304,6 +310,15 @@ mod imp {
         };
         let deny_clone3 = errno_filter(&[libc::SYS_clone3, libc::SYS_memfd_create], libc::ENOSYS)?;
         let deny_open = errno_filter(path_syscalls(), libc::EACCES)?;
+        let deny_vma_name: BpfProgram = SeccompFilter::new(
+            [(libc::SYS_prctl, vec![prctl_option(PR_SET_VMA)?])].into(),
+            SeccompAction::Allow,
+            SeccompAction::Errno(libc::EINVAL as u32),
+            arch,
+        )
+        .map_err(|e| e.to_string())?
+        .try_into()
+        .map_err(|e| format!("{e:?}"))?;
 
         let allow = SeccompFilter::new(
             allowed_syscalls()?,
@@ -322,6 +337,7 @@ mod imp {
         // allowlist kills.
         seccompiler::apply_filter_all_threads(&deny_clone3).map_err(|e| e.to_string())?;
         seccompiler::apply_filter_all_threads(&deny_open).map_err(|e| e.to_string())?;
+        seccompiler::apply_filter_all_threads(&deny_vma_name).map_err(|e| e.to_string())?;
         seccompiler::apply_filter_all_threads(&allow).map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -403,23 +419,28 @@ mod imp {
                 .map_err(|e| e.to_string())?,
             ],
         );
-        // `prctl` only to name a thread (the Rust runtime names its threads).
+        // `prctl` only to name a thread (the Rust runtime names its threads),
+        // or a mapping, which filter 3 answers `EINVAL` before this sees it.
         rules.insert(
             libc::SYS_prctl,
             vec![
-                SeccompRule::new(vec![
-                    SeccompCondition::new(
-                        0,
-                        SeccompCmpArgLen::Dword,
-                        SeccompCmpOp::Eq,
-                        libc::PR_SET_NAME as u64,
-                    )
-                    .map_err(|e| e.to_string())?,
-                ])
-                .map_err(|e| e.to_string())?,
+                prctl_option(libc::PR_SET_NAME as u64)?,
+                prctl_option(PR_SET_VMA)?,
             ],
         );
         Ok(rules)
+    }
+
+    /// `prctl(PR_SET_VMA, …)`: linux/prctl.h, not in every libc release.
+    pub(super) const PR_SET_VMA: u64 = 0x5356_4d41;
+
+    /// A rule matching `prctl` whose option (argument 0) is `option`.
+    fn prctl_option(option: u64) -> Result<SeccompRule, String> {
+        SeccompRule::new(vec![
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, option)
+                .map_err(|e| e.to_string())?,
+        ])
+        .map_err(|e| e.to_string())
     }
 
     /// Syscalls that name a filesystem PATH, answered `EACCES`.

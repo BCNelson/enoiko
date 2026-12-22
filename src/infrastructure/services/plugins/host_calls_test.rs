@@ -488,13 +488,19 @@ async fn the_calls_fixture_runs_end_to_end_and_is_woken() {
         log_dir: Some(tmp.path().join("logs")),
         ..Default::default()
     };
+    let monitor = Arc::new(super::queue_monitor::PluginMonitor::new(
+        f.pool.clone(),
+        f.queue.clone(),
+        config.clone(),
+    ));
     let mut manager =
         super::ExtismPluginManager::load_from_dir(config, tmp.path(), InProcessExecutor::factory());
     assert_eq!(manager.loaded_count(), 1, "the v1 fixture loads");
     manager.set_delivery_queue(f.queue.clone());
     manager.set_call_service(f.calls.clone());
+    manager.set_monitor(monitor.clone());
     let manager = Arc::new(manager);
-    DeliveryRunner::new(f.queue.clone(), manager.clone(), 4).start();
+    DeliveryRunner::new(f.queue.clone(), manager.clone(), monitor, 4).start();
 
     manager.dispatch(crate::application::ports::plugin_ports::PluginEvent {
         name: "file.uploaded",

@@ -16,7 +16,9 @@ pub mod log_retention_service;
 pub mod log_store;
 pub mod manager;
 pub mod manifest;
+pub mod queue_monitor;
 pub mod runtime;
+pub mod scheduler;
 pub mod worker;
 
 pub use log_retention_service::PluginLogMaintenanceService;
@@ -34,3 +36,5 @@ mod host_calls_test;
 mod manager_test;
 #[cfg(test)]
 mod runtime_test;
+#[cfg(all(test, feature = "integration_tests"))]
+mod scheduling_test;

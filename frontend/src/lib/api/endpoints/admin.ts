@@ -1119,6 +1119,136 @@ export function getPluginLogs(
 	});
 }
 
+// ── Plugin queue: deliveries, scheduling, alerts ────────────────────────────
+// Hand-declared: the plugin admin routes are not in the OpenAPI spec (the
+// same as the log and retention routes above). Shapes mirror
+// `PluginDeliveryDto` and `plugin_ports::{QueueStatus, QueueRollup,
+// PluginAlert}`.
+
+export type PluginDeliveryState =
+	'queued' | 'running' | 'done' | 'retrying' | 'stuck' | 'cancelled';
+
+export interface PluginDelivery {
+	id: string;
+	event: string;
+	invocation_id: string;
+	user_id: string | null;
+	state: PluginDeliveryState;
+	priority: number;
+	attempts: number;
+	max_attempts: number;
+	next_attempt_at: string;
+	last_reason: string | null;
+	last_error: string | null;
+	created_at: string;
+	finished_at: string | null;
+}
+
+export function listPluginDeliveries(
+	id: string,
+	opts: { state?: PluginDeliveryState; limit?: number } = {}
+): Promise<PluginDelivery[]> {
+	const params = new URLSearchParams();
+	params.set('limit', String(opts.limit ?? 50));
+	if (opts.state) params.set('state', opts.state);
+	return apiJson<PluginDelivery[]>(
+		`/api/admin/plugins/${encodeURIComponent(id)}/deliveries?${params}`,
+		{ credentials: 'same-origin' }
+	);
+}
+
+/** Run a stuck or retrying delivery again now, with a fresh attempt budget. */
+export function retryPluginDelivery(id: string, deliveryId: string): Promise<void> {
+	return mutate(
+		`/api/admin/plugins/${encodeURIComponent(id)}/deliveries/${encodeURIComponent(deliveryId)}/retry`,
+		'POST'
+	);
+}
+
+/** Cancel an unfinished delivery that is not running. */
+export function cancelPluginDelivery(id: string, deliveryId: string): Promise<void> {
+	return mutate(
+		`/api/admin/plugins/${encodeURIComponent(id)}/deliveries/${encodeURIComponent(deliveryId)}/cancel`,
+		'POST'
+	);
+}
+
+export interface PluginQueueStatus {
+	depth: number;
+	bytes: number;
+	running: number;
+	stuck: number;
+	oldest_ready_wait_s: number;
+	fuel_level: number;
+	run_fuel: number;
+	fuel_capacity: number;
+	fuel_refill_per_s: number;
+	fuel_refill_max_per_s: number;
+	/** `fuel` | `concurrency` while the head is held back. */
+	blocked: string | null;
+}
+
+export function getPluginQueue(id: string): Promise<PluginQueueStatus> {
+	return apiJson<PluginQueueStatus>(`/api/admin/plugins/${encodeURIComponent(id)}/queue`, {
+		credentials: 'same-origin'
+	});
+}
+
+export interface PluginQueueRollup {
+	minute: string;
+	max_depth: number;
+	max_bytes: number;
+	wait_p50_ms: number | null;
+	wait_p95_ms: number | null;
+	fuel_blocked_ms: number;
+	concurrency_blocked_ms: number;
+	runs: number;
+	fuel_used: number;
+	enqueued: number;
+}
+
+export function getPluginRollups(id: string, minutes = 360): Promise<PluginQueueRollup[]> {
+	return apiJson<PluginQueueRollup[]>(
+		`/api/admin/plugins/${encodeURIComponent(id)}/rollups?minutes=${minutes}`,
+		{ credentials: 'same-origin' }
+	);
+}
+
+export interface PluginAlertDetail {
+	ideal_refill_per_s?: number | null;
+	suggested_refill_per_s?: number | null;
+	ceiling_refill_per_s?: number | null;
+	current_refill_per_s?: number | null;
+	coverage_pct?: number | null;
+	fuel_blocked_ratio?: number | null;
+	ceiling_setting?: string;
+	reason?: string;
+}
+
+export interface PluginAlert {
+	id: string;
+	plugin_id: string;
+	kind: 'fuel_starved' | 'delivery_stuck';
+	state: 'open' | 'capped' | 'resolved';
+	delivery_id: string | null;
+	detail: PluginAlertDetail;
+	opened_at: string;
+	updated_at: string;
+	resolved_at: string | null;
+}
+
+/** One plugin's alerts, or every plugin's when `id` is omitted. */
+export function listPluginAlerts(
+	id?: string,
+	opts: { includeResolved?: boolean } = {}
+): Promise<PluginAlert[]> {
+	const base = id
+		? `/api/admin/plugins/${encodeURIComponent(id)}/alerts`
+		: '/api/admin/plugins/alerts';
+	const q = opts.includeResolved ? '?include_resolved=true' : '';
+	return apiJson<PluginAlert[]>(`${base}${q}`, { credentials: 'same-origin' });
+}
+
 // ── External file mounts ────────────────────────────────────────────────────
 
 /** A configured external mount as returned by the admin API. */
