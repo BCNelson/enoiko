@@ -79,6 +79,67 @@ def slug(title: str) -> str:
     return "-".join(s.split("-")[:5])[:48] or "pick"
 
 
+def open_pr(pr: int, wt: Path, skip_check: bool) -> int:
+    """Phase two: verify the picked branch, then open the pull request.
+
+    Separate from the pick ON PURPOSE. Folding PR creation into the pick would
+    skip the one step a tool cannot do — reading the diff against OUR code
+    rather than against upstream's intent.
+
+    The body claims `just check` passed only when this function ran it. A
+    script that writes "verified" without verifying is manufacturing evidence,
+    which is worse than saying nothing.
+    """
+    branch = git("-C", str(wt), "branch", "--show-current")
+    if not branch.startswith("pick/"):
+        die(f"{wt} is on {branch!r}, not a pick/ branch")
+    body_src = git("-C", str(wt), "log", "-1", "--format=%B")
+    m = re.search(r"Upstream: (\S+)@([0-9a-f]{40})", body_src)
+    if not m:
+        die("HEAD has no `Upstream:` trailer — run the pick phase first")
+    upstream_repo, upstream_sha = m.group(1), m.group(2)
+    author = git("-C", str(wt), "log", "-1", "--format=%an")
+    subject = re.sub(r"\s*\([^)]*#\d+\)\s*$", "", git("-C", str(wt), "log", "-1", "--format=%s"))
+
+    verified = ""
+    if skip_check:
+        print("  --skip-check: the PR body will make no verification claim")
+    else:
+        print("  running `just check` (this is what licenses the claim in the body)")
+        r = run("just", "check", check=False, capture=False, cwd=wt)
+        if r.returncode != 0:
+            die("`just check` failed — fix it before opening the PR", code=4)
+        verified = ("- `just check` passes (fmt + `clippy --all-features "
+                    "--all-targets -D warnings`)\n")
+
+    tests = git("-C", str(wt), "show", "HEAD", "--", "src/")
+    n_tests = len(re.findall(r"^\+\s*#\[(?:tokio::)?test\]", tests, re.M))
+    tests_line = (f"- {n_tests} test(s) come with the change\n" if n_tests else
+                  "- NO tests accompany this change — AGENTS.md asks for coverage "
+                  "in the same PR\n")
+
+    body = f"""Cherry-picked from upstream OxiCloud. **All of the work here is
+[@{author}](https://github.com/{author})'s** — I am the committer, not the author.
+
+- upstream PR: {upstream_repo}#{pr}
+- upstream commit: `{upstream_repo}@{upstream_sha}`
+
+Enoiko inherited this code at the fork, so the gap is ours too.
+
+## Verification
+
+{verified}{tests_line}- provenance normalised by `scripts/upstream_provenance.py`, so the trailer is
+  clickable and issue references resolve to upstream's tracker rather than ours
+
+Recorded in `docs/plan/upstream-pick-ledger.md`.
+"""
+    run("git", "-C", str(wt), "push", "-u", "origin", branch, capture=False)
+    run("gh", "pr", "create", "--repo", "Enoiko/enoiko",
+        "--title", subject, "--body", body, capture=False)
+    print(f"\n  Opened. Update the ledger row for #{pr} to `merged` once it lands.")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -88,6 +149,14 @@ def main() -> int:
                     "`target/` build cache, which is the difference between a "
                     "minute and an hour. Created if absent. "
                     "(default: .claude/worktrees/pick-<pr>)")
+    ap.add_argument("--open-pr", action="store_true",
+                    help="second phase: verify the already-picked branch and open "
+                         "the pull request. Run it AFTER reading the diff — that "
+                         "is why it is a separate invocation.")
+    ap.add_argument("--skip-check", action="store_true",
+                    help="with --open-pr: do not run `just check`. The PR body "
+                         "then makes NO claim about verification, because the "
+                         "tool did not earn one.")
     ap.add_argument("--allow-missing-ledger", action="store_true",
                     help="proceed without a ledger row — for a change you are "
                          "about to add a row for, not a way to skip the record")
@@ -95,6 +164,12 @@ def main() -> int:
 
     if not LEDGER.exists() or not PROVENANCE.exists():
         die("run me from the repository root")
+
+    if args.open_pr:
+        wt = Path(args.worktree or f".claude/worktrees/pick-{args.pr}")
+        if not wt.exists():
+            die(f"{wt} does not exist — pass --worktree, or run the pick phase first")
+        return open_pr(args.pr, wt, args.skip_check)
 
     # 1. the ledger gate, before anything is fetched or created.
     if not args.allow_missing_ledger:
