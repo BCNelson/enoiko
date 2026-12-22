@@ -20,6 +20,16 @@ use crate::infrastructure::services::pg_queue_notifier::QueueWakeup;
 /// deduplicated ancestor closure in ONE batched UPDATE with deterministic
 /// id-order locking.
 ///
+/// **The idle fallback has a second reason, which is not obvious from the
+/// listener code: a RESTORED DUMP notifies nothing.** `psql` loads a plain dump
+/// by `COPY`ing rows before creating the triggers, so queue rows that arrive
+/// that way fire no `pg_notify` at all. Without the fallback poll they would
+/// sit undrained indefinitely and every affected folder's ETag would stay
+/// stale, with nothing reporting it. Anyone tempted to remove the fallback
+/// because "the listener never misses" should restore
+/// `tests/backup/playbook1/dump.sql` first and look at
+/// `storage.tree_etag_dirty`.
+///
 /// Correctness invariants this relies on:
 ///   * The drain (DELETE) and the bump (UPDATE) run inside ONE transaction,
 ///     split into two statements so an empty queue returns immediately

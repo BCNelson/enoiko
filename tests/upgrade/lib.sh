@@ -113,22 +113,11 @@ upgrade_wait_for_jobs() {
   return 1
 }
 
-# Wait for `storage.tree_etag_dirty` to drain.
-#
-# `tree_etag_flush_service` drains it every 500 ms and bumps each affected
-# folder's `tree_modified_at` to `GREATEST(NOW(), tree_modified_at + 1s)`. A
-# folder ETag is `id[..16]-tree_modified_at`, so capturing with rows still in
-# that queue records an ETag the next boot will move for no reason at all.
+# Thin wrapper: moved to `tests/common/server_harness.sh` when the backup
+# recorder needed it too. The old name stays so this suite's text does not
+# churn, matching how `backup_*` wraps `srv_*`.
 upgrade_wait_for_tree_etag_drain() {
-  local url="$1"
-  for _ in $(seq 1 60); do
-    local n
-    n=$(psql "$url" -tAq -c "SELECT count(*) FROM storage.tree_etag_dirty" 2>/dev/null)
-    [ "${n:-x}" = "0" ] && return 0
-    command sleep 1
-  done
-  echo "[upgrade] tree_etag_dirty did not drain; folder ETags would be unstable" >&2
-  return 1
+  srv_wait_for_tree_etag_drain "$1"
 }
 
 # ── fixtures ────────────────────────────────────────────────

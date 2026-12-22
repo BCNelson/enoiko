@@ -399,3 +399,26 @@ run_cli_env() {
     "${assignment%%=*}" "$(_shorten "${assignment#*=}")" "$(_shorten "$@")"
   env "$assignment" "$@"
 }
+
+# Wait for `storage.tree_etag_dirty` to drain.
+#
+# Here rather than in one suite because BOTH fixture recorders need it.
+# The backup recorder went without it until 2026-12-22, and its committed
+# `playbook1/dump.sql` carries undrained rows as a result — latent only
+# because nothing in that suite asserts a folder ETag yet.
+#
+# `tree_etag_flush_service` drains it every 500 ms and bumps each affected
+# folder's `tree_modified_at` to `GREATEST(NOW(), tree_modified_at + 1s)`. A
+# folder ETag is `id[..16]-tree_modified_at`, so capturing with rows still in
+# that queue records an ETag the next boot will move for no reason at all.
+srv_wait_for_tree_etag_drain() {
+  local url="$1"
+  for _ in $(seq 1 60); do
+    local n
+    n=$(psql "$url" -tAq -c "SELECT count(*) FROM storage.tree_etag_dirty" 2>/dev/null)
+    [ "${n:-x}" = "0" ] && return 0
+    command sleep 1
+  done
+  echo "[srv] tree_etag_dirty did not drain; folder ETags would be unstable" >&2
+  return 1
+}

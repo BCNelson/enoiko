@@ -63,6 +63,21 @@ echo "=== a fresh database holding the scenario ======================"
 # stops meaning anything.
 backup_seed_scenario "$SEED_STORAGE" /tmp/enoiko-record-server.log || exit 1
 
+# Quiesce before snapshotting. A folder ETag is `id[..16]-tree_modified_at`,
+# and the flush service bumps `tree_modified_at` to
+# `GREATEST(NOW(), tree_modified_at + 1s)` when it drains — so dumping with
+# rows still queued commits a fixture whose folder ETags move on the next boot
+# of a restored instance, for no reason at all.
+#
+# Worse for a RESTORE than for an upgrade: a restored dump cannot notify,
+# because `COPY` runs before the triggers are created, so those rows wait for
+# the idle fallback rather than being drained promptly.
+#
+# `tests/upgrade/` has waited since it was written; this recorder did not, and
+# `playbook1/dump.sql` carries undrained rows because of it — latent only
+# while nothing here asserts a folder ETag.
+srv_wait_for_tree_etag_drain "$DATABASE_URL" || exit 1
+
 echo "=== capture it ================================================="
 OXICLOUD_CONFIG="$COMMON/server.env" OXICLOUD_STORAGE_PATH="$SEED_STORAGE" \
   bash "$HERE/backup.sh" "$BOOK" || exit 1
