@@ -69,8 +69,35 @@ env:
 # to the same mutable tag is a coin-toss on which one wins. Release-tag
 # and manual-dispatch builds never cancel: each release is unique and
 # irreversible; every one must publish.
+# Grouped by the TAG BEING PUBLISHED, not by the ref.
+#
+# `github.ref` is `refs/heads/main` both for a push to main (which publishes
+# `:main`) and for a dispatched rebuild of a release (which publishes
+# `:<version>` + `:latest`). They collapsed into one group, so merging anything
+# to main CANCELLED an in-flight release rebuild — with every job already green,
+# the run marked `cancelled`, and the only clue buried in a log line:
+#
+#   Canceling since a higher priority waiting request for
+#   Docker Publish (release, main, dry-run)-refs/heads/main exists
+#
+# That matters more now that the nightly image audit dispatches a rebuild on a
+# finding: it runs for ~3 hours on main, and any merge during that window would
+# evict it silently — the issue stays open, the next scan only refreshes it, and
+# no second rebuild is attempted because the create path already fired.
+#
+# Keying on the dispatch input gives one group per published tag, so a `:main`
+# build cancels only other `:main` builds. A dispatch still falls back to the
+# ref, which is what a tag push needs.
+#
+# One asymmetry is deliberate and inert: a DISPATCH of `v0.11.0` groups as
+# `…-v0.11.0` while a TAG PUSH of the same version groups as
+# `…-refs/tags/v0.11.0`, so in principle the two could race. They cannot in
+# practice — `protect-release-tags` forbids updating a `v*` tag and has NO
+# bypass actor, so an existing release tag can never be pushed again. Do not
+# "fix" this by normalising the two; it would mean a release push and a repair
+# rebuild of the same version could cancel each other, which is worse.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.inputs.version || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
