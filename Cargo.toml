@@ -55,13 +55,12 @@ edition = "2024"
 # here so cargo ENFORCES it rather than the README claiming it — the badge said
 # 1.93 for months after that stopped being true, because nothing checked.
 #
-# 1.96 is the evidenced floor: the Docker image builds the default feature set
-# with `rust:1.96-alpine3.24`. The `plugins` feature needs **1.97**, because
-# wasmtime 50 declares that itself; cargo reports it when the feature is on, so
-# it does not need restating here. CI builds with stable, which is far ahead of
-# both — that is deliberate, since the floor is a promise to packagers rather
-# than a description of our toolchain.
-rust-version = "1.96"
+# 1.97 is the evidenced floor: the default feature set includes `plugins`,
+# which links wasmtime 50, and wasmtime declares 1.97 itself. The Docker image
+# and the devenv build with a newer pinned toolchain (`rust:1.100-alpine3.24`);
+# CI builds with stable. That is deliberate, since the floor is a promise to
+# packagers rather than a description of our toolchain.
+rust-version = "1.97"
 default-run = "enoiko"
 
 # `cargo binstall enoiko` — fetches the prebuilt release tarball for the
@@ -317,7 +316,11 @@ landlock = { version = "0.4.8", optional = true }
 seccompiler = { version = "0.5.0", optional = true }
 
 [features]
-default = []
+# Plugins are in the default build since every plugin runs in a sandboxed
+# worker process (docs/plan/plugin-actions-and-permissions.md § Plugins in the
+# default build). The plugin system is still OFF at runtime until
+# OXICLOUD_ENABLE_PLUGINS=true, and installs no plugin by itself.
+default = ["plugins"]
 # Gates the Hurl helper bins (rt-hurl-helper, opaque-hurl-helper, …) that
 # `just api-test` needs. Mocks are NOT here: `#[cfg_attr(test, automock)]`
 # generates them for the lib's own unit tests only, so the dev server binary
@@ -337,8 +340,10 @@ integration_tests = []
 # switched between them (e.g. every `just fe-*` recipe ran the generators with
 # `--features dev_tools` after `just build` had used `--features plugins`).
 dev = ["plugins", "dev_tools", "test_utils"]
-# WASM plugin runtime (Extism). Opt-in: bundles wasmtime, a large engine most
-# deployments won't use. Activation also requires OXICLOUD_ENABLE_PLUGINS=true.
+# WASM plugin runtime (Extism) and its sandboxed worker. In the DEFAULT build:
+# every shipped artefact (Docker image, release binaries) links wasmtime, so a
+# wasmtime advisory now blocks a release like any other (`cargo audit` in CI).
+# Activation still requires OXICLOUD_ENABLE_PLUGINS=true.
 #
 # SECURITY HISTORY, resolved 2026-12-18. Between 2026-12-04 and this bump,
 # enabling the feature linked wasmtime 49.0.4 — 14 advisories, including
@@ -352,10 +357,9 @@ dev = ["plugins", "dev_tools", "test_utils"]
 # again, so the "treat every plugin as trusted code" warning that stood here
 # no longer applies.
 #
-# Shipped artefacts were never affected either way: default builds, the Docker
-# image (`cargo build --release --bin enoiko`) and the release binaries
-# (`--features bundled-assets`) do not enable this feature. Per-advisory
-# reasoning lives in `.cargo/audit.toml`.
+# Shipped artefacts were not affected by that window: the feature was opt-in
+# until plugins moved into a sandboxed worker process. Per-advisory reasoning
+# lives in `.cargo/audit.toml`.
 plugins = ["dep:extism", "dep:file-rotate", "dep:libc", "dep:landlock", "dep:seccompiler"]
 # Empty marker feature that gates the `load-seed` binary so it isn't built
 # by default (and skipped in prod Docker builds). Kept separate from

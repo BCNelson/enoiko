@@ -685,7 +685,9 @@ about what is repeated, skipped or resumed.
 0. Process isolation: the worker, RPC, Linux sandbox, supervision and the
    fail-closed check, with v0 plugins moved onto it unchanged. **Then**
    enable the `plugins` feature in the default build (Rust ≥ 1.97 in the
-   Dockerfile and `rust-version`).
+   Dockerfile and `rust-version`). **Done**: `worker/` and `tests/plugin_worker.rs`; the Docker
+   image builds on `rust:1.100-alpine3.24`. Not yet built: crash back-off
+   and auto-disable (they need the durable queue, step 1).
 1. Durable queue, outbox enqueue, retries and delivery states, with v0
    handlers moved onto it (behaviour unchanged apart from retries).
 2. Async calls: call rows, `call` / `call_status` / `call_wait` /

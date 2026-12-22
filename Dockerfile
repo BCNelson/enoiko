@@ -9,7 +9,10 @@ ARG BUILDER=builder
 ARG BIN_DIR=/app/target/release
 
 # ─── Stage 1: Shared build base (avoids duplicate apk install) ────────────────
-FROM rust:1.96-alpine3.24 AS base
+# 1.97 is the floor (wasmtime 50, linked by the default `plugins` feature);
+# this matches the devenv toolchain the plugin worker's seccomp allowlist is
+# tested on.
+FROM rust:1.100-alpine3.24 AS base
 # sqlx's postgres driver speaks the wire protocol in pure Rust (no pq-sys in
 # Cargo.lock) and TLS goes through rustls, so libpq headers are never needed at
 # build time. perl/make/gcc/musl-dev remain for the C builds of aws-lc-sys.

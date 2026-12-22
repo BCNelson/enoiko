@@ -25,7 +25,7 @@
   <a href="https://github.com/Enoiko/enoiko/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/enoiko/enoiko/ci.yml?branch=main&style=for-the-badge&label=CI" alt="CI" /></a>
   <a href="https://github.com/Enoiko/enoiko/stargazers"><img src="https://img.shields.io/github/stars/enoiko/enoiko?style=for-the-badge&logo=github" alt="GitHub stars" /></a>
   <a href="https://hub.docker.com/r/enoiko/enoiko"><img src="https://img.shields.io/docker/image-size/enoiko/enoiko?style=for-the-badge&logo=docker" alt="Docker image size" /></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.96%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.93+" /></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.97%2B-orange?style=for-the-badge&logo=rust" alt="Rust 1.97+" /></a>
   <a href="https://opensource.org/licenses/MIT"><img src="https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge" alt="MIT license" /></a>
 </p>
 
@@ -82,7 +82,7 @@ the download / verify / systemd walkthrough.
 
 ### Run from source
 
-Requires Rust 1.96+ and PostgreSQL.
+Requires Rust 1.97+ and PostgreSQL.
 
 ```bash
 git clone https://github.com/Enoiko/enoiko.git

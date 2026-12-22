@@ -9,10 +9,9 @@ default:
 # e2e run. One flag here spends ~0 extra seconds (you were going to pay the
 # wasmtime compile on the first e2e run anyway) and saves it every time after.
 #
-# Deliberately NOT `default = ["plugins"]` in Cargo.toml: that would link a
-# large WASM engine into every operator's `cargo build --release` for a
-# feature they must still switch on with OXICLOUD_ENABLE_PLUGINS=true. The
-# flag belongs on the dev entry point, not in the crate's default.
+# `plugins` is in the crate's default features too, so a bare `cargo build`
+# links it; `dev` keeps it explicit so the feature SET stays identical across
+# recipes (see below).
 #
 # ⚠ Every recipe that WRITES `target/debug/enoiko` carries the same flag —
 # `run`, `run-debug`, `dev`, `test-caldav` — and that is the whole point.

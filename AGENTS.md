@@ -106,7 +106,7 @@ Use a cargo feature, or `CARGO_BUILD_WARNINGS=deny` in place of `-Dwarnings`.
 Skip `examples/` in test runs (`--lib --bins --tests`): a bare `cargo test`
 links all ~80 `bench_*` examples without running them.
 
-Requires **Rust 1.96+** (edition 2024) and **PostgreSQL 13+** (with `pg_trgm` and `ltree` extensions).
+Requires **Rust 1.97+** (edition 2024) and **PostgreSQL 13+** (with `pg_trgm` and `ltree` extensions).
 
 Database setup: `docker compose up -d postgres` — schema is applied automatically via sqlx migrations on app startup. Migration files live in `migrations/`. For local dev, set `DATABASE_URL` in `.env` (see `example.env`).
 
