@@ -81,6 +81,21 @@ const NC_PREFIX_LEN: usize = 8;
 ///   post-deactivation access is required.
 pub const BASIC_AUTH_CACHE_TTL_SECS: u64 = 300;
 
+/// Why every app password of one user is being revoked at once.
+///
+/// Each cause has its own audit `event`, and the existing
+/// `PasswordChanged` strings must not change: log aggregators key off them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkRevokeCause {
+    /// The account password changed (self-service or admin reset).
+    PasswordChanged,
+    /// The account was deactivated. Revoked so that a later reactivation
+    /// does not silently revive credentials the user held before; see
+    /// `AuthApplicationService::deactivate_user_with_perms` (planned in
+    /// `docs/plan/scim.md`). A SUSPENSION keeps them on purpose.
+    AccountDeactivated,
+}
+
 /// Maximum number of cached Basic Auth verifications.
 /// Each entry is ~160 bytes (32-byte key + 4 small strings), so 10 000
 /// entries ≈ 1.6 MB — negligible compared to other in-memory caches.
@@ -535,7 +550,11 @@ impl AppPasswordService {
     /// logged in. The two doors that genuinely change a password are
     /// `change_password` and `admin_reset_password`, and under OPAQUE the
     /// re-registration follows `change_password` rather than replacing it.
-    pub async fn revoke_all_for_user(&self, user_id: Uuid) -> Result<u64, DomainError> {
+    pub async fn revoke_all_for_user(
+        &self,
+        user_id: Uuid,
+        cause: BulkRevokeCause,
+    ) -> Result<u64, DomainError> {
         let revoked = self.repo.revoke_all_by_user(user_id).await?;
 
         // Unconditionally, even when `revoked == 0`: a cached entry can
@@ -544,16 +563,27 @@ impl AppPasswordService {
         self.invalidate_auth_cache_for_user(user_id);
 
         if revoked > 0 {
-            tracing::info!(
-                target: "audit",
-                event = "app_password.revoked_on_password_change",
-                reason = "account_password_changed",
-                user_id = %user_id,
-                revoked = revoked,
-                "👮🏻‍♂️ app passwords revoked because the account password \
-                 changed — a credential derived from a leaked password must \
-                 not outlive it",
-            );
+            match cause {
+                BulkRevokeCause::PasswordChanged => tracing::info!(
+                    target: "audit",
+                    event = "app_password.revoked_on_password_change",
+                    reason = "account_password_changed",
+                    user_id = %user_id,
+                    revoked = revoked,
+                    "👮🏻‍♂️ app passwords revoked because the account password \
+                     changed — a credential derived from a leaked password must \
+                     not outlive it",
+                ),
+                BulkRevokeCause::AccountDeactivated => tracing::info!(
+                    target: "audit",
+                    event = "app_password.revoked_on_deactivation",
+                    reason = "account_deactivated",
+                    user_id = %user_id,
+                    revoked = revoked,
+                    "👮🏻‍♂️ app passwords revoked because the account was \
+                     deactivated — reactivating it must not revive them",
+                ),
+            }
         }
 
         Ok(revoked)

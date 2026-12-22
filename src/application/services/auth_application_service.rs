@@ -1507,7 +1507,13 @@ impl AuthApplicationService {
             return;
         };
 
-        match app_passwords.revoke_all_for_user(user_id).await {
+        match app_passwords
+            .revoke_all_for_user(
+                user_id,
+                crate::application::services::app_password_service::BulkRevokeCause::PasswordChanged,
+            )
+            .await
+        {
             Ok(count) => {
                 if count > 0 {
                     tracing::info!(
