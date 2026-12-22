@@ -159,7 +159,9 @@ Recorded in `docs/plan/upstream-pick-ledger.md`.
     run("git", "-C", str(wt), "push", "-u", "origin", branch, capture=False)
     run("gh", "pr", "create", "--repo", "Enoiko/enoiko",
         "--title", subject, "--body", body, capture=False)
-    print(f"\n  Opened. Update the ledger row for #{pr} to `merged` once it lands.")
+    print(f"\n  Opened. Ledger row for #{pr}: set it to `pending` NOW — the state "
+          f"means 'taken, in flight', and it is what stops someone else picking "
+          f"the same change while this sits in review. `merged` when it lands.")
     return 0
 
 
@@ -322,7 +324,7 @@ def main() -> int:
     # no row at all — it looks recorded and names nothing.
     head = git("-C", str(wt), "rev-parse", "--short", "HEAD")
     authors = sorted({git("log", "-1", "--format=%an", s) for s in shas})
-    print(f"    3. once merged, update the ledger row for #{args.pr} to:")
+    print(f"    3. claim the ledger row for #{args.pr} as `pending`; once merged:")
     print(f"       | [#{args.pr}](https://github.com/{UPSTREAM_REPO}/pull/{args.pr}) "
           f"| {', '.join(authors)} | <area> | — | `merged` | `{head}` | {meta['title']} |")
     print("       (`area` stays yours — the ledger says it is a judgement, not a "

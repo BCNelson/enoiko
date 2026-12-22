@@ -88,16 +88,25 @@ PR by hand, and update the row to `merged` once it lands.
 
 ## Decisions
 
+The normal path is **`triage` → `pending` → `merged`**. The other three are
+terminal: they end the row.
+
 | value | meaning |
 |---|---|
-| `merged` | the change is in Enoiko, by cherry-pick or direct merge; the commit is recorded |
-| `superseded` | the bug is already fixed here, differently — do **not** pick |
-| `reimplemented` | the bug is real here but the code diverged; written fresh, upstream PR used as a specification |
+| `triage` | seen, not yet assessed. Says nothing except "we know it exists" |
+| `pending` | assessed and accepted: a branch exists, usually an Enoiko PR too, not yet merged. **Claim the row when you start** — a pick can sit in review for weeks, and without this state two people take the same change |
+| `merged` | in Enoiko, by cherry-pick or direct merge; the commit is recorded |
+| `superseded` | already fixed here, differently — do **not** pick, it would revert our version |
+| `reimplemented` | the bug is real here but the code diverged; written fresh, with the upstream PR as a specification |
 | `declined` | deliberately not taken; the reason is the point of the row |
-| `pending` | seen, not yet triaged |
 
-A `pending` row is a promise to come back. If it has sat for a release cycle,
-it is really a `declined` that nobody wanted to write.
+A `triage` row is a promise to look. If it has sat for a release cycle it is
+really a `declined` that nobody wanted to write, and saying so is more useful
+than leaving it ambiguous.
+
+Telling upstream happens by itself: the Enoiko PR body references the upstream
+PR, which posts a cross-reference onto that thread — so anyone reading it there
+sees the change was taken here, with the author credited by name.
 
 ## The ledger
 
@@ -127,43 +136,43 @@ already landed.
 
 | upstream | author | area | +lines | decision | enoiko | what |
 |---|---|---|---|---|---|---|
-| [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | Pldnwlf | authz | +231 | `pending` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
-| [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | Pldnwlf | authz | +156 | `pending` | — | fix(groups): include Internal group in caller_group_ids |
-| [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | p-w | authz | +11 | `pending` | — | Enforce read authorization on collaboration awareness frames |
-| [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | wesleyhawes | authz | +177 | `pending` | — | fix: honor base path in public share allowlist |
+| [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | Pldnwlf | authz | +231 | `triage` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
+| [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | Pldnwlf | authz | +156 | `triage` | — | fix(groups): include Internal group in caller_group_ids |
+| [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | p-w | authz | +11 | `triage` | — | Enforce read authorization on collaboration awareness frames |
+| [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | wesleyhawes | authz | +177 | `triage` | — | fix: honor base path in public share allowlist |
 | [#937](https://github.com/AtalayaLabs/oxicloud/pull/937) | EdouardVanbelle | authz | — | `merged` | `fd7dcae0` | fix(favorites, recent): cleanup rows on grant loss |
-| [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | Pldnwlf | authz | +82 | `pending` | — | fix(ocs): honour expose_system_users in sharee search (#914) |
-| [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | Pldnwlf | integrity | +106 | `pending` | — | fix(storage): never treat a blob read error as absent (#918) |
-| [#989](https://github.com/AtalayaLabs/oxicloud/pull/989) | swissiety | integrity | +2931 | `pending` | — | fix(webdav): honour If-Match / If-None-Match on DELETE in the webdav/nextcloud surface |
-| [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | colorcube | integrity | +819 | `pending` | — | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
-| [#940](https://github.com/AtalayaLabs/oxicloud/pull/940) | wesleyhawes | integrity | +146 | `pending` | — | fix(webdav): enforce If-Match atomically on PUT |
-| [#1016](https://github.com/AtalayaLabs/oxicloud/pull/1016) | edengilbertus | dav | +831 | `pending` | — | fix(webdav): scope locks by drive_id and create empty resource on unmapped LOCK (#915) |
-| [#1011](https://github.com/AtalayaLabs/oxicloud/pull/1011) | Manoj7ar | dav | +206 | `pending` | — | fix(nextcloud): scope trashbin empty to the session's drive |
-| [#987](https://github.com/AtalayaLabs/oxicloud/pull/987) | swissiety | dav | +792 | `pending` | — | fix(dav): create MKCALENDAR/MKCOL collections at their Request-URI |
-| [#983](https://github.com/AtalayaLabs/oxicloud/pull/983) | swissiety | dav | +432 | `pending` | — | fix(webdav): keep delivering early responses to clients still sending the body |
-| [#962](https://github.com/AtalayaLabs/oxicloud/pull/962) | colorcube | dav | +351 | `pending` | — | feat(dav): serve a content-derived getctag on calendars and address books |
-| [#961](https://github.com/AtalayaLabs/oxicloud/pull/961) | colorcube | dav | +116 | `pending` | — | fix(caldav): serve calendar-color in the Apple iCal namespace |
-| [#960](https://github.com/AtalayaLabs/oxicloud/pull/960) | colorcube | dav | +204 | `pending` | — | fix(carddav): serve stored vCard verbatim so client data survives a round-trip |
-| [#992](https://github.com/AtalayaLabs/oxicloud/pull/992) | mvanhorn | ux | +188 | `pending` | — | fix(frontend): stop GroupVignette showing "0 members" and calling admin-only endpoint for non-admins |
-| [#986](https://github.com/AtalayaLabs/oxicloud/pull/986) | swissiety | ux | +150 | `pending` | — | ux(auth): prefill login identifier |
-| [#985](https://github.com/AtalayaLabs/oxicloud/pull/985) | swissiety | ux | +277 | `pending` | — | ux(auth): mail the verification link directly at registration, if verified_email is required |
-| [#1017](https://github.com/AtalayaLabs/oxicloud/pull/1017) | DearMoon50 | other | +25 | `pending` | — | nix: read the module secrets when the service starts, not at evaluation |
-| [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | Pldnwlf | other | +102 | `pending` | — | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
+| [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | Pldnwlf | authz | +82 | `triage` | — | fix(ocs): honour expose_system_users in sharee search (#914) |
+| [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | Pldnwlf | integrity | +106 | `triage` | — | fix(storage): never treat a blob read error as absent (#918) |
+| [#989](https://github.com/AtalayaLabs/oxicloud/pull/989) | swissiety | integrity | +2931 | `triage` | — | fix(webdav): honour If-Match / If-None-Match on DELETE in the webdav/nextcloud surface |
+| [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | colorcube | integrity | +819 | `triage` | — | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
+| [#940](https://github.com/AtalayaLabs/oxicloud/pull/940) | wesleyhawes | integrity | +146 | `triage` | — | fix(webdav): enforce If-Match atomically on PUT |
+| [#1016](https://github.com/AtalayaLabs/oxicloud/pull/1016) | edengilbertus | dav | +831 | `triage` | — | fix(webdav): scope locks by drive_id and create empty resource on unmapped LOCK (#915) |
+| [#1011](https://github.com/AtalayaLabs/oxicloud/pull/1011) | Manoj7ar | dav | +206 | `triage` | — | fix(nextcloud): scope trashbin empty to the session's drive |
+| [#987](https://github.com/AtalayaLabs/oxicloud/pull/987) | swissiety | dav | +792 | `triage` | — | fix(dav): create MKCALENDAR/MKCOL collections at their Request-URI |
+| [#983](https://github.com/AtalayaLabs/oxicloud/pull/983) | swissiety | dav | +432 | `triage` | — | fix(webdav): keep delivering early responses to clients still sending the body |
+| [#962](https://github.com/AtalayaLabs/oxicloud/pull/962) | colorcube | dav | +351 | `triage` | — | feat(dav): serve a content-derived getctag on calendars and address books |
+| [#961](https://github.com/AtalayaLabs/oxicloud/pull/961) | colorcube | dav | +116 | `triage` | — | fix(caldav): serve calendar-color in the Apple iCal namespace |
+| [#960](https://github.com/AtalayaLabs/oxicloud/pull/960) | colorcube | dav | +204 | `triage` | — | fix(carddav): serve stored vCard verbatim so client data survives a round-trip |
+| [#992](https://github.com/AtalayaLabs/oxicloud/pull/992) | mvanhorn | ux | +188 | `triage` | — | fix(frontend): stop GroupVignette showing "0 members" and calling admin-only endpoint for non-admins |
+| [#986](https://github.com/AtalayaLabs/oxicloud/pull/986) | swissiety | ux | +150 | `triage` | — | ux(auth): prefill login identifier |
+| [#985](https://github.com/AtalayaLabs/oxicloud/pull/985) | swissiety | ux | +277 | `triage` | — | ux(auth): mail the verification link directly at registration, if verified_email is required |
+| [#1017](https://github.com/AtalayaLabs/oxicloud/pull/1017) | DearMoon50 | other | +25 | `triage` | — | nix: read the module secrets when the service starts, not at evaluation |
+| [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | Pldnwlf | other | +102 | `triage` | — | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
 | [#1010](https://github.com/AtalayaLabs/oxicloud/pull/1010) | Manoj Kumar | other | — | `merged` | `06f57244` | fix(nextcloud): assemble chunked uploads in numeric chunk order |
 | [#1003](https://github.com/AtalayaLabs/oxicloud/pull/1003) | Pldnwlf | other | — | `merged` | `300a4353` | fix(docker): healthcheck via 127.0.0.1 |
-| [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | vitstradal | other | +20 | `pending` | — | fix(share): an office document on a public link no longer opens the editor |
-| [#994](https://github.com/AtalayaLabs/oxicloud/pull/994) | Pldnwlf | other | +110 | `pending` | — | fix(quota): charge upload delta to the drive owner (#970) |
-| [#932](https://github.com/AtalayaLabs/oxicloud/pull/932) | Pldnwlf | other | +253 | `pending` | — | fix(i18n): add missing en.json keys and pin code keys against en.json |
-| [#926](https://github.com/AtalayaLabs/oxicloud/pull/926) | Pldnwlf | other | +248 | `pending` | — | fix(theme-loader): build and load themes on Windows |
+| [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | vitstradal | other | +20 | `triage` | — | fix(share): an office document on a public link no longer opens the editor |
+| [#994](https://github.com/AtalayaLabs/oxicloud/pull/994) | Pldnwlf | other | +110 | `triage` | — | fix(quota): charge upload delta to the drive owner (#970) |
+| [#932](https://github.com/AtalayaLabs/oxicloud/pull/932) | Pldnwlf | other | +253 | `triage` | — | fix(i18n): add missing en.json keys and pin code keys against en.json |
+| [#926](https://github.com/AtalayaLabs/oxicloud/pull/926) | Pldnwlf | other | +248 | `triage` | — | fix(theme-loader): build and load themes on Windows |
 | — | duydl | other | — | `merged` | `763431c4` | Pre-provision approved SSO accounts without replacing canonical identity |
 | — | duydl | other | — | `merged` | `ca0ac03f` | Document admin-group role mapping on returning SSO sign-in |
 | — | duydl | other | — | `merged` | `e863299e` | Synchronize returning OIDC administrator groups |
-| [#1004](https://github.com/AtalayaLabs/oxicloud/pull/1004) | Pldnwlf | feature | +718 | `pending` | — | feat(oidc): restrict login to allowed groups, configurable groups claim |
-| [#975](https://github.com/AtalayaLabs/oxicloud/pull/975) | alan7000 | feature | +2318 | `pending` | — | feat(wopi): support view-only fallback and convert-and-edit workflow via PutRelativeFile |
-| [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | alan7000 | feature | +15381 | `pending` | — | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate |
-| [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | Pldnwlf | feature | +390 | `pending` | — | feat(config): support Docker-secrets *_FILE env vars (#556) |
-| [#884](https://github.com/AtalayaLabs/oxicloud/pull/884) | wesleyhawes | feature | +477 | `pending` | — | feat(metrics): expose bounded HTTP request latency histograms |
-| [#791](https://github.com/AtalayaLabs/oxicloud/pull/791) | vitstradal | feature | +14006 | `pending` | — | feat: links — shares in the recipient's tree |
+| [#1004](https://github.com/AtalayaLabs/oxicloud/pull/1004) | Pldnwlf | feature | +718 | `triage` | — | feat(oidc): restrict login to allowed groups, configurable groups claim |
+| [#975](https://github.com/AtalayaLabs/oxicloud/pull/975) | alan7000 | feature | +2318 | `triage` | — | feat(wopi): support view-only fallback and convert-and-edit workflow via PutRelativeFile |
+| [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | alan7000 | feature | +15381 | `triage` | — | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate |
+| [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | Pldnwlf | feature | +390 | `pending` | `pick/903-…` | feat(config): support Docker-secrets *_FILE env vars (#556) |
+| [#884](https://github.com/AtalayaLabs/oxicloud/pull/884) | wesleyhawes | feature | +477 | `triage` | — | feat(metrics): expose bounded HTTP request latency histograms |
+| [#791](https://github.com/AtalayaLabs/oxicloud/pull/791) | vitstradal | feature | +14006 | `triage` | — | feat: links — shares in the recipient's tree |
 
 The three `—` refs are commits carried over before this ledger existed; their
 upstream PR numbers were not recorded at the time and the trailer in each commit
