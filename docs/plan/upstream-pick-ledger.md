@@ -119,6 +119,17 @@ Covers all 32 open upstream PRs as of 2026-12-22 plus what has already landed
 here. Twelve authors; the two largest rows (#791 at +14k, #966 at +15k) are each
 bigger than everything Pldnwlf has open combined.
 
+**@Pldnwlf is contributing here directly.** They have been in touch and will
+fix issues on Enoiko rather than only upstream — which matters to this table,
+because they author **eight** of the open `triage` rows, more than anyone else.
+
+So ask before picking one of theirs. A pick resolves the bug but spends their
+design twice and credits it once, and the same reasoning already applies to
+#791: the author bringing a change here against our current code beats us
+reinterpreting their patch against code they have never seen. Where they would
+rather we took the upstream patch, the pick is still the right move — the point
+is that the question now has someone to ask.
+
 **These are our bugs too.** This repo inherited 441 commits of that code, so a
 real bug there is a real bug here until triage proves otherwise. Triage asks one
 question per row: *is this bug still present in Enoiko's current code?*
@@ -176,7 +187,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | [#914](https://github.com/AtalayaLabs/oxicloud/issues/914) | Pldnwlf | authz | +82 | `merged` | [Enoiko#114](https://github.com/Enoiko/enoiko/pull/114) | fix(ocs): honour expose_system_users in sharee search (#914) |
 | [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | [#918](https://github.com/AtalayaLabs/oxicloud/issues/918) | Pldnwlf | integrity | +106 | `triage` | — | fix(storage): never treat a blob read error as absent (#918) |
 | [#989](https://github.com/AtalayaLabs/oxicloud/pull/989) | — | swissiety | integrity | +2931 | `triage` | — | fix(webdav): honour If-Match / If-None-Match on DELETE in the webdav/nextcloud surface |
-| [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | — | colorcube | integrity | +819 | `pending` | [Enoiko#123](https://github.com/Enoiko/enoiko/pull/123) | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
+| [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | — | colorcube | integrity | +819 | `merged` | [Enoiko#123](https://github.com/Enoiko/enoiko/pull/123) | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
 | [#940](https://github.com/AtalayaLabs/oxicloud/pull/940) | [#920](https://github.com/AtalayaLabs/oxicloud/issues/920) | wesleyhawes | integrity | +146 | `merged` | [Enoiko#121](https://github.com/Enoiko/enoiko/pull/121) | fix(webdav): enforce If-Match atomically on PUT |
 | [#1016](https://github.com/AtalayaLabs/oxicloud/pull/1016) | [#915](https://github.com/AtalayaLabs/oxicloud/issues/915) | edengilbertus | dav | +831 | `triage` | — | fix(webdav): scope locks by drive_id and create empty resource on unmapped LOCK (#915) |
 | [#1011](https://github.com/AtalayaLabs/oxicloud/pull/1011) | — | Manoj7ar | dav | +206 | `merged` | [Enoiko#130](https://github.com/Enoiko/enoiko/pull/130) | fix(nextcloud): scope trashbin empty to the session's drive |
@@ -192,7 +203,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | [#921](https://github.com/AtalayaLabs/oxicloud/issues/921) | Pldnwlf | other | +102 | `triage` | — | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
 | [#1010](https://github.com/AtalayaLabs/oxicloud/pull/1010) | — | Manoj Kumar | other | — | `merged` | `06f57244` | fix(nextcloud): assemble chunked uploads in numeric chunk order |
 | [#1003](https://github.com/AtalayaLabs/oxicloud/pull/1003) | — | Pldnwlf | other | — | `merged` | `300a4353` | fix(docker): healthcheck via 127.0.0.1 |
-| [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | — | vitstradal | other | +20 | `pending` | [Enoiko#122](https://github.com/Enoiko/enoiko/pull/122) | fix(share): an office document on a public link no longer opens the editor |
+| [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | — | vitstradal | other | +20 | `merged` | [Enoiko#122](https://github.com/Enoiko/enoiko/pull/122) | fix(share): an office document on a public link no longer opens the editor |
 | [#994](https://github.com/AtalayaLabs/oxicloud/pull/994) | [#970](https://github.com/AtalayaLabs/oxicloud/issues/970) | Pldnwlf | other | +110 | `triage` | — | fix(quota): charge upload delta to the drive owner (#970) |
 | [#932](https://github.com/AtalayaLabs/oxicloud/pull/932) | — | Pldnwlf | other | +253 | `triage` | — | fix(i18n): add missing en.json keys and pin code keys against en.json |
 | [#926](https://github.com/AtalayaLabs/oxicloud/pull/926) | — | Pldnwlf | other | +248 | `triage` | — | fix(theme-loader): build and load themes on Windows |
