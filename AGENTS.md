@@ -279,10 +279,13 @@ about that one alone:
   `authz.require`, `_with_perms`. Never a handler.
 - **Scope** — may this KIND of caller reach this surface at all? → router
   middleware. There is no resource to name, so `authz.require` cannot answer
-  it: `require_internal_user_layer`, `require_no_password_change_pending_layer`,
-  `require_dpop_layer`, `anonymous_allowlist_layer`, applied to the `/webdav`,
-  `/caldav` and `/carddav` nests in `main.rs`. These belong in the router.
-  Don't "fix" them into services.
+  it: `require_internal_user_layer`, `require_no_password_change_pending_layer`
+  and `require_dpop_layer`, applied to the `/webdav`, `/caldav` and `/carddav`
+  nests in `main.rs`. These belong in the router. Don't "fix" them into
+  services.
+
+  `anonymous_allowlist_layer` was the fourth and is GONE — scope-gates PR 1
+  folded it into `Condition::visitor_allowed()` declared at each route.
 
 **A top-level create has no parent to `authz.require` on**, so it is a scope
 question wearing a grant's clothes — and the grant rule alone yields no check
@@ -375,9 +378,11 @@ original, or move the original here.
 Two traps, both of which produced real holes on `feat/scopes`:
 
 - **A path-level declaration covers every METHOD on that path.** Check
-  what else the path carries before writing one. `ANONYMOUS_ALLOWLIST` is
-  GET-only, so a path-level `visitor_allowed()` on `/api/files/{id}`
-  silently granted a share visitor `DELETE`.
+  what else the path carries before writing one. `ANONYMOUS_ALLOWLIST` — the
+  GET-only table this engine replaced — is where the case came from: a
+  path-level `visitor_allowed()` on `/api/files/{id}` silently granted a share
+  visitor `DELETE`. The table is gone; the trap is not, because a declaration
+  is still written per path unless you write it per verb.
 - **A grep for `.layer(` on a `MethodRouter` does not find per-method
   gating.** Two sub-routers achieve it by ROUTING — a router holding only
   the create route, with the layer on it — so the gate is per-method while
