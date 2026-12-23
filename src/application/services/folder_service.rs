@@ -19,6 +19,7 @@ use crate::application::ports::external_mount_ports::MountEntry;
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::services::external_mount_router::{MountRouter, ResolvedId};
+use crate::application::services::file_management_service::MoveAuth;
 use crate::application::services::file_lifecycle_service::FileLifecycleService;
 use crate::application::services::mount_dto::{
     audit_mount_write, mount_entry_folder_dto, mount_folder_dto, mount_parent_id,
@@ -79,6 +80,228 @@ pub(crate) struct FolderAside {
 }
 
 impl FolderService {
+    /// Create a native folder for a caller authorized some other way: a
+    /// plugin holding `items.move`, recorded as `actor_id`. A name already
+    /// taken gets a suffix (`on_conflict = rename`), so a hand-over never
+    /// fails on a clash.
+    pub async fn create_folder_as_actor(
+        &self,
+        parent_id: &str,
+        name: &str,
+        actor_id: Uuid,
+    ) -> Result<FolderDto, DomainError> {
+        if let Err(reason) = validate_storage_name(name) {
+            return Err(DomainError::validation_error(format!(
+                "Invalid folder name '{name}': {reason}"
+            )));
+        }
+        if !matches!(self.mount_router.classify(parent_id), ResolvedId::Regular) {
+            return Err(cross_boundary_move_err());
+        }
+        self.create_folder_native(
+            CreateFolderDto {
+                name: name.to_string(),
+                parent_id: Some(parent_id.to_string()),
+                on_conflict: ConflictPolicy::Rename,
+            },
+            actor_id,
+        )
+        .await
+    }
+
+    /// Move a native folder for a caller authorized some other way: a
+    /// plugin holding `items.move`, recorded as `actor_id`
+    /// ([`MoveAuth::Granted`]). External mounts are refused.
+    pub async fn move_folder_as_actor(
+        &self,
+        id: &str,
+        actor_id: Uuid,
+        parent_id: String,
+    ) -> Result<FolderDto, DomainError> {
+        if !matches!(self.mount_router.classify(id), ResolvedId::Regular)
+            || self.mount_router.is_mount_id(&parent_id)
+        {
+            return Err(cross_boundary_move_err());
+        }
+        self.move_folder_checked(
+            id,
+            MoveFolderDto {
+                parent_id: Some(parent_id),
+                on_conflict: ConflictPolicy::Fail,
+            },
+            actor_id,
+            MoveAuth::Granted,
+        )
+        .await
+    }
+
+    /// A native folder create once the caller is authorized: the write,
+    /// then the bus fan-out. `caller_id`, a user or a plugin's actor id, is
+    /// also what the row stores as `created_by`.
+    async fn create_folder_native(
+        &self,
+        dto: CreateFolderDto,
+        caller_id: Uuid,
+    ) -> Result<FolderDto, DomainError> {
+        let Some(parent_id) = dto.parent_id.as_deref() else {
+            return Err(DomainError::validation_error(
+                "Root folder creation is reserved for registration",
+            ));
+        };
+        // Snapshot the parent UUID before the move so the post-commit
+        // publish can address `Topic::Folder(parent_uuid)` without
+        // re-borrowing `dto.parent_id` (which is moved into
+        // `create_folder`).
+        let parent_uuid_for_publish = Uuid::parse_str(parent_id).ok();
+
+        let folder = self
+            .folder_storage
+            .create_folder_on_conflict(dto.name, dto.parent_id, caller_id, dto.on_conflict)
+            .await?;
+
+        // Publish AFTER commit — never before, never inside the write.
+        // Silent no-op if the bus isn't wired (stubs/tests) or the
+        // parent uuid didn't parse (won't happen — AuthZ above already
+        // parsed it — but the None-fallthrough keeps the publish path
+        // infallible).
+        if let (Some(bus), Some(parent_uuid), Ok(folder_uuid)) = (
+            &self.bus,
+            parent_uuid_for_publish,
+            Uuid::parse_str(folder.id()),
+        ) {
+            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
+            bus.publish(
+                &Topic::Folder(parent_uuid),
+                MessageBusEvent::FolderCreated {
+                    folder_id: folder_uuid,
+                    name: folder.name().to_owned(),
+                    parent_id: parent_uuid,
+                    actor: caller_id,
+                },
+            );
+        }
+
+        Ok(FolderDto::from(folder))
+    }
+
+    /// The move itself, for either door: [`Self::check_move_as`], then the
+    /// write, the bus fan-out, the authz cache flush and the cross-drive
+    /// audit line. `caller_id` is who acted and what the row records as
+    /// `updated_by`: a user, or a plugin's actor id.
+    async fn move_folder_checked(
+        &self,
+        id: &str,
+        dto: MoveFolderDto,
+        caller_id: Uuid,
+        auth: MoveAuth,
+    ) -> Result<FolderDto, DomainError> {
+        if dto.on_conflict == ConflictPolicy::Rename
+            && matches!(
+                self.mount_router.classify(id),
+                ResolvedId::MountChild { .. }
+            )
+        {
+            return Err(DomainError::operation_not_supported(
+                "Folder",
+                "automatic conflict renaming is not supported on external mounts",
+            ));
+        }
+        let cross_drive = self
+            .check_move_as(id, dto.parent_id.as_deref(), caller_id, auth)
+            .await?;
+        if let ResolvedId::MountChild { cfg, node_id } = self.mount_router.classify(id) {
+            let dest = self.mount_dest_node(&cfg, dto.parent_id.as_deref())?;
+            let stat = cfg.provider.move_within(&node_id, &dest).await?;
+            audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
+            let parent = mount_parent_id(&cfg, stat.node_id.as_str());
+            return Ok(mount_folder_dto(&cfg, &parent, &stat));
+        }
+
+        // Snapshot source parent BEFORE the move — the post-move
+        // `folder.parent_id()` is the destination. Best-effort: if the
+        // lookup fails the publish path below silently skips; a folder with
+        // no parent is a drive root, which `check_move` has already refused.
+        let source_parent_uuid = self
+            .folder_storage
+            .get_folder(id)
+            .await
+            .ok()
+            .and_then(|f| f.parent_id().and_then(|p| Uuid::parse_str(p).ok()));
+
+        let parent_ref = dto.parent_id.as_deref();
+        let folder = self
+            .folder_storage
+            .move_folder_on_conflict(id, parent_ref, caller_id, dto.on_conflict)
+            .await
+            .map_err(|e| {
+                // Same preservation as `rename_folder` above — a
+                // same-name move into a destination that already holds
+                // a sibling with that name is `AlreadyExists`, not an
+                // internal server error. See the comment at the rename
+                // site for the full rationale.
+                DomainError::new(
+                    e.kind,
+                    "FolderStorage",
+                    format!("Failed to move folder with ID: {}: {}", id, e),
+                )
+            })?;
+
+        // Bus fan-out on BOTH source and destination folder
+        // topics. Same shape as `FileMoved` — subscribers to either
+        // see the event exactly once. Silent no-op when the bus isn't
+        // wired, the source snapshot failed, or the destination is
+        // drive-root (`folder.parent_id() = None`).
+        if let (Some(bus), Some(source_uuid), Some(dest_str)) =
+            (&self.bus, source_parent_uuid, folder.parent_id())
+            && let (Ok(folder_uuid), Ok(dest_uuid)) =
+                (Uuid::parse_str(folder.id()), Uuid::parse_str(dest_str))
+            && source_uuid != dest_uuid
+        {
+            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
+            let event = MessageBusEvent::FolderMoved {
+                folder_id: folder_uuid,
+                name: folder.name().to_owned(),
+                from: source_uuid,
+                to: dest_uuid,
+                actor: caller_id,
+            };
+            bus.publish(&Topic::Folder(source_uuid), event.clone());
+            bus.publish(&Topic::Folder(dest_uuid), event);
+        }
+
+        // Cross-drive move flushes the authz engine's `owner_cache`
+        // — every descendant's cached `Resource → drive_id` mapping
+        // just got stale via the cascade trigger, and we don't (yet)
+        // walk the subtree to invalidate individually. Small perf
+        // cost (single JOIN per resource touched over the next
+        // minute) versus a stale-authz bug where destination-drive
+        // Owner cascades don't apply to moved content.
+        if cross_drive.is_some() {
+            self.authz.invalidate_owner_cache_all().await;
+        }
+
+        // D6 audit: only emit when the move crossed a drive boundary.
+        // The cascade trigger has already propagated drive_id to the
+        // subtree at this point (see migration
+        // `20260807000000_cascade_drive_id_on_folder_move.sql`).
+        if let Some((src_drive_id, dst_drive_id)) = cross_drive {
+            tracing::info!(
+                target: "audit",
+                event = "resource.moved_between_drives",
+                resource_type = "folder",
+                resource_id = %folder.id(),
+                src_drive_id = %src_drive_id,
+                dst_drive_id = %dst_drive_id,
+                by = %caller_id,
+                "📦 folder moved between drives",
+            );
+        }
+
+        Ok(FolderDto::from(folder))
+    }
+}
+
+impl FolderService {
     /// Every refusal a move can hit before the row is touched: authz on both
     /// ends, drive policy, destination quota. Returns the drive pair when the
     /// move crosses drives. Also run before an overwritten destination is set
@@ -88,6 +311,21 @@ impl FolderService {
         id: &str,
         parent_id: Option<&str>,
         caller_id: Uuid,
+    ) -> Result<Option<(Uuid, Uuid)>, DomainError> {
+        self.check_move_as(id, parent_id, caller_id, MoveAuth::CallerGrants)
+            .await
+    }
+
+    /// [`Self::check_move`], for a caller authorized as `auth` says. With
+    /// [`MoveAuth::Granted`] (a plugin holding `items.move`) the caller's
+    /// own grants are not consulted; every other refusal still applies: the
+    /// drive root, a move into itself, the drive policy, the quota.
+    pub(crate) async fn check_move_as(
+        &self,
+        id: &str,
+        parent_id: Option<&str>,
+        caller_id: Uuid,
+        auth: MoveAuth,
     ) -> Result<Option<(Uuid, Uuid)>, DomainError> {
         // External mount: moves must stay within a single mount. The provider
         // relocates; cross-backend moves (mount ↔ native, or between mounts) are
@@ -147,13 +385,15 @@ impl FolderService {
         }
 
         let source_resource = Self::folder_resource(id)?;
-        self.authz
-            .require(
-                Subject::User(caller_id),
-                Permission::Update,
-                source_resource,
-            )
-            .await?;
+        if auth == MoveAuth::CallerGrants {
+            self.authz
+                .require(
+                    Subject::User(caller_id),
+                    Permission::Update,
+                    source_resource,
+                )
+                .await?;
+        }
 
         if let Some(parent_id) = parent_id {
             // Cannot move a folder into itself; descendants are refused in `move_folder` (#910).
@@ -165,13 +405,15 @@ impl FolderService {
                 ));
             }
             let parent_resource = Self::folder_resource(parent_id)?;
-            self.authz
-                .require(
-                    Subject::User(caller_id),
-                    Permission::Create,
-                    parent_resource,
-                )
-                .await?;
+            if auth == MoveAuth::CallerGrants {
+                self.authz
+                    .require(
+                        Subject::User(caller_id),
+                        Permission::Create,
+                        parent_resource,
+                    )
+                    .await?;
+            }
         }
 
         // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives`
@@ -203,13 +445,15 @@ impl FolderService {
             })?;
             if src_drive_id != dst_drive_id {
                 // #910: leaving the drive removes the subtree from it — Delete, not just Update.
-                self.authz
-                    .require(
-                        Subject::User(caller_id),
-                        Permission::Delete,
-                        Resource::Folder(src_folder_uuid),
-                    )
-                    .await?;
+                if auth == MoveAuth::CallerGrants {
+                    self.authz
+                        .require(
+                            Subject::User(caller_id),
+                            Permission::Delete,
+                            Resource::Folder(src_folder_uuid),
+                        )
+                        .await?;
+                }
                 src_policies.refuse_cross_drive_move(
                     crate::domain::entities::drive::CrossDriveMoveGateContext {
                         caller_id,
@@ -682,40 +926,7 @@ impl FolderUseCase for FolderService {
             )
             .await?;
 
-        // Snapshot the parent UUID before the move so the post-commit
-        // publish can address `Topic::Folder(parent_uuid)` without
-        // re-borrowing `dto.parent_id` (which is moved into
-        // `create_folder`).
-        let parent_uuid_for_publish = Uuid::parse_str(parent_id).ok();
-
-        let folder = self
-            .folder_storage
-            .create_folder_on_conflict(dto.name, dto.parent_id, caller_id, dto.on_conflict)
-            .await?;
-
-        // Publish AFTER commit — never before, never inside the write.
-        // Silent no-op if the bus isn't wired (stubs/tests) or the
-        // parent uuid didn't parse (won't happen — AuthZ above already
-        // parsed it — but the None-fallthrough keeps the publish path
-        // infallible).
-        if let (Some(bus), Some(parent_uuid), Ok(folder_uuid)) = (
-            &self.bus,
-            parent_uuid_for_publish,
-            Uuid::parse_str(folder.id()),
-        ) {
-            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
-            bus.publish(
-                &Topic::Folder(parent_uuid),
-                MessageBusEvent::FolderCreated {
-                    folder_id: folder_uuid,
-                    name: folder.name().to_owned(),
-                    parent_id: parent_uuid,
-                    actor: caller_id,
-                },
-            );
-        }
-
-        Ok(FolderDto::from(folder))
+        self.create_folder_native(dto, caller_id).await
     }
 
     async fn list_subtree_folders(&self, folder_id: &str) -> Result<Vec<FolderDto>, DomainError> {
@@ -1203,109 +1414,8 @@ impl FolderUseCase for FolderService {
         dto: MoveFolderDto,
         caller_id: Uuid,
     ) -> Result<FolderDto, DomainError> {
-        if dto.on_conflict == ConflictPolicy::Rename
-            && matches!(
-                self.mount_router.classify(id),
-                ResolvedId::MountChild { .. }
-            )
-        {
-            return Err(DomainError::operation_not_supported(
-                "Folder",
-                "automatic conflict renaming is not supported on external mounts",
-            ));
-        }
-        let cross_drive = self
-            .check_move(id, dto.parent_id.as_deref(), caller_id)
-            .await?;
-        if let ResolvedId::MountChild { cfg, node_id } = self.mount_router.classify(id) {
-            let dest = self.mount_dest_node(&cfg, dto.parent_id.as_deref())?;
-            let stat = cfg.provider.move_within(&node_id, &dest).await?;
-            audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
-            let parent = mount_parent_id(&cfg, stat.node_id.as_str());
-            return Ok(mount_folder_dto(&cfg, &parent, &stat));
-        }
-
-        // Snapshot source parent BEFORE the move — the post-move
-        // `folder.parent_id()` is the destination. Best-effort: if the
-        // lookup fails the publish path below silently skips; a folder with
-        // no parent is a drive root, which `check_move` has already refused.
-        let source_parent_uuid = self
-            .folder_storage
-            .get_folder(id)
+        self.move_folder_checked(id, dto, caller_id, MoveAuth::CallerGrants)
             .await
-            .ok()
-            .and_then(|f| f.parent_id().and_then(|p| Uuid::parse_str(p).ok()));
-
-        let parent_ref = dto.parent_id.as_deref();
-        let folder = self
-            .folder_storage
-            .move_folder_on_conflict(id, parent_ref, caller_id, dto.on_conflict)
-            .await
-            .map_err(|e| {
-                // Same preservation as `rename_folder` above — a
-                // same-name move into a destination that already holds
-                // a sibling with that name is `AlreadyExists`, not an
-                // internal server error. See the comment at the rename
-                // site for the full rationale.
-                DomainError::new(
-                    e.kind,
-                    "FolderStorage",
-                    format!("Failed to move folder with ID: {}: {}", id, e),
-                )
-            })?;
-
-        // Bus fan-out on BOTH source and destination folder
-        // topics. Same shape as `FileMoved` — subscribers to either
-        // see the event exactly once. Silent no-op when the bus isn't
-        // wired, the source snapshot failed, or the destination is
-        // drive-root (`folder.parent_id() = None`).
-        if let (Some(bus), Some(source_uuid), Some(dest_str)) =
-            (&self.bus, source_parent_uuid, folder.parent_id())
-            && let (Ok(folder_uuid), Ok(dest_uuid)) =
-                (Uuid::parse_str(folder.id()), Uuid::parse_str(dest_str))
-            && source_uuid != dest_uuid
-        {
-            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
-            let event = MessageBusEvent::FolderMoved {
-                folder_id: folder_uuid,
-                name: folder.name().to_owned(),
-                from: source_uuid,
-                to: dest_uuid,
-                actor: caller_id,
-            };
-            bus.publish(&Topic::Folder(source_uuid), event.clone());
-            bus.publish(&Topic::Folder(dest_uuid), event);
-        }
-
-        // Cross-drive move flushes the authz engine's `owner_cache`
-        // — every descendant's cached `Resource → drive_id` mapping
-        // just got stale via the cascade trigger, and we don't (yet)
-        // walk the subtree to invalidate individually. Small perf
-        // cost (single JOIN per resource touched over the next
-        // minute) versus a stale-authz bug where destination-drive
-        // Owner cascades don't apply to moved content.
-        if cross_drive.is_some() {
-            self.authz.invalidate_owner_cache_all().await;
-        }
-
-        // D6 audit: only emit when the move crossed a drive boundary.
-        // The cascade trigger has already propagated drive_id to the
-        // subtree at this point (see migration
-        // `20260807000000_cascade_drive_id_on_folder_move.sql`).
-        if let Some((src_drive_id, dst_drive_id)) = cross_drive {
-            tracing::info!(
-                target: "audit",
-                event = "resource.moved_between_drives",
-                resource_type = "folder",
-                resource_id = %folder.id(),
-                src_drive_id = %src_drive_id,
-                dst_drive_id = %dst_drive_id,
-                by = %caller_id,
-                "📦 folder moved between drives",
-            );
-        }
-
-        Ok(FolderDto::from(folder))
     }
 
     /// Deletes a folder after verifying the caller has `Delete` permission.

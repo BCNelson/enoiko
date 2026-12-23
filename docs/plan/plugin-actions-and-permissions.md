@@ -34,18 +34,20 @@ network, and no state in the instance.
 
 ```rust
 // raw host API: everything is async
-let a = host::call("links.disable", json!({ "user": uid }), Key("deprov:{uid}:links"))?;    // → CallId
-let b = host::call("shares.revoke_outgoing", json!({ "user": uid }), Key("deprov:{uid}:shares"))?;
+let a = host::call("links.disable", json!({ "user_id": uid }), Key("deprov:{uid}:links"))?;    // → CallId
+let b = host::call("grants.revoke", json!({ "filter": { "granted_by": uid, "types": ["file", "folder"] } }),
+                   Key("deprov:{uid}:shares"))?;
 let done = host::call_wait(&[a, b], Duration::from_secs(20))?;   // the two run in parallel
 match host::call_status(a)? { CallState::Done(r) => …, CallState::Failed(e) => …, _ => … }
 
 // SDK wrapper: looks synchronous
-let r = sdk::call("drive.transfer_personal", json!({ "user": uid, "to": to }),
+let r = sdk::call("items.move", json!({ "contents_of": { "type": "drive", "id": home },
+                                        "to": heir_root, "folder_name": "From Alice" }),
                   Key("deprov:{uid}:transfer"))?;          // = call + call_wait
-if r["files_moved"] == 0 { /* … */ }
+if r["moved"] == 0 { /* … */ }
 
 // or finish the run and be woken later, at a chosen priority
-let t = host::call("drive.transfer_personal", args, Key(…))?;
+let t = host::call("items.move", args, Key(…))?;
 host::wake_on(t, Priority(50), Tag("transfer-done"))?;
 // → a later `plugin.call_completed` run carries the call's result and the tag
 ```
@@ -260,13 +262,19 @@ a new name, a payload builder, and a service-side executor.
   `user.deactivated`, `user.reactivated`) are added by the SCIM work that
   builds on this plan; the durable queue here carries them like any other
   event.
-- **Actions:** `links.disable`, `shares.revoke_outgoing`,
-  `drive.transfer_personal`, `drive.reassign_owner`, `drive.remove_member`,
-  `user.delete`. Each action is one existing or new `_with_perms` service
-  method, executed with the plugin as caller (see below). Its validator
-  enforces the invariants that are never relaxed: never leave a drive
-  without an owner, never touch the instance Owner, and the recipient must
-  be an active internal user.
+- **Actions:** generic, not deprovisioning-shaped (decided 2026-12-22):
+  `grants.list` / `grants.set` / `grants.revoke` on any resource kind,
+  `items.move` (files and folders, across drives), and the reversible
+  `links.disable` / `links.enable`. "Remove a member", "hand a drive's
+  ownership over" and "revoke what they shared" are SDK compositions
+  (`wasm/enoiko-plugin-sdk/src/actions.rs`), not host actions. Handing a
+  personal drive over is moving its contents, not reclassifying the drive:
+  one path for every move, at the cost of time proportional to the number
+  of items. `user.delete` is still to come. Each write goes through the
+  same gated core a user's write does, executed with the plugin as caller
+  (see below), and the invariants are never relaxed: never leave a drive
+  without an owner, never touch the instance Owner or what it owns, and a
+  recipient is an active internal user.
 
 **Caller identity.** A plugin acts as a **service principal** distinct from
 any user (`Subject::Plugin(id)`). AuthZ treats it as holding exactly the
@@ -280,10 +288,10 @@ any single entry.**
 
 ```toml
 [permissions]
-"drive.transfer_personal" = { reason = "Hand a departed user's files to their manager", required = true }
-"links.disable"           = { reason = "Stop public links of departed users" }
-"user.delete"             = { reason = "Delete the account after retention" }
-"user.profile:read"       = { reason = "Look up the user's manager" }
+"items.move"         = { reason = "Hand a departed user's files to their manager", required = true }
+"grants.write:files" = { reason = "Remove a departed user from shared drives" }
+"links.disable"      = { reason = "Stop public links of departed users" }
+"user.profile:read"  = { reason = "Look up the user's manager" }
 ```
 
 - **Undeclared means unavailable:** calling it is refused, the same as a
@@ -847,29 +855,77 @@ about what is repeated, skipped or resumed.
      `host_calls_test.rs` and `plugin_worker.rs`.
 6. Deprovisioning actions. Their events (`user.deactivated`, …) arrive with
    the SCIM work that builds on this (Enoiko/enoiko#99).
-   **Done (first half):** `links.disable` / `links.enable`,
-   `shares.revoke_outgoing`, `drive.remove_member`, `drive.reassign_owner`
-   (`application/services/plugin_actions.rs`).
+   **Done:** `links.disable` / `links.enable`, `grants.list` /
+   `grants.set` / `grants.revoke`, `items.move`
+   (`application/services/plugin_actions.rs`). A first cut had
+   deprovisioning-specific actions (`shares.revoke_outgoing`,
+   `drive.remove_member`, `drive.reassign_owner`, a planned
+   `drive.transfer_personal`); they were replaced by these before release,
+   and live on as SDK compositions with the same names.
+   - **Permissions are per kind of data, not per action.** `grants.read:*`
+     and `grants.write:*` come as `:files` (files, folders, drives) and
+     `:pim` (calendars, address books, playlists), and `items.move`. What a
+     call needs is computed from its arguments (`PluginAction::required`):
+     a revoke filter over folders and playlists needs both write
+     permissions. Garbage arguments need every permission the action can
+     use, so a bad call is never cheaper to make than a good one. The
+     admin page flags `grants.write:*` and `items.move` as broad
+     (`BROAD_PERMISSIONS`): they reach data no single user consented to.
    - **The principal.** A plugin is not a user and is not a `Subject`. The
      plan's `Subject::Plugin` became a capability check instead: the
      engine's grants say who may read a resource, but a plugin's authority
-     is the actions it was granted, which no resource row can express. The
-     service re-checks the grant at EXECUTION (`PluginGrantPort`), because
+     is the permissions it was granted, which no resource row can express.
+     The service re-checks them at EXECUTION (`PluginGrantPort`), because
      the host's check at submission is from before the call ran, and a
      revocation in between must win (`plugin.action_denied`,
-     `not_granted_at_execution`). Where a service needs a caller id it gets
+     `not_granted_at_execution`). Where a service records a caller it gets
      the plugin's actor id: a v8 UUID from BLAKE3 of `plugin:<id>`, stable,
-     never a user's, never a row in `auth.users`. The drive service's own
-     audit lines then say `via_admin = true, by = <actor id>`, so
-     `plugin.action_executed` (with `plugin_id` and `actor_id`) is the line
-     that ties them back.
+     never a user's. It goes where no foreign key checks it (`granted_by`,
+     audit `by`); the provenance columns that reference `auth.users`
+     (`created_by`, `updated_by`) record NULL instead (`NO_USER`), which is
+     the truth: no user did it. `plugin.action_executed` (with `plugin_id`
+     and `actor_id`) is the line that ties the services' lines back.
+   - **One write path.** A plugin's grant write goes through
+     `GrantWriteService`, the same core as `POST /api/grants` (drive
+     policies, then the drive service's guards for drive grants, then
+     live-session eviction on revoke). Its moves and folder creates go
+     through the gated cores the user paths now call after their own
+     permission check (`move_file_gated`, `move_folder_gated`,
+     `create_folder_gated`): cross-drive policy, quota, bus, audit.
    - **Invariants, whatever was granted:** the instance Owner is never a
-     target; the recipient of a hand-over is an active internal user; the
-     drive service's last-owner and personal-drive guards still apply (the
-     admin bypass skips only the per-drive `Manage` check);
-     `shares.revoke_outgoing` revokes file and folder grants to users and
-     groups only. A drive-scope grant is membership, and revoking a drive
-     Owner grant there would bypass the last-owner guard.
+     target, as a subject or a `granted_by`; what it owns (directly or
+     through its drive) is never granted out, listed or moved
+     (`owner_protected`). Revoking someone else's access to it is allowed,
+     since that only narrows who reads it. A recipient is an active internal
+     user or an existing group. The drive service's last-owner and
+     personal-drive guards still apply (the admin bypass skips only the
+     per-drive `Manage` check, and `forbid_owner_role_change`, which is
+     about non-admin callers). A calendar's, address book's or playlist's
+     Owner grant is fixed (`pim_owner_fixed`): those carry an `owner_id`
+     too, and a grant change alone would leave the two disagreeing. Tokens
+     are not grants to `grants.*`; links are `links.*`.
+   - **Bulk calls are bounded and keep going.** A revoke filter or a move
+     covers at most one page (500 grants, 200 items). A per-item refusal
+     (the last owner, a name taken, the quota) is reported and the rest go
+     on; an outage fails the call. A revoke filter pages with `after` /
+     `next`, so a grant the host kept is not matched again: without the
+     cursor, enough kept grants would stall a plugin on the same page.
+   - **Re-execution is safe.** `items.move` with `folder_name` reuses the
+     folder if it is already there, and skips an item already in place, so
+     a call recovered at startup does the rest instead of a second copy.
+   - **A pre-existing hole, closed here.** `DELETE /api/grants/{id}` on a
+     drive grant deleted the row first and only then asked the drive
+     service, whose refusal (no `Manage`, the last owner, a personal drive)
+     came too late. A drive Viewer can list member grant ids, so a Viewer
+     could remove an Owner. The shared revoke asks first; pinned in
+     `tests/api/drives_membership.hurl` (Step 25b). This also exists on
+     `main`.
+   - **Also found, not fixed here:** `PUT /api/grants/role` writes without
+     the drive policies (`forbid_sharing`, `forbid_external_sharing`), so a
+     role change on a file in a drive that forbids sharing is accepted.
+     Routing it through `GrantWriteService::set_role` closes it, but it
+     changes what an existing endpoint accepts, so it belongs in its own
+     change with its own Hurl pin.
    - **A disabled link is reversible.** Its token grants MOVE to
      `storage.disabled_link_grants` (same id, role and expiry), and the
      link is stamped `disabled_at`, in one transaction. The access check is
@@ -885,9 +941,15 @@ about what is repeated, skipped or resumed.
      startup would fail permanently as `unknown_action`.
 
    **Not built yet:**
-   - `drive.transfer_personal` (reclassify the personal drive in place) and
-     `user.delete`. Both are irreversible, so they come in a separate change
-     with their own review.
+   - `user.delete`: irreversible, so it comes in a separate change with its
+     own review.
+   - Handing over calendars, address books and playlists (their
+     `owner_id`), and a way to list drives and folders: a plugin learns a
+     personal drive's id from `grants.list` (`types = ["drive"]`), and moves
+     its contents without listing them.
+   - What a plugin created or moved records NULL as `created_by` /
+     `updated_by`, so the UI shows no author; only the audit log names the
+     plugin.
    - `user.profile:read` and the `deprovision` test fixture.
    - A disabled link is absent from its owner's "shared by me" list, which
      reads the grants. That is fine for a departed user, but an admin view

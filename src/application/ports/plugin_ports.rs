@@ -51,11 +51,16 @@ pub const KNOWN_EVENTS: &[&str] = &[
     EVENT_PLUGIN_CALL_COMPLETED,
 ];
 
-/// Every permission a manifest may declare: the actions a plugin may `call`.
-/// A manifest naming anything else is rejected (`unknown_permission`), and
+/// Every permission a manifest may declare. A manifest naming anything else
+/// is rejected (`unknown_permission`), and
 /// [`crate::infrastructure::services::plugins::host_calls::ActionRegistry`]
-/// refuses to register an action that is not listed here, so this is the one
-/// declaration of what exists.
+/// refuses to register an action needing a permission not listed here, so
+/// this is the one declaration of what exists.
+///
+/// A permission is not an action: `grants.set` on a file needs
+/// [`PERM_GRANTS_WRITE_FILES`], on a calendar [`PERM_GRANTS_WRITE_PIM`]
+/// ([`PluginAction::required`]). Where they coincide (`links.disable`) the
+/// name is shared.
 ///
 /// The deprovisioning actions are step 6 of
 /// docs/plan/plugin-actions-and-permissions.md; `test.*` exist only in
@@ -65,9 +70,11 @@ pub const KNOWN_EVENTS: &[&str] = &[
 pub const KNOWN_PERMISSIONS: &[&str] = &[
     ACTION_LINKS_DISABLE,
     ACTION_LINKS_ENABLE,
-    ACTION_SHARES_REVOKE_OUTGOING,
-    ACTION_DRIVE_REMOVE_MEMBER,
-    ACTION_DRIVE_REASSIGN_OWNER,
+    PERM_GRANTS_READ_FILES,
+    PERM_GRANTS_READ_PIM,
+    PERM_GRANTS_WRITE_FILES,
+    PERM_GRANTS_WRITE_PIM,
+    PERM_ITEMS_MOVE,
     #[cfg(feature = "test_utils")]
     "test.echo",
     #[cfg(feature = "test_utils")]
@@ -513,6 +520,8 @@ pub struct PermissionInfo {
     pub reason: String,
     pub required: bool,
     pub grant: GrantState,
+    /// One of [`BROAD_PERMISSIONS`]: the admin page warns beside it.
+    pub broad: bool,
 }
 
 /// No decision counts as denied: nothing is granted that an admin has not
@@ -665,12 +674,35 @@ pub struct PluginOutput {
 pub const ACTION_LINKS_DISABLE: &str = "links.disable";
 /// Restore the public links [`ACTION_LINKS_DISABLE`] paused.
 pub const ACTION_LINKS_ENABLE: &str = "links.enable";
-/// Revoke what a user shared with other users and groups (not links).
-pub const ACTION_SHARES_REVOKE_OUTGOING: &str = "shares.revoke_outgoing";
-/// Remove a user from a shared drive (never its last owner).
-pub const ACTION_DRIVE_REMOVE_MEMBER: &str = "drive.remove_member";
-/// Hand a user's ownership of a shared drive to another user.
-pub const ACTION_DRIVE_REASSIGN_OWNER: &str = "drive.reassign_owner";
+/// List role grants: those a subject holds, those someone gave, or those on
+/// one resource.
+pub const ACTION_GRANTS_LIST: &str = "grants.list";
+/// Give a user or group a role on a resource, or change it.
+pub const ACTION_GRANTS_SET: &str = "grants.set";
+/// Revoke one grant, or every grant a filter matches.
+pub const ACTION_GRANTS_REVOKE: &str = "grants.revoke";
+/// Move files and folders into a folder, across drives too.
+pub const ACTION_ITEMS_MOVE: &str = "items.move";
+
+/// Read grants on files, folders and drives.
+pub const PERM_GRANTS_READ_FILES: &str = "grants.read:files";
+/// Read grants on calendars, address books and playlists.
+pub const PERM_GRANTS_READ_PIM: &str = "grants.read:pim";
+/// Change grants on files, folders and drives: close to admin power, since
+/// it can give anyone access to anything stored there.
+pub const PERM_GRANTS_WRITE_FILES: &str = "grants.write:files";
+/// Change grants on calendars, address books and playlists.
+pub const PERM_GRANTS_WRITE_PIM: &str = "grants.write:pim";
+/// Move files and folders between drives.
+pub const PERM_ITEMS_MOVE: &str = "items.move";
+
+/// Permissions the admin page flags as broad: each reaches data no single
+/// user's consent covers. Shown beside the author's reason at consent.
+pub const BROAD_PERMISSIONS: &[&str] = &[
+    PERM_GRANTS_WRITE_FILES,
+    PERM_GRANTS_WRITE_PIM,
+    PERM_ITEMS_MOVE,
+];
 
 /// Who is acting, for an action's audit lines and its authorization: the
 /// calling plugin, never a user.
@@ -740,6 +772,19 @@ pub trait PluginAction: Send + Sync + 'static {
     /// Check the argument shape. Runs when the call is submitted, so a bad
     /// request is refused to the plugin at once (`invalid_args`).
     fn validate(&self, args: &serde_json::Value) -> Result<(), String>;
+
+    /// Every permission this action can need. Each must be in
+    /// [`KNOWN_PERMISSIONS`], or the action could never be granted.
+    fn permissions(&self) -> Vec<&'static str> {
+        vec![self.name()]
+    }
+
+    /// What THIS call needs, from its (validated) arguments: all of them
+    /// must be declared and granted. A call touching files and calendars
+    /// needs both write permissions.
+    fn required(&self, _args: &serde_json::Value) -> Vec<&'static str> {
+        self.permissions()
+    }
 
     /// Do it. Runs on the host's async runtime, outside the plugin's run.
     async fn execute(

@@ -764,6 +764,35 @@ HTTP 403
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 25b — The same refusal through `DELETE /api/grants/{id}`, and
+#            the grant SURVIVES it. A Viewer can list member grant
+#            ids; the handler used to delete a drive grant first and
+#            ask the drive service (Manage, last-owner, personal-drive
+#            guards) afterwards, so this 403 came with Carol's Owner
+#            grant already gone. Now the drive service decides first
+#            (`grant_write_service.rs`, `revoke`).
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/drives/{{team_drive_id}}/members
+Authorization: Bearer {{bob_token}}
+
+HTTP 200
+[Captures]
+carol_owner_grant_id: jsonpath "$[?(@.subject.id == '{{carol_user_id}}')].id"
+
+DELETE {{base_url}}/api/grants/{{carol_owner_grant_id}}
+Authorization: Bearer {{bob_token}}
+
+HTTP 403
+
+GET {{base_url}}/api/drives/{{team_drive_id}}/members
+Authorization: Bearer {{alice_token}}
+
+HTTP 200
+[Asserts]
+jsonpath "$[?(@.subject.id == '{{carol_user_id}}')].role" == "owner"
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 26 — Editor CANNOT edit drive members + CANNOT rename
 #           the drive (rename = PUT on the drive's root folder).
 #           Promote Bob to Editor first (Owner-driven).

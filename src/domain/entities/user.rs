@@ -1,6 +1,18 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// "No user did this": the caller id a write passes when it was authorized
+/// some other way, a plugin holding a permission. Its audit line names the
+/// plugin; the provenance columns (`created_by`, `updated_by`), which
+/// reference `auth.users`, record NULL. See [`recorded_by`].
+pub const NO_USER: Uuid = Uuid::nil();
+
+/// What a write stores as `created_by` / `updated_by` for `caller_id`:
+/// the user, or NULL for [`NO_USER`].
+pub fn recorded_by(caller_id: Uuid) -> Option<Uuid> {
+    (caller_id != NO_USER).then_some(caller_id)
+}
+
 // Re-export entity errors from the centralized module
 pub use super::entity_errors::{UserError, UserResult};
 

@@ -1335,8 +1335,13 @@ impl AppServiceFactory {
                         ),
                         shares: deps.shares,
                         authz: deps.authz,
-                        drives: deps.drives,
+                        grant_writes: deps.grant_writes,
+                        drive_repo: deps.drive_repo,
                         users: deps.users,
+                        groups: deps.groups,
+                        files: deps.files,
+                        file_reads: deps.file_reads,
+                        folders: deps.folders,
                     });
                     // Builds with `test_utils` also get the `test.*` actions
                     // the suites call.
@@ -4785,10 +4790,19 @@ impl AppServiceFactory {
                     crate::infrastructure::repositories::pg::SharePgRepository::new(pool.clone()),
                 ),
                 authz: authorization.clone(),
-                drives: app_state.drive_management_service.clone(),
+                grant_writes: Arc::new(app_state.grant_writes()),
+                drive_repo: app_state.drive_repo.clone(),
                 users: Arc::new(
                     crate::infrastructure::repositories::pg::UserPgRepository::new(pool.clone()),
                 ),
+                groups: Arc::new(
+                    crate::infrastructure::repositories::pg::SubjectGroupPgRepository::new(
+                        pool.clone(),
+                    ),
+                ),
+                files: app_state.applications.file_management_service.clone(),
+                file_reads: app_state.repositories.file_read_repository.clone(),
+                folders: app_state.applications.folder_service.clone(),
             });
         }
 
@@ -5335,6 +5349,20 @@ pub struct AppState {
 // All AppState construction is done via struct literal in build_app_state().
 
 impl AppState {
+    /// The grant write path every door shares (`grant_write_service.rs`):
+    /// drive policies, drive guards and live-session eviction, for a caller
+    /// already authorized.
+    pub fn grant_writes(
+        &self,
+    ) -> crate::application::services::grant_write_service::GrantWriteService {
+        crate::application::services::grant_write_service::GrantWriteService::new(
+            self.authorization.clone(),
+            self.drive_repo.clone(),
+            self.drive_management_service.clone(),
+            self.bus.clone(),
+        )
+    }
+
     /// True once a first admin exists. The flag is set by `/api/setup`; an
     /// admin or owner bootstrapped another way (OIDC admin group, CLI) counts
     /// too and pins the flag, so removing every admin later can't reopen
@@ -5734,8 +5762,13 @@ impl crate::application::ports::collab_ports::DocContentWriter for FileBlobDocCo
 pub struct PluginActionInputs {
     pub shares: Arc<crate::infrastructure::repositories::pg::SharePgRepository>,
     pub authz: Arc<crate::infrastructure::services::pg_acl_engine::PgAclEngine>,
-    pub drives: Arc<crate::application::services::drive_management_service::DriveManagementService>,
+    pub grant_writes: Arc<crate::application::services::grant_write_service::GrantWriteService>,
+    pub drive_repo: Arc<crate::infrastructure::repositories::pg::DrivePgRepository>,
     pub users: Arc<crate::infrastructure::repositories::pg::UserPgRepository>,
+    pub groups: Arc<crate::infrastructure::repositories::pg::SubjectGroupPgRepository>,
+    pub files: Arc<crate::application::services::file_management_service::FileManagementService>,
+    pub file_reads: Arc<crate::infrastructure::repositories::pg::FileBlobReadRepository>,
+    pub folders: Arc<crate::application::services::folder_service::FolderService>,
 }
 
 /// Installs the plugin actions (`plugin_actions.rs`) on the call service.

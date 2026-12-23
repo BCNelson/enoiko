@@ -95,7 +95,148 @@ pub(crate) struct FileAside {
     snapshot: Option<(Uuid, String, Uuid)>,
 }
 
+/// How a move was authorized, for [`FileManagementService::check_move_as`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveAuth {
+    /// A user: their own grants decide (Update on the item, Create on the
+    /// destination, Delete on the source when it leaves the drive).
+    CallerGrants,
+    /// Authorized some other way: a plugin holding `items.move`. Every gate
+    /// but the caller's own grants still applies: drive policy, quota.
+    Granted,
+}
+
 impl FileManagementService {
+    /// Move a native file for a caller authorized some other way: a plugin
+    /// holding `items.move`, recorded as `actor_id`. Every gate but the
+    /// caller's own grants still applies ([`MoveAuth::Granted`]).
+    /// External-mount items are refused: a mount has its own provider and
+    /// its own grants.
+    pub async fn move_file_as_actor(
+        &self,
+        file_id: &str,
+        actor_id: Uuid,
+        folder_id: String,
+    ) -> Result<FileDto, DomainError> {
+        if !matches!(self.classify(file_id), ResolvedId::Regular)
+            || !matches!(self.classify(&folder_id), ResolvedId::Regular)
+        {
+            return Err(cross_boundary_move_err());
+        }
+        self.move_file_checked(
+            file_id,
+            actor_id,
+            Some(folder_id),
+            ConflictPolicy::Fail,
+            MoveAuth::Granted,
+        )
+        .await
+    }
+
+    /// The move itself, for either door: [`Self::check_move_as`], then the
+    /// write, the bus fan-out, the authz cache flush and the cross-drive
+    /// audit line. `caller_id` is who acted and what the row records as
+    /// `updated_by`: a user, or a plugin's actor id.
+    pub(crate) async fn move_file_checked(
+        &self,
+        file_id: &str,
+        caller_id: Uuid,
+        folder_id: Option<String>,
+        on_conflict: ConflictPolicy,
+        auth: MoveAuth,
+    ) -> Result<FileDto, DomainError> {
+        if on_conflict == ConflictPolicy::Rename
+            && matches!(self.classify(file_id), ResolvedId::MountChild { .. })
+        {
+            return Err(DomainError::operation_not_supported(
+                "File",
+                "automatic conflict renaming is not supported on external mounts",
+            ));
+        }
+        let cross_drive = self
+            .check_move_as(file_id, folder_id.as_deref(), caller_id, auth)
+            .await?;
+        if let ResolvedId::MountChild { cfg, node_id } = self.classify(file_id) {
+            let dest = self.mount_dest_node(&cfg, folder_id.as_deref())?;
+            let stat = cfg.provider.move_within(&node_id, &dest).await?;
+            audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
+            let parent = mount_parent_id(&cfg, stat.node_id.as_str());
+            return Ok(mount_file_dto(&cfg, &parent, &stat));
+        }
+
+        // Snapshot source parent BEFORE the write — after `move_file`
+        // the row's `folder_id` reflects the destination, so we'd lose
+        // the from-side for the fan-out.
+        let source_snapshot = self.snapshot_for_publish(file_id).await;
+
+        let dto = FileDto::from(
+            self.file_repository
+                .move_file_on_conflict(file_id, folder_id, caller_id, on_conflict)
+                .await?,
+        );
+
+        // Bus fan-out on BOTH source and destination folder
+        // topics. Subscribers to the source see the file "gone" from
+        // their view; subscribers to the destination see it "appear".
+        // Silent no-op when the bus isn't wired, the source snapshot
+        // failed (drive-root file, mount), or the destination is
+        // drive-root (`dto.folder_id = None`). Any of those cases
+        // matches the "no interested subscribers" invariant so
+        // silently skipping is honest.
+        if let (Some(bus), Some((file_uuid, name, source_uuid)), Some(dest_str)) =
+            (&self.bus, source_snapshot, dto.folder_id.as_deref())
+            && let Ok(dest_uuid) = Uuid::parse_str(dest_str)
+            && source_uuid != dest_uuid
+        {
+            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
+            let event = MessageBusEvent::FileMoved {
+                file_id: file_uuid,
+                name: dto.name.clone(),
+                from: source_uuid,
+                to: dest_uuid,
+                actor: caller_id,
+            };
+            // Publish twice — subscribers to either folder see the
+            // event exactly once because they're only subscribed to
+            // one of the two topics.
+            bus.publish(&Topic::Folder(source_uuid), event.clone());
+            bus.publish(&Topic::Folder(dest_uuid), event);
+            let _ = name;
+        }
+
+        // Cross-drive move invalidates the file's `owner_cache` entry
+        // in the authz engine — the cache assumed drive_id stability
+        // that no longer holds. Without this call the drive-role
+        // precheck at `check_inner` steers to the (stale) source
+        // drive and legitimate Delete/Update by a destination-drive
+        // role-holder returns 404 for up to the cache TTL.
+        if cross_drive.is_some()
+            && let Ok(file_uuid) = Uuid::parse_str(file_id)
+        {
+            self.authz
+                .invalidate_owner_cache_for_resource(Resource::File(file_uuid))
+                .await;
+        }
+
+        // D6 §11 audit: emit only when the move actually crossed a
+        // drive boundary. Same-drive moves are too noisy to audit at
+        // info — operators care about the cross-drive case for
+        // exfiltration / quota tracking.
+        if let Some((src_drive_id, dst_drive_id)) = cross_drive {
+            tracing::info!(
+                target: "audit",
+                event = "resource.moved_between_drives",
+                resource_type = "file",
+                resource_id = %dto.id,
+                src_drive_id = %src_drive_id,
+                dst_drive_id = %dst_drive_id,
+                by = %caller_id,
+                "📦 file moved between drives",
+            );
+        }
+        Ok(dto)
+    }
+
     /// Creates a FileManagementService with a trash service, content cache
     /// and the ReBAC authorization engine. File/folder owner lookups (used
     /// for owner short-circuit inside the engine) are now the engine's
@@ -328,6 +469,20 @@ impl FileManagementService {
         folder_id: Option<&str>,
         caller_id: Uuid,
     ) -> Result<Option<(Uuid, Uuid)>, DomainError> {
+        self.check_move_as(file_id, folder_id, caller_id, MoveAuth::CallerGrants)
+            .await
+    }
+
+    /// [`Self::check_move`], for a caller authorized as `auth` says. With
+    /// [`MoveAuth::Granted`] the caller's own grants are not consulted;
+    /// everything else is.
+    pub(crate) async fn check_move_as(
+        &self,
+        file_id: &str,
+        folder_id: Option<&str>,
+        caller_id: Uuid,
+        auth: MoveAuth,
+    ) -> Result<Option<(Uuid, Uuid)>, DomainError> {
         // External mount: moves stay within one mount; cross-backend is forbidden.
         match self.classify(file_id) {
             ResolvedId::Regular => {
@@ -349,10 +504,12 @@ impl FileManagementService {
         }
 
         // Move = Update on the file + Create on the target folder (if any).
-        self.require_file_perm(file_id, Permission::Update, caller_id)
-            .await?;
-        self.require_target_folder_perm(folder_id, Permission::Create, caller_id)
-            .await?;
+        if auth == MoveAuth::CallerGrants {
+            self.require_file_perm(file_id, Permission::Update, caller_id)
+                .await?;
+            self.require_target_folder_perm(folder_id, Permission::Create, caller_id)
+                .await?;
+        }
 
         // D5 `forbid_cross_drive_move` + D6 `resource.moved_between_drives` audit
         // share the same src/dst drive_id lookup: the gate refuses
@@ -382,8 +539,10 @@ impl FileManagementService {
             })?;
             if src_drive_id != dst_drive_id {
                 // #910: leaving the drive removes the file from it — Delete, not just Update.
-                self.require_file_perm(file_id, Permission::Delete, caller_id)
-                    .await?;
+                if auth == MoveAuth::CallerGrants {
+                    self.require_file_perm(file_id, Permission::Delete, caller_id)
+                        .await?;
+                }
                 src_policies.refuse_cross_drive_move(
                     crate::domain::entities::drive::CrossDriveMoveGateContext {
                         caller_id,
@@ -632,96 +791,14 @@ impl FileManagementUseCase for FileManagementService {
         folder_id: Option<String>,
         on_conflict: ConflictPolicy,
     ) -> Result<FileDto, DomainError> {
-        if on_conflict == ConflictPolicy::Rename
-            && matches!(self.classify(file_id), ResolvedId::MountChild { .. })
-        {
-            return Err(DomainError::operation_not_supported(
-                "File",
-                "automatic conflict renaming is not supported on external mounts",
-            ));
-        }
-        let cross_drive = self
-            .check_move(file_id, folder_id.as_deref(), caller_id)
-            .await?;
-        if let ResolvedId::MountChild { cfg, node_id } = self.classify(file_id) {
-            let dest = self.mount_dest_node(&cfg, folder_id.as_deref())?;
-            let stat = cfg.provider.move_within(&node_id, &dest).await?;
-            audit_mount_write("move", &cfg, caller_id, stat.node_id.as_str());
-            let parent = mount_parent_id(&cfg, stat.node_id.as_str());
-            return Ok(mount_file_dto(&cfg, &parent, &stat));
-        }
-
-        // Snapshot source parent BEFORE the write — after `move_file`
-        // the row's `folder_id` reflects the destination, so we'd lose
-        // the from-side for the fan-out.
-        let source_snapshot = self.snapshot_for_publish(file_id).await;
-
-        let dto = FileDto::from(
-            self.file_repository
-                .move_file_on_conflict(file_id, folder_id, caller_id, on_conflict)
-                .await?,
-        );
-
-        // Bus fan-out on BOTH source and destination folder
-        // topics. Subscribers to the source see the file "gone" from
-        // their view; subscribers to the destination see it "appear".
-        // Silent no-op when the bus isn't wired, the source snapshot
-        // failed (drive-root file, mount), or the destination is
-        // drive-root (`dto.folder_id = None`). Any of those cases
-        // matches the "no interested subscribers" invariant so
-        // silently skipping is honest.
-        if let (Some(bus), Some((file_uuid, name, source_uuid)), Some(dest_str)) =
-            (&self.bus, source_snapshot, dto.folder_id.as_deref())
-            && let Ok(dest_uuid) = Uuid::parse_str(dest_str)
-            && source_uuid != dest_uuid
-        {
-            use crate::application::ports::message_bus_ports::{MessageBusEvent, Topic};
-            let event = MessageBusEvent::FileMoved {
-                file_id: file_uuid,
-                name: dto.name.clone(),
-                from: source_uuid,
-                to: dest_uuid,
-                actor: caller_id,
-            };
-            // Publish twice — subscribers to either folder see the
-            // event exactly once because they're only subscribed to
-            // one of the two topics.
-            bus.publish(&Topic::Folder(source_uuid), event.clone());
-            bus.publish(&Topic::Folder(dest_uuid), event);
-            let _ = name;
-        }
-
-        // Cross-drive move invalidates the file's `owner_cache` entry
-        // in the authz engine — the cache assumed drive_id stability
-        // that no longer holds. Without this call the drive-role
-        // precheck at `check_inner` steers to the (stale) source
-        // drive and legitimate Delete/Update by a destination-drive
-        // role-holder returns 404 for up to the cache TTL.
-        if cross_drive.is_some()
-            && let Ok(file_uuid) = Uuid::parse_str(file_id)
-        {
-            self.authz
-                .invalidate_owner_cache_for_resource(Resource::File(file_uuid))
-                .await;
-        }
-
-        // D6 §11 audit: emit only when the move actually crossed a
-        // drive boundary. Same-drive moves are too noisy to audit at
-        // info — operators care about the cross-drive case for
-        // exfiltration / quota tracking.
-        if let Some((src_drive_id, dst_drive_id)) = cross_drive {
-            tracing::info!(
-                target: "audit",
-                event = "resource.moved_between_drives",
-                resource_type = "file",
-                resource_id = %dto.id,
-                src_drive_id = %src_drive_id,
-                dst_drive_id = %dst_drive_id,
-                by = %caller_id,
-                "📦 file moved between drives",
-            );
-        }
-        Ok(dto)
+        self.move_file_checked(
+            file_id,
+            caller_id,
+            folder_id,
+            on_conflict,
+            MoveAuth::CallerGrants,
+        )
+        .await
     }
 
     async fn copy_file_with_perms(

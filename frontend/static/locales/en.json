@@ -1984,6 +1984,7 @@
     },
     "plugin_perms": {
       "approve": "Approve and upgrade",
+      "broad": "Broad: reaches every user’s data, not one user’s. Grant it only to a plugin you trust as you would an admin.",
       "denied": "Denied",
       "granted": "Granted",
       "held_body": "It asks for these new permissions:",

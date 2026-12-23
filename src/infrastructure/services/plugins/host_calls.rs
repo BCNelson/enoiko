@@ -55,15 +55,17 @@ const WAIT_MARGIN: Duration = Duration::from_millis(50);
 pub struct ActionRegistry(HashMap<&'static str, Arc<dyn PluginAction>>);
 
 impl ActionRegistry {
-    /// Panics on a name missing from [`KNOWN_PERMISSIONS`]: a manifest could
-    /// never declare it, so the action would be unreachable. A startup bug,
-    /// not a runtime condition.
+    /// Panics on a permission missing from [`KNOWN_PERMISSIONS`]: a manifest
+    /// could never declare it, so the action would be unreachable. A startup
+    /// bug, not a runtime condition.
     pub fn register(&mut self, action: Arc<dyn PluginAction>) {
-        assert!(
-            KNOWN_PERMISSIONS.contains(&action.name()),
-            "action '{}' is not in KNOWN_PERMISSIONS",
-            action.name()
-        );
+        for p in action.permissions() {
+            assert!(
+                KNOWN_PERMISSIONS.contains(&p),
+                "action '{}' needs '{p}', which is not in KNOWN_PERMISSIONS",
+                action.name()
+            );
+        }
         self.0.insert(action.name(), action);
     }
 
@@ -208,9 +210,17 @@ impl PluginCallService {
         })
     }
 
-    /// Refuse a `call` the plugin may not make: one its manifest does not
-    /// declare, or one the admin has not granted. Read from the database on
-    /// every call, so a revocation stops the very next one, even mid-run.
+    /// Refuse a `call` the plugin may not make: one needing a permission its
+    /// manifest does not declare, or one the admin has not granted. Read
+    /// from the database on every call, so a revocation stops the very next
+    /// one, even mid-run.
+    async fn check_permissions(&self, run: &RunHost, needed: &[&str]) -> Result<(), Refusal> {
+        for permission in needed {
+            self.check_permission(run, permission).await?;
+        }
+        Ok(())
+    }
+
     async fn check_permission(&self, run: &RunHost, action: &str) -> Result<(), Refusal> {
         let reason = if !run.scope.declared.contains(action) {
             "not_declared"
@@ -258,9 +268,6 @@ impl PluginCallService {
             key: Option<String>,
         }
         let req: Req = parse(req)?;
-        // Before anything else, so a revoked permission refuses even a call
-        // whose idempotency key would return an existing id.
-        self.check_permission(run, &req.action).await?;
         if !*self.ready.borrow() {
             return Err(Refusal::new(
                 "unavailable",
@@ -268,12 +275,23 @@ impl PluginCallService {
             ));
         }
         let actions = self.actions.load();
-        let action = actions.get(&req.action).ok_or_else(|| {
-            Refusal::new(
+        // A plugin cannot tell "no such action" from "not mine to call": an
+        // unknown name is refused as undeclared (no manifest can declare
+        // it), and so is a known action none of whose permissions the
+        // manifest declares, before its arguments are looked at.
+        let Some(action) = actions.get(&req.action) else {
+            self.check_permission(run, &req.action).await?;
+            return Err(Refusal::new(
                 "unknown_action",
                 format!("no action named '{}'", req.action),
-            )
-        })?;
+            ));
+        };
+        let possible = action.permissions();
+        if !possible.iter().any(|p| run.scope.declared.contains(*p))
+            && let Some(first) = possible.first()
+        {
+            self.check_permission(run, first).await?;
+        }
         let args = if req.args.is_null() {
             json!({})
         } else {
@@ -282,6 +300,11 @@ impl PluginCallService {
         action
             .validate(&args)
             .map_err(|m| Refusal::new("invalid_args", m))?;
+        // What a call needs depends on its arguments (`grants.set` on a file
+        // or a calendar), so it is known only now. Still before the insert,
+        // so a revoked permission refuses even a call whose idempotency key
+        // would return an existing id.
+        self.check_permissions(run, &action.required(&args)).await?;
         if let Some(key) = &req.key
             && (key.is_empty() || key.len() > MAX_KEY_BYTES)
         {

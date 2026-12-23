@@ -137,6 +137,9 @@ pub struct PluginPermissionDto {
     pub required: bool,
     /// `granted` | `denied` | `undecided` (counts as denied).
     pub grant: GrantState,
+    /// Reaches every user's data (`grants.write:*`, `items.move`); the
+    /// admin page warns beside it.
+    pub broad: bool,
 }
 
 /// A stored version that is not running yet.
@@ -154,6 +157,7 @@ impl From<PermissionInfo> for PluginPermissionDto {
             reason: p.reason,
             required: p.required,
             grant: p.grant,
+            broad: p.broad,
         }
     }
 }

@@ -20,6 +20,8 @@
 //! § Host functions. Each host function takes one JSON string and returns
 //! one; this crate is the typed layer over them.
 
+pub mod actions;
+
 use extism_pdk::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

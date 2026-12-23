@@ -160,7 +160,7 @@ mod calls {
         }
 
         // 3. Wait for it.
-        match sdk::call_wait(&[first.clone()], WaitMode::All, 5000) {
+        match sdk::call_wait(std::slice::from_ref(&first), WaitMode::All, 5000) {
             Ok(states) if matches!(states[0], CallState::Done { .. }) => {}
             other => return fail(format!("wait: {other:?}")),
         }

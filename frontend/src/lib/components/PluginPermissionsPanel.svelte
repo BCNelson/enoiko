@@ -72,6 +72,17 @@
 	}
 </script>
 
+{#snippet broadNote(p: PluginPermission)}
+	{#if p.broad}
+		<span class="plugin-perms__broad" data-testid="plugin-perm-broad-{p.name}">
+			{t(
+				'admin.plugin_perms.broad',
+				'Broad: reaches every user’s data, not one user’s. Grant it only to a plugin you trust as you would an admin.'
+			)}
+		</span>
+	{/if}
+{/snippet}
+
 <section class="plugin-perms" data-testid="plugin-permissions-panel">
 	<h3>{t('admin.plugin_perms.title', 'Permissions')}</h3>
 	{#if error}<p class="plugin-perms__error" role="alert">{error}</p>{/if}
@@ -117,6 +128,7 @@
 										{t('admin.plugin_perms.required', 'Required')}
 									</span>{/if}
 								<span class="plugin-perms__reason">{p.reason}</span>
+								{@render broadNote(p)}
 							</span>
 						</label>
 					</li>
@@ -155,6 +167,7 @@
 								{t('admin.plugin_perms.required', 'Required')}
 							</span>{/if}
 						<span class="plugin-perms__reason">{p.reason}</span>
+						{@render broadNote(p)}
 					</span>
 					<label class="plugin-perms__switch">
 						<input
@@ -236,6 +249,16 @@
 		gap: 0.75rem;
 		align-items: flex-start;
 		justify-content: space-between;
+	}
+
+	.plugin-perms__broad {
+		display: block;
+		margin-top: 0.25rem;
+		padding: 0.25rem 0.5rem;
+		border-left: 3px solid var(--color-warning-border);
+		background: var(--color-warning-bg);
+		color: var(--color-warning-text);
+		font-size: 0.85em;
 	}
 
 	.plugin-perms__reason {

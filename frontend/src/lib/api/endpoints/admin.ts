@@ -1024,6 +1024,8 @@ export interface PluginPermission {
 	reason: string;
 	required: boolean;
 	grant: PluginGrant;
+	/** Reaches every user's data (`grants.write:*`, `items.move`): the page warns. */
+	broad: boolean;
 }
 
 export interface PluginHeldUpgrade {

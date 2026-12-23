@@ -25,7 +25,7 @@ describe('pluginStatus', () => {
 
 describe('needsConsent', () => {
 	it('asks after an install with undecided permissions or a held upgrade', () => {
-		const perm = { name: 'test.echo', reason: 'r', required: false };
+		const perm = { name: 'test.echo', reason: 'r', required: false, broad: false };
 		expect(needsConsent({ ...base, permissions: [{ ...perm, grant: 'undecided' }] })).toBe(true);
 		expect(needsConsent({ ...base, permissions: [{ ...perm, grant: 'granted' }] })).toBe(false);
 		expect(needsConsent({ ...base, held_upgrade: { version: '2', new_permissions: [] } })).toBe(

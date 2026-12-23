@@ -195,6 +195,8 @@ impl LoadedPlugin {
                 reason: d.reason.clone(),
                 required: d.required,
                 grant: self.grant_state(name),
+                broad: crate::application::ports::plugin_ports::BROAD_PERMISSIONS
+                    .contains(&name.as_str()),
             })
             .collect()
     }
