@@ -148,7 +148,7 @@ already landed.
 | [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | p-w | authz | +11 | `triage` | — | Enforce read authorization on collaboration awareness frames |
 | [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | wesleyhawes | authz | +177 | `triage` | — | fix: honor base path in public share allowlist |
 | [#937](https://github.com/AtalayaLabs/oxicloud/pull/937) | EdouardVanbelle | authz | — | `merged` | `fd7dcae0` | fix(favorites, recent): cleanup rows on grant loss |
-| [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | Pldnwlf | authz | +82 | `triage` | — | fix(ocs): honour expose_system_users in sharee search (#914) |
+| [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | Pldnwlf | authz | +82 | `merged` | `46b2b770` | fix(ocs): honour expose_system_users in sharee search (#914) |
 | [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | Pldnwlf | integrity | +106 | `triage` | — | fix(storage): never treat a blob read error as absent (#918) |
 | [#989](https://github.com/AtalayaLabs/oxicloud/pull/989) | swissiety | integrity | +2931 | `triage` | — | fix(webdav): honour If-Match / If-None-Match on DELETE in the webdav/nextcloud surface |
 | [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | colorcube | integrity | +819 | `triage` | — | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
