@@ -192,7 +192,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | [#921](https://github.com/AtalayaLabs/oxicloud/issues/921) | Pldnwlf | other | +102 | `triage` | — | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
 | [#1010](https://github.com/AtalayaLabs/oxicloud/pull/1010) | — | Manoj Kumar | other | — | `merged` | `06f57244` | fix(nextcloud): assemble chunked uploads in numeric chunk order |
 | [#1003](https://github.com/AtalayaLabs/oxicloud/pull/1003) | — | Pldnwlf | other | — | `merged` | `300a4353` | fix(docker): healthcheck via 127.0.0.1 |
-| [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | — | vitstradal | other | +20 | `triage` | — | fix(share): an office document on a public link no longer opens the editor |
+| [#996](https://github.com/AtalayaLabs/oxicloud/pull/996) | — | vitstradal | other | +20 | `pending` | [Enoiko#122](https://github.com/Enoiko/enoiko/pull/122) | fix(share): an office document on a public link no longer opens the editor |
 | [#994](https://github.com/AtalayaLabs/oxicloud/pull/994) | [#970](https://github.com/AtalayaLabs/oxicloud/issues/970) | Pldnwlf | other | +110 | `triage` | — | fix(quota): charge upload delta to the drive owner (#970) |
 | [#932](https://github.com/AtalayaLabs/oxicloud/pull/932) | — | Pldnwlf | other | +253 | `triage` | — | fix(i18n): add missing en.json keys and pin code keys against en.json |
 | [#926](https://github.com/AtalayaLabs/oxicloud/pull/926) | — | Pldnwlf | other | +248 | `triage` | — | fix(theme-loader): build and load themes on Windows |
