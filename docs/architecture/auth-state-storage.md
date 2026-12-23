@@ -52,6 +52,25 @@ of the deployment rather than of any one feature — adding a fourth
 in-process store does not change the posture, and removing one would not
 lift it.
 
+### WebDAV locks are a fourth store, and the odd one out
+
+`webdav_lock_service` keeps locks in an in-process `moka` cache, so they share
+the constraint above: a lock taken on instance A does not exist for instance B,
+and none of them survive a restart.
+
+But they do not share the *justification*. The rule at the top of this page
+keeps short-lived handshakes in process because both parties are present for
+them; the three above are each a handshake that completes in seconds. A WebDAV
+lock lives up to 24 hours (`MAX_LOCK_TIMEOUT_SECS`), nobody is present for it,
+and a client that holds one expects it to still be there after a deploy. By
+this page's own test it is long-lived state and belongs in the database.
+
+So it is not a fourth instance of an accepted trade-off — it is the one store
+here that the rule says should not be in process. Moving it is planned in
+[`../plan/webdav-locks-durable.md`](../plan/webdav-locks-durable.md), which also
+covers what the move buys beyond durability: exact ancestry for `Depth:
+infinity` instead of string-splitting a path, in both directions.
+
 So: run one instance, or pin a client to one. If horizontal scaling is ever
 wanted, the work is to move these three stores to shared storage — not to
 discover the constraint one subsystem at a time.
