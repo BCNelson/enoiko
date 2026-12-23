@@ -692,6 +692,12 @@ mod tests {
             &contacts,
             &report,
             "/carddav/ab-001",
+            // Our signature carries two parameters upstream's does not — the
+            // sync-collection work added `deleted_hrefs` and `sync_token`
+            // after the fork. Neither is exercised by this scenario, which is
+            // about the BODY served for a live contact.
+            &[],
+            None,
         )
         .expect("report");
         let xml = String::from_utf8(output).expect("utf8");
