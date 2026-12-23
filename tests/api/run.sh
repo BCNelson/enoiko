@@ -741,6 +741,7 @@ HURL_FILES=( \
   "$API_DIR/nc_trashbin_empty_scope.hurl" \
   "$API_DIR/nc_write_response_headers.hurl" \
   "$API_DIR/nc_assembly_failed_refcount.hurl" \
+  "$API_DIR/nc_chunked_quota.hurl" \
   "$API_DIR/webdav_dead_properties.hurl" \
   "$API_DIR/nc_webdav_dead_properties.hurl" \
   "$API_DIR/webdav_protected_properties.hurl" \
