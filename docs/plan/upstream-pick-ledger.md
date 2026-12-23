@@ -170,7 +170,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 |---|---|---|---|---|---|---|---|
 | [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | [#910](https://github.com/AtalayaLabs/oxicloud/issues/910) | Pldnwlf | authz | +231 | `triage` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
 | [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | — | Pldnwlf | authz | +156 | `triage` | — | fix(groups): include Internal group in caller_group_ids |
-| [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | — | p-w | authz | +11 | `triage` | — | Enforce read authorization on collaboration awareness frames |
+| [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | — | p-w | authz | +11 | `superseded` | `36c8c6a3` | Enforce read authorization on collaboration awareness frames |
 | [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | [#922](https://github.com/AtalayaLabs/oxicloud/issues/922) | wesleyhawes | authz | +177 | `reimplemented` | [Enoiko#116](https://github.com/Enoiko/enoiko/pull/116) | fix: honor base path in public share allowlist |
 | [#937](https://github.com/AtalayaLabs/oxicloud/pull/937) | [#913](https://github.com/AtalayaLabs/oxicloud/issues/913) | EdouardVanbelle | authz | — | `merged` | `fd7dcae0` | fix(favorites, recent): cleanup rows on grant loss |
 | [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | [#914](https://github.com/AtalayaLabs/oxicloud/issues/914) | Pldnwlf | authz | +82 | `merged` | [Enoiko#114](https://github.com/Enoiko/enoiko/pull/114) | fix(ocs): honour expose_system_users in sharee search (#914) |
