@@ -18,16 +18,13 @@ impl AddressBookPgRepository {
         Self { pool }
     }
 
-    /// The collection's maintained CalendarServer `getctag`.
+    /// Content-derived CalendarServer `getctag` per address book.
     ///
-    /// Read, not computed: `20261223120000_ctag_maintained_by_trigger.sql`
-    /// keeps the column current from the member tables with the SAME md5
-    /// expression this function used to run per PROPFIND, so the value is
-    /// unchanged and the read is now O(1) in the collection's size.
-    ///
-    /// Still content-derived, which is the point: the stored tag can be
-    /// recomputed and compared, so a consistency check can prove it matches
-    /// the data rather than trusting it.
+    /// Hashes the book's own `updated_at`/`color` plus every contact's
+    /// `(id, etag, updated_at)`, so any create, update or delete of a
+    /// contact changes the value — without a maintained counter or a
+    /// schema change. Lets clients such as DAVx5 skip an unchanged
+    /// address book instead of re-listing every contact's ETag.
     pub async fn content_ctags(
         &self,
         address_book_ids: &[Uuid],
@@ -37,7 +34,16 @@ impl AddressBookPgRepository {
         }
         let rows = sqlx::query(
             r#"
-            SELECT b.id, b.ctag AS ctag
+            SELECT b.id,
+                   md5(
+                       b.updated_at::text || '|' || coalesce(b.color, '') || '|' ||
+                       coalesce((
+                           SELECT count(*)::text || ':' || coalesce(string_agg(
+                               c.id::text || '/' || c.etag || '/' || c.updated_at::text,
+                               ',' ORDER BY c.id), '')
+                           FROM carddav.contacts c WHERE c.address_book_id = b.id
+                       ), '')
+                   ) AS ctag
             FROM carddav.address_books b
             WHERE b.id = ANY($1)
             "#,
