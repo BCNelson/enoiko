@@ -650,25 +650,9 @@ async fn put_file(
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    // ── Streaming ingest: body → CDC chunk store (no temp file) ──
-    let content_type = file.mime_type.clone();
-    let ingested = match crate::interfaces::upload_ingest::ingest_body_to_cas(
-        req.into_body(),
-        &state.app_state.core.blob_handler,
-        &file.name,
-        &content_type,
-        usize::MAX,
-    )
-    .await
-    {
-        Ok(ingested) => ingested,
-        Err(e) => {
-            tracing::error!("WOPI PutFile: ingest failed: {}", e.message);
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
-
-    // ── Atomic store: swap the file row onto the ingested blob ──
+    // Resolved before the ingest: once the blob is stored, only the upload
+    // service may bail out, because it is the one that releases it.
+    //
     // `drive_id` scopes the path-based lookups in
     // `update_file_streaming_with_perms` post-D0.
     //
@@ -723,6 +707,26 @@ async fn put_file(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+
+    // ── Streaming ingest: body → CDC chunk store (no temp file) ──
+    let content_type = file.mime_type.clone();
+    let ingested = match crate::interfaces::upload_ingest::ingest_body_to_cas(
+        req.into_body(),
+        &state.app_state.core.blob_handler,
+        &file.name,
+        &content_type,
+        state.app_state.core.config.storage.max_upload_size,
+    )
+    .await
+    {
+        Ok(ingested) => ingested,
+        Err(e) => {
+            tracing::error!("WOPI PutFile: ingest failed: {}", e.message);
+            return put_file_error_status(e.status_code).into_response();
+        }
+    };
+
+    // ── Atomic store: swap the file row onto the ingested blob ──
     let result = state
         .app_state
         .applications
@@ -742,7 +746,8 @@ async fn put_file(
         Ok(_file_dto) => StatusCode::OK.into_response(),
         Err(e) => {
             tracing::error!("WOPI PutFile failed: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            put_file_error_status(crate::interfaces::errors::AppError::from(e).status_code)
+                .into_response()
         }
     }
 }
@@ -1157,6 +1162,18 @@ async fn put_relative_file(
         host_edit_url: host_url,
     })
     .into_response()
+}
+
+/// PutFile only documents 413 for "will not store this much", so a full
+/// drive (507 on our other doors) is reported that way too. Everything else
+/// stays a 500, which editors treat as "keep the document and retry".
+fn put_file_error_status(status: StatusCode) -> StatusCode {
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::INSUFFICIENT_STORAGE => {
+            StatusCode::PAYLOAD_TOO_LARGE
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 /// POST /wopi/files/{file_id} — Dispatches lock & relative-file operations based on X-WOPI-Override header
@@ -1896,6 +1913,25 @@ async fn wopi_not_found() -> Response {
         .status(StatusCode::NOT_FOUND)
         .body(Body::empty())
         .unwrap()
+}
+
+#[cfg(test)]
+mod put_file_error_tests {
+    use super::*;
+    use crate::common::errors::DomainError;
+    use crate::interfaces::errors::AppError;
+
+    // A refused save used to be a blanket 500, so the editor kept retrying a
+    // document the server would never accept.
+    #[test]
+    fn quota_and_size_refusals_are_413_and_faults_stay_500() {
+        let quota = AppError::from(DomainError::quota_exceeded("full"));
+        let too_large = AppError::payload_too_large("too large");
+        let fault = AppError::from(DomainError::internal_error("Blob", "disk"));
+        assert_eq!(put_file_error_status(quota.status_code), 413);
+        assert_eq!(put_file_error_status(too_large.status_code), 413);
+        assert_eq!(put_file_error_status(fault.status_code), 500);
+    }
 }
 
 #[cfg(test)]
