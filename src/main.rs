@@ -829,6 +829,12 @@ async fn run(config: common::config::AppConfig) -> Result<(), Box<dyn std::error
     oxicloud::interfaces::middleware::policy::install_registry(
         oxicloud::interfaces::api::routes::app_policies(&app_state),
     );
+    // The registry is keyed by UNPREFIXED templates, but `.nest(&base_path,
+    // app)` below makes axum report a PREFIXED `MatchedPath`. Without this
+    // every operation resolves as undeclared under a sub-path deployment,
+    // compiles to `Policy::default()`, and a share visitor is refused —
+    // AtalayaLabs/OxiCloud#922 by a different mechanism.
+    oxicloud::interfaces::middleware::policy::install_base_path(&config.base_path);
 
     // Install the compiled policy declarations.
     //

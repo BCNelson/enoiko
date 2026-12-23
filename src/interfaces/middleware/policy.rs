@@ -80,6 +80,63 @@ fn registry() -> &'static PolicyRegistry {
     INSTALLED.get().unwrap_or(&FALLBACK)
 }
 
+/// The deployment prefix, so the gate can strip it before resolving an
+/// operation. Empty unless `OXICLOUD_BASE_PATH` is set.
+static BASE_PATH: std::sync::OnceLock<Box<str>> = std::sync::OnceLock::new();
+
+/// Install the deployment prefix, alongside [`install_registry`].
+///
+/// Separate from the registry because the registry is keyed by UNPREFIXED
+/// templates — that is the whole point of stripping here rather than
+/// rebasing every declaration at boot: a declaration is written against
+/// `/api/files/{id}` in `routes.rs`, and it must keep matching whatever
+/// prefix the deployment mounts it under.
+pub fn install_base_path(base_path: &str) {
+    if BASE_PATH.set(base_path.into()).is_err() {
+        tracing::warn!(
+            target: "oxicloud::authz",
+            "policy base path installed twice — the first one stands"
+        );
+    }
+}
+
+fn base_path() -> &'static str {
+    BASE_PATH.get().map(|b| &**b).unwrap_or("")
+}
+
+/// Strip the deployment prefix from a matched route TEMPLATE.
+///
+/// `main.rs` mounts the app with `.nest(&config.base_path, app)`, so under
+/// `OXICLOUD_BASE_PATH=/oxi` axum reports `MatchedPath` as
+/// `/oxi/api/files/{id}` while every declaration is written against
+/// `/api/files/{id}`. Without this the lookup MISSES, the operation compiles
+/// to `Policy::default()` — whose `principal` is `MinPrincipal::User` — and a
+/// share visitor is refused. Public links break under every sub-path
+/// deployment, and `dav_area` prefix-matches `/webdav/` so DAV misses too.
+///
+/// Upstream carried the same bug in the anonymous allowlist this gate
+/// replaced: AtalayaLabs/OxiCloud#922. The mechanism differs, the symptom
+/// does not.
+///
+/// `parse_base_path` guarantees the prefix is either empty or starts with
+/// `/` and has no trailing slash, so only the segment boundary needs
+/// checking here.
+fn strip_base<'a>(matched: &'a str, base: &str) -> &'a str {
+    if base.is_empty() {
+        return matched;
+    }
+    match matched.strip_prefix(base) {
+        // The prefix must end at a SEGMENT boundary. With base `/oxi`, the
+        // template `/oxicloud/...` is a different route, not a prefixed one,
+        // and stripping it would resolve a real operation to a wrong key.
+        Some(rest) if rest.starts_with('/') => rest,
+        // `.nest("/oxi", …)` also matches `/oxi` itself, leaving nothing —
+        // which is the root, not the empty string.
+        Some("") => "/",
+        _ => matched,
+    }
+}
+
 /// Which operation a request IS.
 ///
 /// Uses `MatchedPath` — the route TEMPLATE (`/api/files/{id}`), not the
@@ -88,7 +145,10 @@ fn registry() -> &'static PolicyRegistry {
 /// nothing to authorize.
 fn op_for(request: &Request) -> Option<Op> {
     let matched = request.extensions().get::<MatchedPath>()?;
-    op_from_parts(request.method().as_str(), matched.as_str())
+    op_from_parts(
+        request.method().as_str(),
+        strip_base(matched.as_str(), base_path()),
+    )
 }
 
 /// The resolution itself, free of axum so it can be tested directly —
@@ -358,6 +418,68 @@ pub async fn policy_gate_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #922: public share links 403 under `OXICLOUD_BASE_PATH`.
+    ///
+    /// `main.rs` mounts the app with `.nest(&config.base_path, app)`, so
+    /// axum reports `MatchedPath` WITH the prefix while every declaration is
+    /// written against the unprefixed template. The lookup missed, the
+    /// operation compiled to `Policy::default()` — `MinPrincipal::User` —
+    /// and a `CallerKind::Visitor` was refused: every sub-path deployment
+    /// lost public links.
+    ///
+    /// Upstream hit this in the anonymous allowlist this gate REPLACED
+    /// (AtalayaLabs/OxiCloud#922), so the fix could not be cherry-picked —
+    /// same symptom, different mechanism. These pin ours.
+    ///
+    /// Asserted as "resolves to the same `Op` as unprefixed" rather than
+    /// against a literal, because the claim is that the prefix makes NO
+    /// difference — which is the property that broke.
+    #[test]
+    fn a_prefixed_rest_template_resolves_as_unprefixed() {
+        let plain = op_from_parts("GET", "/api/files/{id}");
+        let nested = op_from_parts("GET", strip_base("/oxi/api/files/{id}", "/oxi"));
+        assert_eq!(
+            plain, nested,
+            "the deployment prefix must not change the Op"
+        );
+    }
+
+    /// `dav_area` prefix-matches `/webdav/`, so a prefixed DAV template fell
+    /// through to `Op::Rest` — a DAV request authorized by the REST table.
+    #[test]
+    fn a_prefixed_dav_template_still_resolves_as_dav() {
+        let plain = op_from_parts("PROPFIND", "/webdav/{*path}");
+        let nested = op_from_parts("PROPFIND", strip_base("/oxi/webdav/{*path}", "/oxi"));
+        assert_eq!(plain, nested);
+        assert!(matches!(nested, Some(Op::Dav(_, _))), "got {nested:?}");
+    }
+
+    /// The prefix must end at a SEGMENT boundary. With base `/oxi`, the
+    /// template `/oxicloud/api/...` is a different route — stripping by bare
+    /// prefix would resolve a real operation to a wrong key, which is a
+    /// worse bug than the one being fixed.
+    #[test]
+    fn a_prefix_only_strips_at_a_segment_boundary() {
+        assert_eq!(
+            strip_base("/oxicloud/api/files/{id}", "/oxi"),
+            "/oxicloud/api/files/{id}"
+        );
+    }
+
+    /// `.nest("/oxi", …)` also matches `/oxi` itself, leaving nothing. That
+    /// remainder is the ROOT, not the empty string — an empty `matched`
+    /// would resolve to an operation no declaration names.
+    #[test]
+    fn the_prefix_alone_is_the_root() {
+        assert_eq!(strip_base("/oxi", "/oxi"), "/");
+    }
+
+    /// The overwhelmingly common deployment: no prefix, nothing stripped.
+    #[test]
+    fn an_empty_base_leaves_the_template_alone() {
+        assert_eq!(strip_base("/api/files/{id}", ""), "/api/files/{id}");
+    }
 
     /// An unrecognised method must STILL produce an `Op`.
     ///
