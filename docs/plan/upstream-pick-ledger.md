@@ -167,12 +167,17 @@ already landed.
 patch against upstream's code; the ISSUE is the bug report, and when our code
 has diverged far enough that the patch cannot apply, the issue is the
 specification we write against. #939 is the worked case: its patch targets a
-table we deleted, and AtalayaLabs/OxiCloud#922 is what Enoiko#116 was built
+table we deleted, and AtalayaLabs/OxiCloud#922 is what Enoiko/enoiko#116 was built
 from.
 
 Links are fully qualified. A bare `#914` is how six of these rows used to carry
 the number — inside the `what` column, where it reads as OUR tracker. The same
 hazard `scripts/upstream_provenance.py --fix` rewrites in commit messages.
+
+**Write the number only once the PR exists.** A predicted number is taken by
+whatever is created next — another pull request, or an issue filed in between —
+and a row can end up citing a number that was never allocated at all. Until
+there is something to link, the cell holds the BRANCH name.
 
 Twelve of the thirty-four rows have one. The rest reference no issue upstream —
 not an omission here, and `—` says so rather than leaving the cell ambiguous.
@@ -189,7 +194,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#989](https://github.com/AtalayaLabs/oxicloud/pull/989) | — | swissiety | integrity | +2931 | `triage` | — | fix(webdav): honour If-Match / If-None-Match on DELETE in the webdav/nextcloud surface |
 | [#963](https://github.com/AtalayaLabs/oxicloud/pull/963) | — | colorcube | integrity | +819 | `merged` | [Enoiko#123](https://github.com/Enoiko/enoiko/pull/123) | fix(dav): honor If-Match / If-None-Match preconditions on PUT and DELETE (412) |
 | [#940](https://github.com/AtalayaLabs/oxicloud/pull/940) | [#920](https://github.com/AtalayaLabs/oxicloud/issues/920) | wesleyhawes | integrity | +146 | `merged` | [Enoiko#121](https://github.com/Enoiko/enoiko/pull/121) | fix(webdav): enforce If-Match atomically on PUT |
-| [#1016](https://github.com/AtalayaLabs/oxicloud/pull/1016) | [#915](https://github.com/AtalayaLabs/oxicloud/issues/915) | edengilbertus | dav | +831 | `merged` | [Enoiko#131](https://github.com/Enoiko/enoiko/pull/131) | fix(webdav): scope locks by drive_id and create empty resource on unmapped LOCK (#915) |
+| [#1016](https://github.com/AtalayaLabs/oxicloud/pull/1016) | [#915](https://github.com/AtalayaLabs/oxicloud/issues/915) | edengilbertus | dav | +831 | `merged` | `pick/1016-webdav-drive-scoped-locks` | fix(webdav): scope locks by drive_id and create empty resource on unmapped LOCK (#915) |
 | [#1011](https://github.com/AtalayaLabs/oxicloud/pull/1011) | — | Manoj7ar | dav | +206 | `merged` | [Enoiko#130](https://github.com/Enoiko/enoiko/pull/130) | fix(nextcloud): scope trashbin empty to the session's drive |
 | [#987](https://github.com/AtalayaLabs/oxicloud/pull/987) | — | swissiety | dav | +792 | `triage` | — | fix(dav): create MKCALENDAR/MKCOL collections at their Request-URI |
 | [#983](https://github.com/AtalayaLabs/oxicloud/pull/983) | — | swissiety | dav | +432 | `triage` | — | fix(webdav): keep delivering early responses to clients still sending the body |
@@ -233,13 +238,13 @@ is the authority.
    app)` prefix, so under `OXICLOUD_BASE_PATH` every operation looked
    undeclared, compiled to `Policy::default()`'s `MinPrincipal::User`, and
    refused share visitors. Same symptom, different mechanism, our own fix in
-   Enoiko#116 with the upstream issue (AtalayaLabs/OxiCloud#922) as the
+   Enoiko/enoiko#116 with the upstream issue (AtalayaLabs/OxiCloud#922) as the
    specification.
 
    **The TEST was taken, even though the patch was not.** wesleyhawes also
    wrote `tests/api/public_share_base_path.hurl`, which asserts behaviour at
    the wire rather than the mechanism behind it — so it transferred unchanged
-   and is committed with them as AUTHOR, in Enoiko#116. That split is worth
+   and is committed with them as AUTHOR, in Enoiko/enoiko#116. That split is worth
    repeating on any `reimplemented` row: a patch against code we rewrote is
    unusable, but a test written against the SYMPTOM usually still holds, and it
    is the half that proves our own fix.
@@ -253,7 +258,7 @@ is the authority.
    claim rests on and for which we have no differential test.
 4. **`ux` / `other`** — judge on merit, no urgency.
 5. **`feature`** — neither #791 nor #966 is a cherry-pick under any reading.
-   #966 was taken anyway, as five commits via Enoiko#92, because its conflicts
+   #966 was taken anyway, as five commits via Enoiko/enoiko#92, because its conflicts
    were tractable.
 
    **#791 is `declined` as a pick, and that is not a judgement on the

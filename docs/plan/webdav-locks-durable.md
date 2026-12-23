@@ -196,7 +196,7 @@ Open, and a policy decision rather than a mechanism:
   no job has run.
 * **Updating a parent row from the writing transaction** — unrelated to locks,
   but the reason this plan exists in this shape: that approach deadlocks two
-  concurrent writers, which is recorded in Enoiko#129.
+  concurrent writers, which is recorded in Enoiko/enoiko#129.
 
 ## Acceptance
 
