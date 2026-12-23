@@ -95,6 +95,74 @@ jobs:
             echo "present=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Credit every commit author in the range
+        id: credits
+        # Auto-generated notes credit the PULL REQUEST author, so a cherry-pick
+        # from upstream reads as the maintainer's work: the pick commit keeps
+        # the contributor as AUTHOR, but whoever opened the PR is who the notes
+        # name. v0.11.0 handled that with a hand-written list, which does not
+        # survive 27 queued picks — the first forgotten name is the one that
+        # matters most.
+        #
+        # So the list is DERIVED from the range's commit authors. Deliberately
+        # authors only, not `Co-authored-by:` trailers: those carry tooling
+        # co-authors that do not belong in public credits.
+        #
+        # Two exclusions, both from real rows in this repo's history:
+        #   * `*[bot]` — dependabot is not a contributor to thank;
+        #   * `root` — six commits on main carry `root@<host>` from a
+        #     contributor's unconfigured git, and "root" is not a name. The fix
+        #     is theirs to make (add the address to their account); until then
+        #     crediting it would be worse than omitting it.
+        #
+        # A GitHub noreply address embeds the handle (`123+login@users.
+        # noreply.github.com`), which is what makes an @mention possible at all;
+        # anything else falls back to the commit's author name.
+        env:
+          BASE: ${{ steps.notes.outputs.base }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.ref_name }}"
+          if [ -z "$BASE" ]; then
+            echo "no previous tag — no range to derive credits from"
+          else
+            names=$(git log --format='%an|%ae' "${BASE}..${tag}" \
+              | sort -u \
+              | while IFS='|' read -r name email; do
+                  # Leading '(' on every pattern: inside `$( … )` the ')'
+                  # that closes a case PATTERN is otherwise taken as the one
+                  # that closes the substitution, and the script dies with
+                  # `syntax error near unexpected token ';;'`.
+                  case "$name" in (*'[bot]' | root) continue ;; esac
+                  case "$email" in
+                    (*@users.noreply.github.com)
+                      handle="${email%%@*}"
+                      printf '@%s\n' "${handle#*+}" ;;
+                    (*) printf '%s\n' "$name" ;;
+                  esac
+                done \
+              | sort -uf \
+              | paste -sd',' - \
+              | sed 's/,/, /g')
+            if [ -n "$names" ]; then
+              echo "crediting: $names"
+              {
+                printf '\n### Thanks\n\n'
+                printf 'Work in this release came from: %s.\n' "$names"
+              } >> intro.md
+            else
+              echo "range ${BASE}..${tag} yielded no creditable authors"
+            fi
+          fi
+          # Supersedes the intro step's own `present`: credits can make an
+          # otherwise-empty intro worth publishing, and a later step cannot
+          # rewrite an earlier step's output.
+          if [ -s intro.md ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -105,7 +173,7 @@ jobs:
           # Prepended ABOVE "What's Changed" — the action documents `body` as
           # pre-pended when `generate_release_notes` is on. Omitted entirely
           # when there is no intro, so no empty block is published.
-          body_path: ${{ steps.intro.outputs.present == 'true' && 'intro.md' || '' }}
+          body_path: ${{ steps.credits.outputs.present == 'true' && 'intro.md' || '' }}
           # A PRERELEASE must not become the repository's headline release.
           #
           # `make_latest: true` was hardcoded, and no `prerelease` key was
