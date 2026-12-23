@@ -183,7 +183,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#987](https://github.com/AtalayaLabs/oxicloud/pull/987) | — | swissiety | dav | +792 | `triage` | — | fix(dav): create MKCALENDAR/MKCOL collections at their Request-URI |
 | [#983](https://github.com/AtalayaLabs/oxicloud/pull/983) | — | swissiety | dav | +432 | `triage` | — | fix(webdav): keep delivering early responses to clients still sending the body |
 | [#962](https://github.com/AtalayaLabs/oxicloud/pull/962) | — | colorcube | dav | +351 | `triage` | — | feat(dav): serve a content-derived getctag on calendars and address books |
-| [#961](https://github.com/AtalayaLabs/oxicloud/pull/961) | — | colorcube | dav | +116 | `triage` | — | fix(caldav): serve calendar-color in the Apple iCal namespace |
+| [#961](https://github.com/AtalayaLabs/oxicloud/pull/961) | — | colorcube | dav | +116 | `merged` | [Enoiko#124](https://github.com/Enoiko/enoiko/pull/124) | fix(caldav): serve calendar-color in the Apple iCal namespace |
 | [#960](https://github.com/AtalayaLabs/oxicloud/pull/960) | — | colorcube | dav | +204 | `triage` | — | fix(carddav): serve stored vCard verbatim so client data survives a round-trip |
 | [#992](https://github.com/AtalayaLabs/oxicloud/pull/992) | — | mvanhorn | ux | +188 | `triage` | — | fix(frontend): stop GroupVignette showing "0 members" and calling admin-only endpoint for non-admins |
 | [#986](https://github.com/AtalayaLabs/oxicloud/pull/986) | — | swissiety | ux | +150 | `triage` | — | ux(auth): prefill login identifier |
