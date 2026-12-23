@@ -18,16 +18,15 @@ impl CalendarPgRepository {
         Self { pool }
     }
 
-    /// The collection's maintained CalendarServer `getctag`.
+    /// Content-derived CalendarServer `getctag` per calendar.
     ///
-    /// Read, not computed: `20261223120000_ctag_maintained_by_trigger.sql`
-    /// keeps the column current from the member tables with the SAME md5
-    /// expression this function used to run per PROPFIND, so the value is
-    /// unchanged and the read is now O(1) in the collection's size.
-    ///
-    /// Still content-derived, which is the point: the stored tag can be
-    /// recomputed and compared, so a consistency check can prove it matches
-    /// the data rather than trusting it.
+    /// Hashes the calendar's own `updated_at`/`color` plus every
+    /// event's `(id, etag, updated_at)` and every todo's
+    /// `(id, updated_at, md5(ical_data))`. Any create, update or delete
+    /// of an object therefore changes the value, without needing a
+    /// maintained counter or a schema change. Lets clients such as
+    /// DAVx5 skip unchanged calendars instead of re-listing every
+    /// object's ETag on each sync.
     pub async fn content_ctags(
         &self,
         calendar_ids: &[Uuid],
@@ -37,7 +36,22 @@ impl CalendarPgRepository {
         }
         let rows = sqlx::query(
             r#"
-            SELECT c.id, c.ctag AS ctag
+            SELECT c.id,
+                   md5(
+                       c.updated_at::text || '|' || coalesce(c.color, '') || '|' ||
+                       coalesce((
+                           SELECT count(*)::text || ':' || coalesce(string_agg(
+                               e.id::text || '/' || coalesce(e.etag, '') || '/' || e.updated_at::text,
+                               ',' ORDER BY e.id), '')
+                           FROM caldav.calendar_events e WHERE e.calendar_id = c.id
+                       ), '') || '|' ||
+                       coalesce((
+                           SELECT count(*)::text || ':' || coalesce(string_agg(
+                               t.id::text || '/' || t.updated_at::text || '/' || md5(coalesce(t.ical_data, '')),
+                               ',' ORDER BY t.id), '')
+                           FROM caldav.calendar_todos t WHERE t.calendar_id = c.id
+                       ), '')
+                   ) AS ctag
             FROM caldav.calendars c
             WHERE c.id = ANY($1)
             "#,
@@ -45,9 +59,7 @@ impl CalendarPgRepository {
         .bind(calendar_ids)
         .fetch_all(&*self.pool)
         .await
-        .map_err(|e| {
-            DomainError::database_error(format!("Failed to compute calendar ctags: {}", e))
-        })?;
+        .map_err(|e| DomainError::database_error(format!("Failed to compute calendar ctags: {}", e)))?;
 
         Ok(rows
             .into_iter()
@@ -411,165 +423,5 @@ impl CalendarRepository for CalendarPgRepository {
         }
 
         Ok(properties)
-    }
-}
-
-#[cfg(feature = "integration_tests")]
-// Same as every other `integration_tests` module in this repo: with the feature
-// on, CI's `cargo test --tests` builds the lib as a plain DEPENDENCY of the
-// `tests/` binaries, so these `#[tokio::test]` functions are never collected
-// and the helpers look unused. `-D warnings` turns that into a failed build.
-#[allow(dead_code)]
-mod ctag_integration_tests {
-    //! The half the Hurl scenario cannot test.
-    //!
-    //! `tests/api/dav_ctag_maintained.hurl` walks the doors — CalDAV PUT,
-    //! DELETE, REST — and proves the tag MOVES. It cannot prove the trigger
-    //! computes the RIGHT value, because that needs SQL.
-    //!
-    //! This asserts the property that justified a hash over a bumped
-    //! timestamp: the stored tag is reproducible. The derived expression below
-    //! is the one the picked commits ran per PROPFIND, and
-    //! `20261223120000_ctag_maintained_by_trigger.sql` relocates it to write
-    //! time — so the two must agree for the same data, and a consistency job
-    //! could make the same comparison.
-    //!
-    //! Fixtures are scoped PER TEST — own calendar id, own cleanup — because
-    //! these modules run concurrently against one Postgres (AGENTS.md § DB
-    //! integration tests share one database). Nothing here reads a value
-    //! derived from rows it does not own.
-    // Imported inside the test rather than at module scope: `#[tokio::test]`
-    // expands to `#[test]`, which a non-test lib build strips, leaving
-    // module-level imports with no user — and `-D warnings` makes an unused
-    // import a failed build. The sibling modules get away with module scope
-    // because their fixture HELPERS are plain `fn`s that keep using them.
-
-    /// The expression the picked commits computed per PROPFIND, kept here as
-    /// the independent witness. If the migration's copy and this one ever
-    /// disagree, that disagreement is the point of the test.
-    const DERIVED: &str = r#"
-        SELECT
-                   md5(
-                   c.updated_at::text || '|' || coalesce(c.color, '') || '|' ||
-                   coalesce((
-                   SELECT count(*)::text || ':' || coalesce(string_agg(
-                   e.id::text || '/' || coalesce(e.etag, '') || '/' || e.updated_at::text,
-                   ',' ORDER BY e.id), '')
-                   FROM caldav.calendar_events e WHERE e.calendar_id = c.id
-                   ), '') || '|' ||
-                   coalesce((
-                   SELECT count(*)::text || ':' || coalesce(string_agg(
-                   t.id::text || '/' || t.updated_at::text || '/' || md5(coalesce(t.ical_data, '')),
-                   ',' ORDER BY t.id), '')
-                   FROM caldav.calendar_todos t WHERE t.calendar_id = c.id
-                   ), '')
-                   )
-            AS ctag
-        FROM caldav.calendars c
-        WHERE c.id = $1
-    "#;
-
-    #[tokio::test]
-    async fn ctag_matches_the_derived_expression() {
-        use crate::integration_test_support::test_db_url;
-        use sqlx::Row;
-        use sqlx::postgres::PgPoolOptions;
-        use uuid::Uuid;
-
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&test_db_url())
-            .await
-            .expect("test database on 5433");
-
-        let owner = Uuid::new_v4();
-        let cal = Uuid::new_v4();
-        sqlx::query(
-            "INSERT INTO auth.users (id, username, email, password_hash, role) \
-             VALUES ($1, $2, $3, 'x', 'user')",
-        )
-        .bind(owner)
-        .bind(format!("ctag-{owner}"))
-        .bind(format!("ctag-{owner}@example.invalid"))
-        .execute(&pool)
-        .await
-        .expect("seed user");
-
-        sqlx::query("INSERT INTO caldav.calendars (id, name, owner_id) VALUES ($1, $2, $3)")
-            .bind(cal)
-            .bind("ctag-differential")
-            .bind(owner)
-            .execute(&pool)
-            .await
-            .expect("seed calendar");
-
-        // After each mutation the stored tag must equal the derived one. The
-        // empty collection is checked too: a trigger that only fires on
-        // members would leave the schema default '0' here.
-        for step in ["empty", "one event", "two events", "one deleted"] {
-            match step {
-                "one event" | "two events" => {
-                    sqlx::query(
-                        "INSERT INTO caldav.calendar_events \
-                         (id, calendar_id, ical_uid, summary, start_time, end_time, ical_data) \
-                         VALUES ($1, $2, $3, 'probe', NOW(), NOW(), 'BEGIN:VEVENT\nEND:VEVENT')",
-                    )
-                    .bind(Uuid::new_v4())
-                    .bind(cal)
-                    .bind(Uuid::new_v4().to_string())
-                    .execute(&pool)
-                    .await
-                    .expect("insert event");
-                }
-                "one deleted" => {
-                    sqlx::query(
-                        "DELETE FROM caldav.calendar_events WHERE id = \
-                         (SELECT id FROM caldav.calendar_events WHERE calendar_id = $1 LIMIT 1)",
-                    )
-                    .bind(cal)
-                    .execute(&pool)
-                    .await
-                    .expect("delete event");
-                }
-                _ => {}
-            }
-
-            let stored: String = sqlx::query("SELECT ctag FROM caldav.calendars WHERE id = $1")
-                .bind(cal)
-                .fetch_one(&pool)
-                .await
-                .expect("read stored ctag")
-                .get("ctag");
-
-            let derived: String = sqlx::query(DERIVED)
-                .bind(cal)
-                .fetch_one(&pool)
-                .await
-                .expect("compute derived ctag")
-                .get("ctag");
-
-            assert_eq!(
-                stored, derived,
-                "stored ctag diverged from the derived expression after {step} — \
-                 the trigger fired with a different definition, or did not fire"
-            );
-            assert_ne!(stored, "0", "still the schema default after {step}");
-        }
-
-        sqlx::query("DELETE FROM caldav.calendar_events WHERE calendar_id = $1")
-            .bind(cal)
-            .execute(&pool)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM caldav.calendars WHERE id = $1")
-            .bind(cal)
-            .execute(&pool)
-            .await
-            .ok();
-        sqlx::query("DELETE FROM auth.users WHERE id = $1")
-            .bind(owner)
-            .execute(&pool)
-            .await
-            .ok();
     }
 }
