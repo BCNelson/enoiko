@@ -509,22 +509,31 @@ jobs:
   migration-ordering:
     name: Migration ordering (new migrations postdate target branch)
     needs: changes
-    # `github.base_ref` is only populated on `pull_request` events —
-    # on `push` triggers it collapses to an empty string, which makes
-    # every `origin/${BASE_REF}` ref resolve to literal `origin/` and
-    # the job fails with `fatal: Not a valid object name origin/`.
-    # The ordering check is a PR-diff check by construction (compare
-    # a proposed migration against the TARGET branch's tip), so
-    # scoping it to pull_request events is both correct and cheaper —
-    # push-only events don't need the double-fire either.
-    # PR-ONLY, deliberately — do NOT add `merge_group` here.
+    # ALSO on `merge_group`, which an earlier attempt tried and reverted.
     #
-    # This job compares against the BASE branch, and a merge group has
-    # no PR base: `github.base_ref` is empty on `merge_group`. Forcing it
-    # to run there made it fail for want of a base, not for a real defect
-    # — `just check-migrations` and the OpenAPI diff are both green
-    # locally on the same tree.
-    if: github.event_name == 'pull_request' && needs.changes.outputs.migrations == 'true'
+    # It belongs there: "new migrations postdate target branch" is an assertion
+    # about the COMBINED tree. Two PRs each adding a migration pass alone, and
+    # only their merge carries the later head — so a pull_request run, whose
+    # base may be older than the queue's, cannot see the conflict by
+    # construction. OxiCloud hit exactly this while merging, and 55fe26e7 fixed
+    # one by hand in this repo.
+    #
+    # WHY IT FAILED BEFORE, and what changed: the job consumes `BASE_REF` as
+    # `origin/${BASE_REF}`, and `github.base_ref` is empty on anything but a
+    # pull_request, so every ref collapsed to the literal `origin/` and git
+    # reported `fatal: Not a valid object name origin/`. That was a missing
+    # base, not a real defect. A merge group DOES name its base — as
+    # `github.event.merge_group.base_ref` — but in FULL form
+    # (`refs/heads/main`) where a pull_request gives the short `main`, so the
+    # steps below normalise it. Do not reinstate the PR-only gate without also
+    # removing that fallback.
+    #
+    # `changes` is meaningful on a queue ref too: `dorny/paths-filter` defaults
+    # its base to the repository's default branch, and the ref is main plus the
+    # queued PRs, so the diff is exactly their changes.
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+      && needs.changes.outputs.migrations == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout PR branch with full history
@@ -532,14 +541,25 @@ jobs:
         with:
           fetch-depth: 0
       - name: Fetch target branch
-        run: git fetch --quiet origin "$BASE_REF"
+        run: git fetch --quiet origin "${BASE_REF#refs/heads/}"
         env:
-          BASE_REF: ${{ github.base_ref }}
+          BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
       - name: Verify ordering
         env:
-          BASE_REF: ${{ github.base_ref }}
+          BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref }}
         run: |
           set -euo pipefail
+          # A pull_request gives `main`; a merge group gives `refs/heads/main`.
+          BASE_REF="${BASE_REF#refs/heads/}"
+          # Name the old failure instead of letting git report
+          # `fatal: Not a valid object name origin/` — an empty base is the
+          # one way this job breaks, and it broke that way once already.
+          if [[ -z "$BASE_REF" ]]; then
+            echo "::error::No base ref for event '${GITHUB_EVENT_NAME}'." \
+                 "Expected github.base_ref (pull_request) or" \
+                 "github.event.merge_group.base_ref (merge_group)."
+            exit 1
+          fi
           base_max=$(git ls-tree -r "origin/${BASE_REF}" --name-only -- migrations/ \
             | grep -oE 'migrations/[0-9]{14}_' \
             | sed 's|migrations/||; s|_$||' \
@@ -1151,7 +1171,14 @@ jobs:
     # to run there made it fail for want of a base, not for a real defect
     # — `just check-migrations` and the OpenAPI diff are both green
     # locally on the same tree.
-    if: (github.event_name == 'pull_request' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true')) || (github.ref == 'refs/heads/main' && needs.changes.outputs.backend == 'true')
+    # The `merge_group` arm exists for upgrade-test and backup-test, which
+    # consume this job's artefact. A job whose dependency was SKIPPED does not
+    # run, so gating those two on the queue without gating this one leaves them
+    # skipped and the aggregate green — the failure mode this change is fixing.
+    if: >-
+      ((github.event_name == 'pull_request' || github.event_name == 'merge_group')
+       && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true'))
+      || (github.ref == 'refs/heads/main' && needs.changes.outputs.backend == 'true')
     steps:
       # `cargo build --profile ci --features plugins` is the heaviest
       # link step in the workflow — release-profile linking emits
@@ -1408,7 +1435,11 @@ jobs:
   backup-test:
     name: Backup & restore chain
     needs: [changes, build]
-    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' }}
+    # Replays migrations against a restored dump, so a migration-head conflict
+    # between two queued PRs surfaces here and nowhere else.
+    if: >-
+      ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+          && needs.changes.outputs.backend == 'true' }}
     timeout-minutes: 30
     runs-on: ubuntu-22.04
     steps:
@@ -1483,7 +1514,11 @@ jobs:
   upgrade-test:
     name: Upgrade safety
     needs: [changes, build]
-    if: ${{ github.event_name == 'pull_request' && needs.changes.outputs.backend == 'true' }}
+    # Replays migrations against a restored dump, so a migration-head conflict
+    # between two queued PRs surfaces here and nowhere else.
+    if: >-
+      ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+          && needs.changes.outputs.backend == 'true' }}
     timeout-minutes: 45
     runs-on: ubuntu-latest
     steps:
