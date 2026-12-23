@@ -532,7 +532,6 @@ log "Running Hurl tests..."
 # `( )` too, and an unquoted empty command substitution contributes no word.
 HURL_FILES=( \
   "$API_DIR/setup.hurl" \
-  "$API_DIR/public_share_base_path.hurl" \
   "$API_DIR/auth_login.hurl" \
   "$API_DIR/sso_preprovision.hurl" \
   "$API_DIR/opaque_substrate.hurl" \
@@ -804,6 +803,15 @@ HURL_FILES=( \
   `# the file header), and that WILL need to be last.` \
   "$API_DIR/backend_consistency_azure.hurl"
 )
+
+# Only in the PREFIXED run. Unconditionally in the list it would also execute in
+# the ordinary batch against a root-mounted server, where every request still
+# succeeds and nothing about a base path is exercised — a pass that looks like
+# coverage and is not. `scenario_names` scrapes this reference either way, so
+# `--list` still advertises it and the drift guard stays satisfied.
+if (( BASE_PATH_SCENARIO )); then
+  HURL_FILES+=("$API_DIR/public_share_base_path.hurl")
+fi
 
 # The shell-driven scenarios, in the order they must run. Listed here purely so
 # `--list` can show them and selectors can pick them; each is still invoked at
