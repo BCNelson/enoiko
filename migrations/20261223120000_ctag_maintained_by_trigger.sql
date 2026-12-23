@@ -30,8 +30,20 @@
 --     once per statement rather than once per object;
 --   * `IS DISTINCT FROM`, so a recompute that yields the same value writes
 --     nothing and does not wake replicas;
---   * `ORDER BY id … FOR UPDATE`, so concurrent bumps over overlapping
---     collections cannot deadlock.
+--
+-- NOT copied from it: its `ORDER BY id … FOR UPDATE`. That exists because a
+-- tree bump locks a whole ANCESTOR CHAIN, and ordering stops two overlapping
+-- chains deadlocking. Here each statement touches exactly the collections it
+-- names, one row each, so there is no chain to order — and taking FOR UPDATE
+-- actively CAUSES the deadlock it was meant to prevent: inserting a member
+-- takes `FOR KEY SHARE` on the referenced collection row for the foreign key,
+-- so two concurrent writers each hold a shared lock and each try to upgrade to
+-- exclusive. `test_contact_sync_concurrent_writers_delta_contains_both` found
+-- this as a 500/DatabaseError on the second writer.
+--
+-- A plain UPDATE of a non-key column takes `FOR NO KEY UPDATE`, which does not
+-- conflict with the foreign key's share locks, so concurrent writers serialise
+-- instead of deadlocking.
 
 -- ── Calendars ────────────────────────────────────────────────────────────────
 
@@ -40,13 +52,6 @@ RETURNS void
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    WITH victims AS (
-        SELECT c.id
-          FROM caldav.calendars c
-         WHERE c.id = ANY(target_ids)
-         ORDER BY c.id
-           FOR UPDATE
-    )
     UPDATE caldav.calendars c
        SET ctag =
            md5(
@@ -64,8 +69,7 @@ BEGIN
            FROM caldav.calendar_todos t WHERE t.calendar_id = c.id
            ), '')
            )
-      FROM victims v
-     WHERE c.id = v.id
+     WHERE c.id = ANY(target_ids)
        AND c.ctag IS DISTINCT FROM
            md5(
            c.updated_at::text || '|' || coalesce(c.color, '') || '|' ||
@@ -118,13 +122,6 @@ RETURNS void
 LANGUAGE plpgsql
 AS $$
 BEGIN
-    WITH victims AS (
-        SELECT b.id
-          FROM carddav.address_books b
-         WHERE b.id = ANY(target_ids)
-         ORDER BY b.id
-           FOR UPDATE
-    )
     UPDATE carddav.address_books b
        SET ctag =
            md5(
@@ -136,8 +133,7 @@ BEGIN
            FROM carddav.contacts c WHERE c.address_book_id = b.id
            ), '')
            )
-      FROM victims v
-     WHERE b.id = v.id
+     WHERE b.id = ANY(target_ids)
        AND b.ctag IS DISTINCT FROM
            md5(
            b.updated_at::text || '|' || coalesce(b.color, '') || '|' ||

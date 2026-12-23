@@ -1019,7 +1019,19 @@ mod integration_tests {
 
         let report = report.expect("restore must succeed");
         assert_eq!(report.target_database, target);
-        assert_eq!(report.bundle_head, "20261222120000");
+        // DERIVED, not pinned. A literal here has to be hand-updated by every
+        // migration, and was — `55fe26e7` bumped it to 20261222120000 this
+        // morning and `20261223120000_ctag_maintained_by_trigger.sql` broke it
+        // again the same day. The embedded migrator already knows the head, and
+        // `integration_test_support.rs` already iterates it, so the assertion
+        // can ask instead of being told.
+        let expected_head = sqlx::migrate!()
+            .iter()
+            .last()
+            .expect("migrations are embedded")
+            .version
+            .to_string();
+        assert_eq!(report.bundle_head, expected_head);
     }
 
     /// Pre-flight refuses before creating anything. The database must not
