@@ -121,7 +121,7 @@ fn base_path() -> &'static str {
 /// `parse_base_path` guarantees the prefix is either empty or starts with
 /// `/` and has no trailing slash, so only the segment boundary needs
 /// checking here.
-fn strip_base<'a>(matched: &'a str, base: &str) -> &'a str {
+pub(crate) fn strip_base<'a>(matched: &'a str, base: &str) -> &'a str {
     if base.is_empty() {
         return matched;
     }
@@ -143,11 +143,11 @@ fn strip_base<'a>(matched: &'a str, base: &str) -> &'a str {
 /// resolved path — so a declaration written against the template matches.
 /// Without a `MatchedPath` the request reached no route, and there is
 /// nothing to authorize.
-fn op_for(request: &Request) -> Option<Op> {
+fn op_for(request: &Request, base_path: &str) -> Option<Op> {
     let matched = request.extensions().get::<MatchedPath>()?;
     op_from_parts(
         request.method().as_str(),
-        strip_base(matched.as_str(), base_path()),
+        strip_base(matched.as_str(), base_path),
     )
 }
 
@@ -316,13 +316,24 @@ pub async fn policy_gate_layer(
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(op) = op_for(&request) else {
+    gate(registry(), base_path(), request, next).await
+}
+
+/// [`policy_gate_layer`] with its two inputs explicit, so a test can drive
+/// it with the real declarations without installing them process-wide.
+pub(crate) async fn gate(
+    registry: &PolicyRegistry,
+    base_path: &str,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(op) = op_for(&request, base_path) else {
         // No matched route: nothing to authorize, and the router will
         // answer 404 on its own.
         return next.run(request).await;
     };
 
-    let policy = match registry().compile_one(op) {
+    let policy = match registry.compile_one(op) {
         Ok(p) => p,
         Err(e) => {
             // A declaration that cannot compile is a BOOT error, caught
@@ -849,20 +860,7 @@ mod tests {
                 .route_layer(axum::middleware::from_fn(
                     move |request: Request, next: Next| {
                         let registry = Arc::clone(&local);
-                        async move {
-                            let Some(op) = op_for(&request) else {
-                                return next.run(request).await;
-                            };
-                            let policy = registry.compile_one(op).expect("compiles");
-                            let kind = request
-                                .extensions()
-                                .get::<Arc<CurrentCaller>>()
-                                .map(|c| c.kind);
-                            match evaluate(&policy, kind, None) {
-                                Ok(()) => next.run(request).await,
-                                Err(d) => deny(d),
-                            }
-                        }
+                        async move { gate(&registry, "", request, next).await }
                     },
                 ));
         let api: Router<()> = Router::new().nest("/admin", admin);
@@ -892,18 +890,7 @@ mod tests {
     /// The gate's logic without the `State` it never reads, so a test can
     /// compose it without building an `AppState`.
     async fn gate_without_state(request: Request, next: Next) -> Response {
-        let Some(op) = op_for(&request) else {
-            return next.run(request).await;
-        };
-        let policy = registry().compile_one(op).expect("declarations compile");
-        let kind = request
-            .extensions()
-            .get::<Arc<CurrentCaller>>()
-            .map(|c| c.kind);
-        match evaluate(&policy, kind, None) {
-            Ok(()) => next.run(request).await,
-            Err(d) => deny(d),
-        }
+        gate(registry(), "", request, next).await
     }
 }
 
