@@ -146,7 +146,7 @@ already landed.
 | [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | Pldnwlf | authz | +231 | `triage` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
 | [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | Pldnwlf | authz | +156 | `triage` | — | fix(groups): include Internal group in caller_group_ids |
 | [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | p-w | authz | +11 | `triage` | — | Enforce read authorization on collaboration awareness frames |
-| [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | wesleyhawes | authz | +177 | `triage` | — | fix: honor base path in public share allowlist |
+| [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | wesleyhawes | authz | +177 | `reimplemented` | `4fa06806` | fix: honor base path in public share allowlist |
 | [#937](https://github.com/AtalayaLabs/oxicloud/pull/937) | EdouardVanbelle | authz | — | `merged` | `fd7dcae0` | fix(favorites, recent): cleanup rows on grant loss |
 | [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | Pldnwlf | authz | +82 | `merged` | `46b2b770` | fix(ocs): honour expose_system_users in sharee search (#914) |
 | [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | Pldnwlf | integrity | +106 | `triage` | — | fix(storage): never treat a blob read error as absent (#918) |
@@ -188,8 +188,21 @@ is the authority.
 ### Reading order
 
 1. **`authz`** — permission holes in code we ship. #948 is eleven lines
-   ("enforce read authorization on collaboration awareness") and #939 is
-   "honor base path in public share allowlist".
+   ("enforce read authorization on collaboration awareness"). #939 is
+   `reimplemented` and is the worked example of why this column exists: it
+   patches `ANONYMOUS_ALLOWLIST`, which scope-gates PR 1 DELETED here in
+   favour of `Condition::visitor_allowed()` declared at each route. The patch
+   could not apply — but the BUG was ours too, in the replacement: the gate
+   resolves an operation by `MatchedPath`, which carries the `.nest(base_path,
+   app)` prefix, so under `OXICLOUD_BASE_PATH` every operation looked
+   undeclared, compiled to `Policy::default()`'s `MinPrincipal::User`, and
+   refused share visitors. Same symptom, different mechanism, our own fix in
+   `4fa06806` with the upstream issue (AtalayaLabs/OxiCloud#922) as the
+   specification.
+
+   The lesson for the rows below it: a divergence LOUD enough to break the
+   cherry-pick is the lucky case. The dangerous one is a patch that applies
+   cleanly to code we rewrote.
 2. **`integrity`** — #1012 implements VISION.md's "a read failure is never proof
    that data is absent" verbatim; the `If-Match` rows are lost-update defences.
 3. **`dav`** — correctness against real clients, which our NextCloud-compat
