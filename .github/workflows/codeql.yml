@@ -38,8 +38,11 @@ name: CodeQL
 # required status check.
 
 on:
+  # EVERY pull request — see the same change in `ci.yml`. A base-branch filter
+  # exempted stacked PRs silently: no event matched, so nothing ran and nothing
+  # reported. CodeQL is a security scan, and a stacked PR is exactly the kind
+  # that should not slip past one.
   pull_request:
-    branches: [main, dev]
   # On `main` too: CodeQL needs results on the default branch to establish
   # the baseline that makes a PR's findings read as "new" rather than
   # "pre-existing". Without it every PR re-reports the whole backlog.

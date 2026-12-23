@@ -5,8 +5,10 @@ name: Load Smoke
 # NO regression gate — that's the nightly workflow's job.
 
 on:
+  # EVERY pull request — see the same change in `ci.yml`. The `paths:` filter
+  # below is the one that keeps this cheap; the base-branch filter only
+  # exempted stacked PRs, silently.
   pull_request:
-    branches: [ main, dev ]
     paths:
       - 'tests/load/**'
       - 'src/**'

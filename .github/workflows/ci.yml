@@ -32,8 +32,19 @@ on:
         - dev
         - "feat/**"
         - "fix/**"
+  # EVERY pull request, whatever it targets.
+  #
+  # This used to be `branches: [ "main", "dev" ]`, which silently exempted
+  # stacked PRs: #119 was based on another feature branch, so no
+  # `pull_request` event matched and NOTHING ran — no checks, no required
+  # contexts, nothing to report. A PR that can merge without ever being tested
+  # is a hole in the gate rather than a saving, and it is invisible until
+  # someone notices the empty checks list.
+  #
+  # The cost is bounded by the `changes` job: a docs-only PR into any branch
+  # still skips the heavy suites, so what this adds is lint and unit tests on
+  # the stacks we actually open, which is a handful per release.
   pull_request:
-    branches: [ "main", "dev" ]
 
 env:
   CARGO_TERM_COLOR: always

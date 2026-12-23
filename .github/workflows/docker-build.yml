@@ -23,8 +23,11 @@ on:
   # NOTE: for this to be a gate rather than advice, `Build and Test Docker
   # Image` must be a required status check. It has no path filter, so it
   # reports on every PR and is safe to require.
+  # EVERY pull request — see the same change in `ci.yml`. A base-branch filter
+  # exempted stacked PRs from this gate entirely, and this job is the only
+  # thing that proves the Dockerfile, the entrypoint and
+  # `verify-docker-image.sh` still work.
   pull_request:
-    branches: [ "main", "dev" ]
 
 #concurrency:
 #  group: rust-build-${{ github.ref }}
