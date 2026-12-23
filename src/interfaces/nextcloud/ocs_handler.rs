@@ -418,6 +418,10 @@ pub async fn handle_sharees_search(
     let usernames = auth_service
         .search_sharee_usernames(
             user.id,
+            // Already on the request — `AuthUser` derefs to `CurrentCaller`,
+            // whose `kind` the auth middleware resolved from the live flags.
+            // No second `get_user_flags` per keystroke.
+            user.kind,
             &search,
             26,
             state.core.config.features.expose_system_users,

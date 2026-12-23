@@ -14,7 +14,7 @@ use crate::common::errors::{DomainError, ErrorKind};
 use crate::domain::entities::admitted_caller::AdmittedCaller;
 use crate::domain::entities::magic_link_token::{MagicLinkResourceKind, MagicLinkStatus};
 use crate::domain::entities::session::Session;
-use crate::domain::entities::user::{User, UserFlags, UserRole};
+use crate::domain::entities::user::{CallerKind, User, UserFlags, UserRole};
 use crate::domain::repositories::magic_link_token_repository::MagicLinkTokenRepository;
 use crate::infrastructure::repositories::pg::SessionPgRepository;
 use crate::infrastructure::repositories::pg::UserPgRepository;
@@ -177,9 +177,23 @@ fn should_auto_redirect_to_oidc(
 }
 
 /// Scope rule for directory-wide user search (OCS sharees): only when the
-/// operator exposes system users, and never for external callers.
-fn sharee_directory_visible(expose_system_users: bool, caller_is_external: bool) -> bool {
-    expose_system_users && !caller_is_external
+/// operator exposes system users, and only for internal callers.
+///
+/// Keyed on [`CallerKind`] rather than a `caller_is_external` bool, which is
+/// what the upstream patch carried. Both reasons are already settled in
+/// `interfaces/middleware/user.rs`, which replaced exactly this pair:
+///
+///  * a bool has to be FETCHED, and the only source here was a
+///    `get_user_flags` round-trip — on a path that fires once per keystroke
+///    of the sharing autocomplete. That is the same second lookup per request
+///    that `LiveRole::Active(CallerKind)` exists to avoid, and the comment
+///    above `search_sharee_usernames` already drops the wide `search_users`
+///    row for the same reason.
+///  * a share visitor has NO `auth.users` row, so neither "internal" nor
+///    "external" is true of them and the bool had to assert one. The enum is
+///    total, so the state is named and refused rather than inferred.
+fn sharee_directory_visible(expose_system_users: bool, caller: CallerKind) -> bool {
+    expose_system_users && matches!(caller, CallerKind::Internal(_))
 }
 
 #[cfg(test)]
@@ -187,21 +201,33 @@ mod sharee_directory_visible_tests {
     //! #914: sharee search leaked usernames despite the flag / to externals.
     //! Hurl runs with the flag on, so the refusals are pinned here.
     use super::sharee_directory_visible;
+    use crate::domain::entities::user::{CallerKind, UserRole};
+
+    const INTERNAL: CallerKind = CallerKind::Internal(UserRole::User);
 
     #[test]
     fn hidden_when_system_users_not_exposed() {
-        assert!(!sharee_directory_visible(false, false));
-        assert!(!sharee_directory_visible(false, true));
+        assert!(!sharee_directory_visible(false, INTERNAL));
+        assert!(!sharee_directory_visible(false, CallerKind::External));
     }
 
     #[test]
     fn hidden_from_external_callers() {
-        assert!(!sharee_directory_visible(true, true));
+        assert!(!sharee_directory_visible(true, CallerKind::External));
+    }
+
+    /// Upstream's bool could not express this case. A visitor has no
+    /// `auth.users` row, so its `get_user_flags` ERRORED rather than
+    /// deciding, and the refusal arrived from the handler's
+    /// `unwrap_or_default()` — the right outcome by accident.
+    #[test]
+    fn hidden_from_share_visitors() {
+        assert!(!sharee_directory_visible(true, CallerKind::Visitor));
     }
 
     #[test]
     fn visible_to_internal_callers_when_exposed() {
-        assert!(sharee_directory_visible(true, false));
+        assert!(sharee_directory_visible(true, INTERNAL));
     }
 }
 
@@ -4809,20 +4835,28 @@ impl AuthApplicationService {
     pub async fn search_sharee_usernames(
         &self,
         caller_id: Uuid,
+        caller: CallerKind,
         query: &str,
         limit: i64,
         expose_system_users: bool,
     ) -> Result<Vec<String>, DomainError> {
-        let caller_is_external = self.get_user_flags(caller_id).await?.is_external;
-        if !sharee_directory_visible(expose_system_users, caller_is_external) {
-            if caller_is_external {
+        if !sharee_directory_visible(expose_system_users, caller) {
+            // Only a caller-SHAPED refusal is audited. A flag-off refusal is a
+            // server-wide policy decision, identical for every caller, and this
+            // endpoint fires once per keystroke — auditing it would bury the
+            // two that name a principal.
+            let reason = match caller {
+                CallerKind::External => Some("external_caller"),
+                CallerKind::Visitor => Some("share_visitor"),
+                CallerKind::Internal(_) => None,
+            };
+            if let Some(reason) = reason {
                 tracing::info!(
                     target: "audit",
                     event = "sharee_search.rejected",
-                    reason = "external_caller",
+                    reason,
                     caller_id = %caller_id,
-                    "👮🏻‍♂️ sharee search rejected: external user '{}' cannot enumerate the user directory",
-                    caller_id,
+                    "👮🏻‍♂️ sharee search rejected: {caller:?} caller '{caller_id}' cannot enumerate the user directory",
                 );
             }
             return Ok(Vec::new());
