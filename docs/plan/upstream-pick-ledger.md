@@ -179,7 +179,7 @@ already landed.
 | [#966](https://github.com/AtalayaLabs/oxicloud/pull/966) | alan7000 | feature | +15381 | `merged` | [Enoiko#92](https://github.com/Enoiko/enoiko/pull/92) | feat(files): add move/copy conflict resolution, recursive folder merge, and same-parent duplicate — landed as 5 commits, so the PR is named rather than one of them |
 | [#903](https://github.com/AtalayaLabs/oxicloud/pull/903) | Pldnwlf | feature | +390 | `merged` | `4bf949ac` | feat(config): support Docker-secrets *_FILE env vars — landed via [Enoiko#87](https://github.com/Enoiko/enoiko/pull/87); `docs/config/env.md` documents it |
 | [#884](https://github.com/AtalayaLabs/oxicloud/pull/884) | wesleyhawes | feature | +477 | `triage` | — | feat(metrics): expose bounded HTTP request latency histograms |
-| [#791](https://github.com/AtalayaLabs/oxicloud/pull/791) | vitstradal | feature | +14006 | `triage` | — | feat: links — shares in the recipient's tree |
+| [#791](https://github.com/AtalayaLabs/oxicloud/pull/791) | vitstradal | feature | +14006 | `declined` | as a pick — see 5 | feat: links — shares in the recipient's tree |
 
 The three `—` refs are commits carried over before this ledger existed; their
 upstream PR numbers were not recorded at the time and the trailer in each commit
@@ -195,8 +195,24 @@ is the authority.
 3. **`dav`** — correctness against real clients, which our NextCloud-compat
    claim rests on and for which we have no differential test.
 4. **`ux` / `other`** — judge on merit, no urgency.
-5. **`feature`** — #791 and #966 are not cherry-picks under any reading. If they
-   are wanted, they are specifications for our own work.
+5. **`feature`** — neither #791 nor #966 is a cherry-pick under any reading.
+   #966 was taken anyway, as five commits via Enoiko#92, because its conflicts
+   were tractable.
+
+   **#791 is `declined` as a pick, and that is not a judgement on the
+   feature.** At +14006 across a tree that has moved 210 commits since the
+   fork, the conflicts would be resolved by whoever picks it — which means the
+   person least able to tell a mechanical conflict from a semantic one, on
+   someone else's design. "Shares in the recipient's tree" touches the grant
+   model, so a resolution that merely compiles is the bad outcome, not the good
+   one.
+
+   The route we want is the author bringing it to Enoiko directly, against our
+   current code, where they can make those calls themselves. The row is
+   terminal because the pick is; a PR opened here is a new row, not this one
+   resumed. Do not reimplement it from the upstream diff as a specification
+   without talking to vitstradal first — that spends their design twice and
+   credits it once.
 
 The stale branch `fix/recent-or-favorite-removal-on-grant-loss` carries an
 earlier attempt at #937 and is superseded by `fd7dcae0`. Delete it rather than
