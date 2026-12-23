@@ -3127,6 +3127,7 @@ impl AppServiceFactory {
                             pool.clone(),
                         ),
                     ),
+                    Arc::new(SharePgRepository::new(pool.clone())),
                 )
                 .with_default_shared_drive_quota(self.config.storage.default_quotas.shared_drive_bytes),
             ),
