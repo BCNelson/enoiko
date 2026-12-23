@@ -8,7 +8,7 @@
 # axum's `MatchedPath` includes `/oxi`, while the policy registry is keyed by
 # the prefix-free route template, so every operation resolved as undeclared,
 # compiled to `Policy::default()`'s `MinPrincipal::User`, and refused the
-# visitor. Fixed here in `4fa06806`; see AtalayaLabs/OxiCloud#922.
+# visitor. Fixed here in `f47c6780`; see AtalayaLabs/OxiCloud#922.
 #
 # This is the ONLY wire coverage of OXICLOUD_BASE_PATH, and it is REST-only.
 # DAV takes the other branch of that resolver — `dav_area()` prefix-matches

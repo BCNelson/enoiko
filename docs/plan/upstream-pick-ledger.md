@@ -145,7 +145,7 @@ already landed.
 patch against upstream's code; the ISSUE is the bug report, and when our code
 has diverged far enough that the patch cannot apply, the issue is the
 specification we write against. #939 is the worked case: its patch targets a
-table we deleted, and AtalayaLabs/OxiCloud#922 is what `4fa06806` was built
+table we deleted, and AtalayaLabs/OxiCloud#922 is what `f47c6780` was built
 from.
 
 Links are fully qualified. A bare `#914` is how six of these rows used to carry
@@ -160,7 +160,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | [#910](https://github.com/AtalayaLabs/oxicloud/issues/910) | Pldnwlf | authz | +231 | `triage` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
 | [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | — | Pldnwlf | authz | +156 | `triage` | — | fix(groups): include Internal group in caller_group_ids |
 | [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | — | p-w | authz | +11 | `triage` | — | Enforce read authorization on collaboration awareness frames |
-| [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | [#922](https://github.com/AtalayaLabs/oxicloud/issues/922) | wesleyhawes | authz | +177 | `reimplemented` | `4fa06806` | fix: honor base path in public share allowlist |
+| [#939](https://github.com/AtalayaLabs/oxicloud/pull/939) | [#922](https://github.com/AtalayaLabs/oxicloud/issues/922) | wesleyhawes | authz | +177 | `reimplemented` | `f47c6780` | fix: honor base path in public share allowlist |
 | [#937](https://github.com/AtalayaLabs/oxicloud/pull/937) | [#913](https://github.com/AtalayaLabs/oxicloud/issues/913) | EdouardVanbelle | authz | — | `merged` | `fd7dcae0` | fix(favorites, recent): cleanup rows on grant loss |
 | [#931](https://github.com/AtalayaLabs/oxicloud/pull/931) | [#914](https://github.com/AtalayaLabs/oxicloud/issues/914) | Pldnwlf | authz | +82 | `merged` | `46b2b770` | fix(ocs): honour expose_system_users in sharee search (#914) |
 | [#1012](https://github.com/AtalayaLabs/oxicloud/pull/1012) | [#918](https://github.com/AtalayaLabs/oxicloud/issues/918) | Pldnwlf | integrity | +106 | `triage` | — | fix(storage): never treat a blob read error as absent (#918) |
@@ -211,8 +211,16 @@ is the authority.
    app)` prefix, so under `OXICLOUD_BASE_PATH` every operation looked
    undeclared, compiled to `Policy::default()`'s `MinPrincipal::User`, and
    refused share visitors. Same symptom, different mechanism, our own fix in
-   `4fa06806` with the upstream issue (AtalayaLabs/OxiCloud#922) as the
+   `f47c6780` with the upstream issue (AtalayaLabs/OxiCloud#922) as the
    specification.
+
+   **The TEST was taken, even though the patch was not.** wesleyhawes also
+   wrote `tests/api/public_share_base_path.hurl`, which asserts behaviour at
+   the wire rather than the mechanism behind it — so it transferred unchanged
+   and is committed with them as AUTHOR (`4c2fd827`). That split is worth
+   repeating on any `reimplemented` row: a patch against code we rewrote is
+   unusable, but a test written against the SYMPTOM usually still holds, and it
+   is the half that proves our own fix.
 
    The lesson for the rows below it: a divergence LOUD enough to break the
    cherry-pick is the lucky case. The dangerous one is a patch that applies
