@@ -27,12 +27,14 @@ use crate::application::ports::file_ports::{FileRetrievalUseCase, FileUploadUseC
 use crate::application::ports::storage_ports::StorageUsagePort;
 use crate::application::services::wopi_lock_service::WopiLockService;
 use crate::application::services::wopi_token_service::{WopiTokenClaims, WopiTokenService};
+use crate::domain::entities::presented_token::PresentedToken;
 use crate::domain::errors::ErrorKind;
 use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Permission, Resource, Subject};
 use crate::domain::services::path_service::{normalize_storage_name, normalize_storage_name_owned};
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 use crate::infrastructure::services::wopi_discovery_service::WopiDiscoveryService;
+use crate::interfaces::middleware::user::{LiveRole, indeterminate_app_error, resolve_live_role};
 use crate::interfaces::upload_ingest;
 
 /// Shared state for WOPI handlers.
@@ -398,23 +400,66 @@ async fn require_wopi_perm(
     Ok((caller_uuid, file_uuid))
 }
 
+/// Authenticate a WOPI request: a valid token for THIS file, whose account
+/// is still active and has not revoked all its sessions since the mint. The
+/// token is checked locally, so without the live lookup a deactivated user
+/// kept reading and saving until it expired.
+async fn authenticate_wopi(
+    state: &WopiState,
+    access_token: &str,
+    file_id: &str,
+) -> Result<WopiTokenClaims, StatusCode> {
+    let reject = |reason: &'static str| {
+        tracing::info!(
+            target: "audit",
+            event = "wopi.token_rejected",
+            reason = reason,
+            file_id = %file_id,
+            "👮🏻‍♂️ WOPI request rejected",
+        );
+        StatusCode::UNAUTHORIZED
+    };
+    let claims = state
+        .token_service
+        .validate_token(access_token)
+        .map_err(|_| reject("invalid_or_expired"))?;
+    if claims.file_id != file_id {
+        return Err(reject("file_mismatch"));
+    }
+    let caller_id = uuid::Uuid::parse_str(&claims.sub).map_err(|_| reject("bad_subject"))?;
+    let auth = state
+        .app_state
+        .auth_service
+        .as_ref()
+        .ok_or_else(|| reject("auth_unavailable"))?;
+    // Audits its own refusals. No `sid` in a WOPI token: a plain logout does
+    // not cut off a save in progress, the token just runs out.
+    match resolve_live_role(
+        auth.auth_application_service.as_ref(),
+        caller_id,
+        "user",
+        PresentedToken::from_claims(claims.iat, None),
+    )
+    .await
+    {
+        LiveRole::Active(_) => Ok(claims),
+        LiveRole::Revoked => Err(StatusCode::UNAUTHORIZED),
+        LiveRole::Indeterminate { retryable } => {
+            Err(indeterminate_app_error(retryable).status_code)
+        }
+    }
+}
+
 /// GET /wopi/files/{file_id} — CheckFileInfo
 async fn check_file_info(
     Path(file_id): Path<String>,
     Query(token_query): Query<WopiTokenQuery>,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     // Redemption-time authz: even with a valid token, the caller must
     // still hold Read on this file. Catches revoked-grant-mid-session.
@@ -523,17 +568,10 @@ async fn get_file(
     Query(token_query): Query<WopiTokenQuery>,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     // Redemption-time authz — see require_wopi_perm docstring.
     if let Err(status) = require_wopi_perm(
@@ -574,15 +612,12 @@ async fn put_file(
     State(state): State<WopiState>,
     req: Request<Body>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
 
-    if claims.file_id != file_id || !claims.can_write {
+    if !claims.can_write {
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -1133,14 +1168,12 @@ async fn put_relative_file(
         }
     };
 
-    let (new_token, _) = match state.token_service.generate_token_with_action(
-        &created.id,
-        &claims.sub,
-        &claims.username,
-        true,
-        Some("edit"),
-        None,
-    ) {
+    // Same expiry as the token that asked for it: a full-lifetime one per copy
+    // would let one token renew itself forever.
+    let (new_token, _) = match state
+        .token_service
+        .reissue(&claims, &created.id, true, "edit", None)
+    {
         Ok(t) => t,
         Err(e) => {
             tracing::error!("WOPI PutRelativeFile token generation failed: {}", e);
@@ -1184,17 +1217,10 @@ async fn file_operations(
     State(state): State<WopiState>,
     req: Request<Body>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     let override_header = headers
         .get("X-WOPI-Override")
@@ -1412,6 +1438,35 @@ struct SessionLookup<'a> {
     target_ext: Option<&'a str>,
     include_convert_targets: bool,
     scope_allows_write: bool,
+    /// The WOPI token this session continues, when that is all the caller
+    /// presented. `None` behind the real login.
+    parent: Option<&'a WopiTokenClaims>,
+}
+
+/// Mint the token of an editor session. One that continues a WOPI token keeps
+/// its expiry, or holding a token would be enough to renew it forever.
+fn mint_session_token(
+    tokens: &WopiTokenService,
+    req: &SessionLookup<'_>,
+    can_write: bool,
+    action: &str,
+    target_ext: Option<&str>,
+) -> Result<(String, i64), Response> {
+    match req.parent {
+        Some(parent) => tokens.reissue(parent, req.file_id, can_write, action, target_ext),
+        None => tokens.generate_token_with_action(
+            req.file_id,
+            &req.caller_id.to_string(),
+            req.username,
+            can_write,
+            Some(action),
+            target_ext,
+        ),
+    }
+    .map_err(|e| {
+        tracing::error!("Failed to generate WOPI {} token: {}", action, e);
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 
 /// Resolve permissions, discovery URL, conversion targets, and freshly minted
@@ -1473,20 +1528,13 @@ async fn resolve_editor_session(
             }
         };
 
-        let (access_token, access_token_ttl) = state
-            .token_service
-            .generate_token_with_action(
-                req.file_id,
-                &req.caller_id.to_string(),
-                req.username,
-                true,
-                Some("convert"),
-                resolved.target_ext.as_deref(),
-            )
-            .map_err(|e| {
-                tracing::error!("Failed to generate WOPI convert token: {}", e);
-                StatusCode::INTERNAL_SERVER_ERROR.into_response()
-            })?;
+        let (access_token, access_token_ttl) = mint_session_token(
+            &state.token_service,
+            &req,
+            true,
+            "convert",
+            resolved.target_ext.as_deref(),
+        )?;
 
         return Ok(ResolvedSession {
             file,
@@ -1548,20 +1596,13 @@ async fn resolve_editor_session(
         Vec::new()
     };
 
-    let (access_token, access_token_ttl) = state
-        .token_service
-        .generate_token_with_action(
-            req.file_id,
-            &req.caller_id.to_string(),
-            req.username,
-            token_can_write,
-            Some(session_action),
-            None,
-        )
-        .map_err(|e| {
-            tracing::error!("Failed to generate WOPI token: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        })?;
+    let (access_token, access_token_ttl) = mint_session_token(
+        &state.token_service,
+        &req,
+        token_can_write,
+        session_action,
+        None,
+    )?;
 
     Ok(ResolvedSession {
         file,
@@ -1606,6 +1647,7 @@ pub async fn get_editor_url(
             requested_action: &params.action,
             target_ext: params.target_ext.as_deref(),
             include_convert_targets: true,
+            parent: None,
             // The credential's own set. This is the door where the scope
             // axis can still be asked — `auth_user` exists here because the
             // browser calls this one.
@@ -1639,17 +1681,10 @@ async fn host_page(
     Query(token_query): Query<WopiTokenQuery>,
     State(state): State<WopiState>,
 ) -> Response {
-    let claims = match state
-        .token_service
-        .validate_token(&token_query.access_token)
-    {
+    let claims = match authenticate_wopi(&state, &token_query.access_token, &file_id).await {
         Ok(c) => c,
-        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(status) => return status.into_response(),
     };
-
-    if claims.file_id != file_id {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
 
     let caller_uuid = match uuid::Uuid::parse_str(&claims.sub) {
         Ok(u) => u,
@@ -1682,6 +1717,9 @@ async fn host_page(
             requested_action,
             target_ext: claims.target_ext.as_deref(),
             include_convert_targets: false,
+            // A new session starts at `/api/wopi/editor-url`, behind the
+            // real login; this page is opened with the WOPI token alone.
+            parent: Some(&claims),
             // `true`, and not a hole: the mint already applied the scope
             // axis, and its decision reached us through the token. A
             // read-only mint sets `can_write: false`, which the line above

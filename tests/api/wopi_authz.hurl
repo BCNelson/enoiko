@@ -435,7 +435,7 @@ header "Content-Security-Policy" not contains "unsafe-inline"
 # from overruling it.
 header "Content-Security-Policy" contains "frame-ancestors 'self'"
 header "X-Frame-Options" == "SAMEORIGIN"
-# The body embeds a freshly minted access token — never cache it.
+# The body embeds an access token — never cache it.
 header "Cache-Control" contains "no-store"
 # The auto-submit script must carry a nonce, or the page's own CSP
 # blocks it and the handshake never fires. Pins that the nonce is
@@ -560,16 +560,21 @@ Authorization: Bearer {{alice_token}}
 HTTP 200
 [Captures]
 doc_convert_token: jsonpath "$.access_token"
+doc_convert_ttl: jsonpath "$.access_token_ttl"
 [Asserts]
 jsonpath "$.action" == "convert"
 jsonpath "$.editor_url" contains "/convert?"
 
 
+# The delay moves the clock past a second, so a renewed token would show.
 GET {{base_url}}/wopi/edit/{{doc_file_id}}?access_token={{doc_convert_token}}
+[Options]
+delay: 1200ms
 
 HTTP 200
 [Asserts]
 body contains "action=\"http://mock-editor.invalid/convert?"
+body contains "value=\"{{doc_convert_ttl}}\""
 
 
 GET {{base_url}}/wopi/files/{{doc_file_id}}?access_token={{doc_convert_token}}
@@ -612,9 +617,20 @@ jsonpath "$.HostEditUrl" contains "?file="
 GET {{converted_docx_wopi_url}}
 
 HTTP 200
+[Captures]
+converted_docx_token: url regex "access_token=([^&]+)"
 [Asserts]
 jsonpath "$.BaseFileName" == "legacy.docx"
 jsonpath "$.UserCanWrite" == true
+
+
+# PutRelativeFile handed out a full-lifetime token per copy, so one WOPI token
+# could renew itself forever. The copy's token ends with the one that made it.
+GET {{base_url}}/wopi/edit/{{converted_docx_id}}?access_token={{converted_docx_token}}
+
+HTTP 200
+[Asserts]
+body contains "value=\"{{doc_convert_ttl}}\""
 
 
 GET {{base_url}}/api/files/{{converted_docx_id}}
@@ -803,6 +819,74 @@ HTTP 401
 
 DELETE {{base_url}}/api/auth/app-passwords/{{ro_ap_id}}
 Authorization: Bearer {{alice_token}}
+
+HTTP 200
+
+
+# ─────────────────────────────────────────────────────────────
+# A deactivated account loses its WOPI tokens at once. They were
+# checked by signature and expiry only, so a disabled user kept
+# reading and saving, and the host page renewed the token forever.
+# Bob holds a real grant here, so only the account state refuses.
+# ─────────────────────────────────────────────────────────────
+POST {{base_url}}/api/grants
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{
+  "subject":  { "type": "user", "id": "{{bob_user_id}}" },
+  "resource": { "type": "file", "id": "{{file_id}}" },
+  "role": "editor"
+}
+
+HTTP 201
+
+
+GET {{base_url}}/wopi/files/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 200
+
+
+GET {{base_url}}/wopi/edit/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 200
+
+
+PUT {{base_url}}/api/admin/users/{{bob_user_id}}/active
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "active": false }
+
+HTTP 200
+
+
+GET {{base_url}}/wopi/files/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 401
+
+
+GET {{base_url}}/wopi/files/{{file_id}}/contents?access_token={{bob_real_edit_token}}
+
+HTTP 401
+
+
+POST {{base_url}}/wopi/files/{{file_id}}/contents?access_token={{bob_real_edit_token}}
+Content-Type: application/octet-stream
+```
+a deactivated user still saving
+```
+
+HTTP 401
+
+
+GET {{base_url}}/wopi/edit/{{file_id}}?access_token={{bob_real_edit_token}}
+
+HTTP 401
+
+
+PUT {{base_url}}/api/admin/users/{{bob_user_id}}/active
+Authorization: Bearer {{alice_token}}
+Content-Type: application/json
+{ "active": true }
 
 HTTP 200
 

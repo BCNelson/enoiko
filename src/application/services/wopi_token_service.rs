@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::errors::{DomainError, ErrorKind};
 
 /// JWT claims for WOPI access tokens.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WopiTokenClaims {
     /// User ID
     pub sub: String,
@@ -86,7 +86,7 @@ impl WopiTokenService {
         target_ext: Option<&str>,
     ) -> Result<(String, i64), DomainError> {
         let now = Utc::now().timestamp();
-        let claims = WopiTokenClaims {
+        self.sign(&WopiTokenClaims {
             sub: user_id.to_string(),
             file_id: file_id.to_string(),
             can_write,
@@ -96,9 +96,31 @@ impl WopiTokenService {
             target_ext: target_ext.map(str::to_string),
             exp: now + self.token_ttl_secs,
             iat: now,
-        };
+        })
+    }
 
-        let token = encode(&Header::default(), &claims, &self.encoding_key).map_err(|e| {
+    /// Mint from a validated token: fresh file, rights and action, but its
+    /// original `iat` and `exp`. Holding a token must not be enough to
+    /// prolong it.
+    pub fn reissue(
+        &self,
+        parent: &WopiTokenClaims,
+        file_id: &str,
+        can_write: bool,
+        action: &str,
+        target_ext: Option<&str>,
+    ) -> Result<(String, i64), DomainError> {
+        self.sign(&WopiTokenClaims {
+            file_id: file_id.to_string(),
+            can_write,
+            action: Some(action.to_string()),
+            target_ext: target_ext.map(str::to_string),
+            ..parent.clone()
+        })
+    }
+
+    fn sign(&self, claims: &WopiTokenClaims) -> Result<(String, i64), DomainError> {
+        let token = encode(&Header::default(), claims, &self.encoding_key).map_err(|e| {
             DomainError::new(
                 ErrorKind::InternalError,
                 "WopiTokenService",
@@ -165,6 +187,37 @@ mod tests {
         // access_token_ttl must be absolute UNIX time in milliseconds.
         assert_eq!(ttl_ms, claims.exp * 1000);
         assert!(ttl_ms > claims.iat * 1000);
+    }
+
+    /// The host page and PutRelativeFile minted a full-lifetime token from any
+    /// valid one, so a single WOPI token could be renewed forever, even after
+    /// a logout.
+    #[test]
+    fn reissue_never_extends_the_token() {
+        let svc = service();
+        let now = Utc::now().timestamp();
+        let nearly_expired = WopiTokenClaims {
+            sub: "user-1".to_string(),
+            file_id: "file-1".to_string(),
+            can_write: true,
+            scope: "wopi".to_string(),
+            username: "test_user".to_string(),
+            action: Some("edit".to_string()),
+            target_ext: None,
+            exp: now + 120,
+            iat: now - 3480,
+        };
+
+        let (token, ttl_ms) = svc
+            .reissue(&nearly_expired, "file-2", false, "view", None)
+            .unwrap();
+        let claims = svc.validate_token(&token).expect("still valid until exp");
+        assert_eq!(claims.exp, nearly_expired.exp);
+        assert_eq!(claims.iat, nearly_expired.iat);
+        assert_eq!(ttl_ms, nearly_expired.exp * 1000);
+        assert_eq!(claims.file_id, "file-2");
+        assert_eq!(claims.sub, "user-1");
+        assert!(!claims.can_write);
     }
 
     #[test]
