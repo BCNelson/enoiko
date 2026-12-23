@@ -9,6 +9,13 @@
 # the prefix-free route template, so every operation resolved as undeclared,
 # compiled to `Policy::default()`'s `MinPrincipal::User`, and refused the
 # visitor. Fixed here in `4fa06806`; see AtalayaLabs/OxiCloud#922.
+#
+# This is the ONLY wire coverage of OXICLOUD_BASE_PATH, and it is REST-only.
+# DAV takes the other branch of that resolver — `dav_area()` prefix-matches
+# `/webdav/`, so a prefixed DAV template fell through to `Op::Rest` — and is
+# pinned only as a unit test. Enoiko#115 tracks adding a `PROPFIND` leg and the
+# `{base}/` → `{base}` redirect here, to this file, since the server in this
+# run is already mounted under the prefix.
 POST {{base_url}}/api/auth/login
 Content-Type: application/json
 { "username": "{{username}}", "password": "{{password}}" }
