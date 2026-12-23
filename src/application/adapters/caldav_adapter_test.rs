@@ -419,11 +419,11 @@ mod tests {
             comp: None,
             props: vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "getetag".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:caldav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:caldav".into(),
                     name: "calendar-data".to_string(),
                 },
             ],
@@ -523,13 +523,13 @@ mod tests {
                 assert_eq!(props.len(), 3);
 
                 // Verify namespace URIs are resolved, not prefix names
-                assert_eq!(props[0].namespace, "DAV:");
+                assert_eq!(&*props[0].namespace, "DAV:");
                 assert_eq!(props[0].name, "current-user-principal");
 
-                assert_eq!(props[1].namespace, "urn:ietf:params:xml:ns:caldav");
+                assert_eq!(&*props[1].namespace, "urn:ietf:params:xml:ns:caldav");
                 assert_eq!(props[1].name, "calendar-home-set");
 
-                assert_eq!(props[2].namespace, "DAV:");
+                assert_eq!(&*props[2].namespace, "DAV:");
                 assert_eq!(props[2].name, "resourcetype");
             }
             other => panic!("Expected Prop, got {:?}", other),
@@ -556,9 +556,9 @@ mod tests {
         match request.prop_find_type {
             PropFindType::Prop(ref props) => {
                 assert_eq!(props.len(), 2);
-                assert_eq!(props[0].namespace, "DAV:");
+                assert_eq!(&*props[0].namespace, "DAV:");
                 assert_eq!(props[0].name, "current-user-principal");
-                assert_eq!(props[1].namespace, "urn:ietf:params:xml:ns:caldav");
+                assert_eq!(&*props[1].namespace, "urn:ietf:params:xml:ns:caldav");
                 assert_eq!(props[1].name, "calendar-home-set");
             }
             other => panic!("Expected Prop, got {:?}", other),
@@ -572,11 +572,11 @@ mod tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "current-user-principal".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:caldav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:caldav".into(),
                     name: "calendar-home-set".to_string(),
                 },
             ]),
@@ -655,19 +655,19 @@ mod tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "resourcetype".to_string(),
                 },
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "displayname".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:caldav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:caldav".into(),
                     name: "calendar-home-set".to_string(),
                 },
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "current-user-principal".to_string(),
                 },
             ]),
@@ -698,15 +698,15 @@ mod tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "resourcetype".to_string(),
                 },
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "displayname".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:caldav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:caldav".into(),
                     name: "supported-calendar-component-set".to_string(),
                 },
             ]),
@@ -765,9 +765,9 @@ mod tests {
         match result.unwrap() {
             CalDavReportType::CalendarQuery { props, .. } => {
                 assert_eq!(props.len(), 2);
-                assert_eq!(props[0].namespace, "DAV:");
+                assert_eq!(&*props[0].namespace, "DAV:");
                 assert_eq!(props[0].name, "getetag");
-                assert_eq!(props[1].namespace, "urn:ietf:params:xml:ns:caldav");
+                assert_eq!(&*props[1].namespace, "urn:ietf:params:xml:ns:caldav");
                 assert_eq!(props[1].name, "calendar-data");
             }
             other => panic!("Expected CalendarQuery, got {:?}", other),
@@ -782,11 +782,11 @@ mod tests {
         PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "displayname".to_string(),
                 },
                 QualifiedName {
-                    namespace: namespace.to_string(),
+                    namespace: namespace.into(),
                     name: "calendar-color".to_string(),
                 },
             ]),
@@ -866,7 +866,7 @@ mod tests {
     fn ctag_request() -> PropFindRequest {
         PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![QualifiedName {
-                namespace: "http://calendarserver.org/ns/".to_string(),
+                namespace: "http://calendarserver.org/ns/".into(),
                 name: "getctag".to_string(),
             }]),
         }

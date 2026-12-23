@@ -347,11 +347,11 @@ mod tests {
         let request = PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "current-user-principal".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:carddav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:carddav".into(),
                     name: "addressbook-home-set".to_string(),
                 },
             ]),
@@ -489,11 +489,11 @@ mod tests {
         let report = CardDavReportType::AddressbookQuery {
             props: vec![
                 QualifiedName {
-                    namespace: "DAV:".to_string(),
+                    namespace: "DAV:".into(),
                     name: "getetag".to_string(),
                 },
                 QualifiedName {
-                    namespace: "urn:ietf:params:xml:ns:carddav".to_string(),
+                    namespace: "urn:ietf:params:xml:ns:carddav".into(),
                     name: "address-data".to_string(),
                 },
             ],
@@ -683,7 +683,7 @@ mod tests {
         let contacts = vec![contact_with_stored_vcard(Some(RICH_VCARD))];
         let report = CardDavReportType::AddressbookQuery {
             props: vec![QualifiedName {
-                namespace: "urn:ietf:params:xml:ns:carddav".to_string(),
+                namespace: "urn:ietf:params:xml:ns:carddav".into(),
                 name: "address-data".to_string(),
             }],
         };
@@ -714,7 +714,7 @@ mod tests {
     fn book_ctag_request() -> PropFindRequest {
         PropFindRequest {
             prop_find_type: PropFindType::Prop(vec![QualifiedName {
-                namespace: "http://calendarserver.org/ns/".to_string(),
+                namespace: "http://calendarserver.org/ns/".into(),
                 name: "getctag".to_string(),
             }]),
         }
