@@ -83,6 +83,29 @@ for arg in "$@"; do
   esac
 done
 
+# ── OXICLOUD_BASE_PATH scenario ──────────────────────────────────────────────
+#
+# `public_share_base_path` runs the harness against a server mounted under a
+# PREFIX. It cannot share a run with anything else: the prefix is boot-time
+# config, and every other scenario's `{{base_url}}` assumes the root mount — so
+# it is selected on its own or not at all.
+#
+# This must stay BELOW the `SERVER_PORT="${base_url##*:}"` derivation above.
+# Appending the prefix first makes the port `8087/oxi`, and the server then
+# fails to bind with an error naming neither this block nor the prefix.
+# Membership test rather than `for sel in "${SELECTORS[@]}"`: this script runs
+# under `set -u`, and on bash 3.2 — which is what macOS ships — expanding an
+# EMPTY array that way is an "unbound variable" error. `${SELECTORS[*]-}` is
+# safe empty or not. Upstream's version carries the loop.
+BASE_PATH_SCENARIO=0
+if [[ " ${SELECTORS[*]-} " == *" public_share_base_path "* ]]; then
+  (( ${#SELECTORS[@]} == 1 )) \
+    || die "public_share_base_path changes the server's mount point — run it by itself"
+  BASE_PATH_SCENARIO=1
+  export OXICLOUD_BASE_PATH=/oxi
+  base_url="${base_url}${OXICLOUD_BASE_PATH}"
+fi
+
 # Phases invoked outside the hurl file list — the helper binaries and the
 # shell-driven checks. Needed up here so `--list` and the selector validation
 # below know about names that are not backed by a `$API_DIR/...` file: `dpop`
@@ -509,6 +532,7 @@ log "Running Hurl tests..."
 # `( )` too, and an unquoted empty command substitution contributes no word.
 HURL_FILES=( \
   "$API_DIR/setup.hurl" \
+  "$API_DIR/public_share_base_path.hurl" \
   "$API_DIR/auth_login.hurl" \
   "$API_DIR/sso_preprovision.hurl" \
   "$API_DIR/opaque_substrate.hurl" \
@@ -824,6 +848,7 @@ hurl --variables-file "$API_DIR/test.env" --file-root "$REPO_ROOT/tests" --test 
   --variable "mount_rest_root=$MOUNT_FIXTURE_ROOT/rest" \
   --variable "mount_webdav_root=$MOUNT_FIXTURE_ROOT/webdav" \
   --variable "mount_mtime_file=$MOUNT_FIXTURE_MTIME_FILE" \
+  --variable "base_url=$base_url" \
   "${SELECTED_HURL[@]}"
 
 #bash "$API_DIR/dedup_bulk_upload.sh"

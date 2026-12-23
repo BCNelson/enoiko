@@ -783,6 +783,12 @@ test-api:
         echo "XXX litmus webdav not found, ignore test"
     fi
 
+    # The public-share routing regression, with the server mounted under a URL
+    # prefix. A separate invocation because the mount point is BOOT config and
+    # every other scenario's base_url variable assumes the root — `run.sh` refuses
+    # to run this selector alongside anything else, for that reason.
+    ./tests/api/run.sh public_share_base_path
+
 # backward compat
 api-test: test-api
 
