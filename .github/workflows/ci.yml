@@ -1222,7 +1222,13 @@ jobs:
       # `BUILD_TARGET=release`.
       - run: cargo build --profile ci --features plugins
       - uses: actions/upload-artifact@v7
-        if: github.event_name == 'pull_request'
+        # `merge_group` as well, because `upgrade-test` and `backup-test` now
+        # run in the queue and DOWNLOAD this. e9e0489c opened the four job-level
+        # gates and missed this step-level one, so `Build` succeeded in the
+        # queue while uploading nothing, and both consumers failed with
+        # "Artifact not found for name: enoiko-release" — a job that passes
+        # while producing nothing it is depended on for.
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         with:
           name: enoiko-release
           path: target/ci/enoiko
