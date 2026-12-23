@@ -95,7 +95,7 @@ terminal: they end the row.
 |---|---|
 | `triage` | seen, not yet assessed. Says nothing except "we know it exists" |
 | `pending` | assessed and accepted: a branch exists, usually an Enoiko PR too, not yet merged. **Claim the row when you start** — a pick can sit in review for weeks, and without this state two people take the same change |
-| `merged` | in Enoiko, by cherry-pick or direct merge; the commit is recorded |
+| `merged` | in Enoiko, by cherry-pick or direct merge; the Enoiko PR is recorded |
 | `superseded` | already fixed here, differently — do **not** pick, it would revert our version |
 | `reimplemented` | the bug is real here but the code diverged; written fresh, with the upstream PR as a specification |
 | `declined` | deliberately not taken; the reason is the point of the row |
@@ -132,12 +132,23 @@ merged upstream since 13 December.
 `area` is a FIRST-PASS READ OF THE TITLE, not a judgement — correct it when you
 triage the row.
 
-The `enoiko` column holds a COMMIT where the pick was one commit, and the
-Enoiko PR where it was several. #966 landed as five, and naming one of them
-would be arbitrary; the PR is the thing that identifies the whole change. Read
-the value back from `origin/main` after the merge rather than copying it from
-the branch — the merge queue rebases, so the SHA that was reviewed is not the
-SHA that exists. A `merged` row keeps its upstream ref even when the PR is still
+**The `enoiko` column holds the Enoiko PR. A commit only once it is final.**
+
+The PR identifies the whole change whatever shape it landed in — #966 was five
+commits, and naming one of them would have been arbitrary — and, decisively, a
+PR number survives a rebase while a SHA does not. The merge queue rebases, so
+the SHA that was reviewed is never the SHA that exists on main.
+
+That used to read "a COMMIT where the pick was one commit", with the rebase as
+a caveat to remember. The caveat lost, twice in one day: #931 was recorded as
+`46b2b770` from the pick branch and the queue rewrote it to `a2b21509`, and
+#939's reimplementation was recorded as `4fa06806`, then `f47c6780` after a
+local rebase, dangling both times. A rule that depends on remembering a caveat
+at exactly the wrong moment is not a rule.
+
+So: write the PR. A SHA is admissible only when read back from `origin/main`
+after the merge — which is how `fd7dcae0` and `4bf949ac` came to be correct —
+and never copied from a branch. A `merged` row keeps its upstream ref even when the PR is still
 open there: without it, the next person reading that PR cannot tell it has
 already landed.
 
