@@ -735,6 +735,74 @@ jsonpath "$.outcomes[0].error_type" == "InvalidInput"
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 7b — A drive's root folder cannot be moved. The merge path skipped the
+#           guard on PUT /move: it moved the children one by one, then deleted
+#           the emptied root, and the shared drive with it.
+# ─────────────────────────────────────────────────────────────
+GET {{base_url}}/api/auth/me
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+tcr_admin_id: jsonpath "$.full.user.id"
+
+POST {{base_url}}/api/drives
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "kind": "shared",
+  "name": "tcr-drive",
+  "owner": { "type": "user", "id": "{{tcr_admin_id}}" }
+}
+
+HTTP 201
+[Captures]
+tcr_drive_id: jsonpath "$.id"
+tcr_drive_root_id: jsonpath "$.root_folder_id"
+
+GET {{base_url}}/api/folders/{{tcr_drive_root_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+[Captures]
+tcr_drive_root_name: jsonpath "$.name"
+
+# Same name at the destination, so the transfer offers a merge.
+POST {{base_url}}/api/folders
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{ "name": "{{tcr_drive_root_name}}", "parent_id": "{{root_id}}" }
+
+HTTP 201
+
+POST {{base_url}}/api/folders/{{root_id}}/transfer
+Authorization: Bearer {{admin_token}}
+Content-Type: application/json
+{
+  "operation": "move",
+  "folder_ids": ["{{tcr_drive_root_id}}"],
+  "decisions": [
+    { "source_id": "{{tcr_drive_root_id}}", "kind": "folder", "action": "merge" }
+  ]
+}
+
+HTTP 200
+[Asserts]
+jsonpath "$.failed_count" == 1
+jsonpath "$.outcomes[0].error_type" == "UnsupportedOperation"
+
+GET {{base_url}}/api/folders/{{tcr_drive_root_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 200
+
+DELETE {{base_url}}/api/drives/{{tcr_drive_id}}
+Authorization: Bearer {{admin_token}}
+
+HTTP 204
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 8 — Cleanup
 # ─────────────────────────────────────────────────────────────
 DELETE {{base_url}}/api/folders/{{root_id}}

@@ -578,6 +578,31 @@ impl TransferService {
                 }
             };
 
+            // A drive IS its root folder. `move_folder_with_perms` refuses it,
+            // but a merge moves the children one by one and then deletes the
+            // emptied source, which would take the drive with it.
+            if request.operation == TransferOperation::Move && folder.parent_id().is_none() {
+                tracing::info!(
+                    target: "audit",
+                    event = "move.rejected",
+                    reason = "drive_root",
+                    caller_id = %caller_id,
+                    resource_type = "folder",
+                    resource_id = %did,
+                    "👮🏻‍♂️ transfer refused: source is a drive root",
+                );
+                record_error(
+                    &mut response,
+                    did,
+                    ItemKind::Folder,
+                    DomainError::operation_not_supported(
+                        "Folder",
+                        "The root folder of a drive cannot be moved.",
+                    ),
+                );
+                continue;
+            }
+
             if self
                 .folder_storage
                 .is_descendant_or_same(src_uuid, dest_uuid)
