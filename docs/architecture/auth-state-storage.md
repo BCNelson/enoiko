@@ -67,7 +67,7 @@ this page's own test it is long-lived state and belongs in the database.
 
 So it is not a fourth instance of an accepted trade-off — it is the one store
 here that the rule says should not be in process. Moving it is planned in
-[`../plan/webdav-locks-durable.md`](../plan/webdav-locks-durable.md), which also
+[`../plan/durable-locks.md`](../plan/durable-locks.md), which also
 covers what the move buys beyond durability: exact ancestry for `Depth:
 infinity` instead of string-splitting a path, in both directions.
 
