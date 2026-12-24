@@ -146,6 +146,8 @@ pub fn grants_revoke_matching(filter: Value, key: &Key) -> Result<CallId, HostEr
 
 /// Move everything directly in a folder or drive (`container`: `"folder"`
 /// or `"drive"`) into `to`, or into a folder named `folder_name` inside it.
+/// The result counts `moved` and `unchanged` (already there, as after a
+/// recovered call), and lists what `failed`, with `failed_total`.
 pub fn items_move_contents(
     container: &str,
     id: &str,

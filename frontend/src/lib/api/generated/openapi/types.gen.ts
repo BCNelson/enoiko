@@ -4999,6 +4999,25 @@ export type PluginAlertPayload = {
     state: string;
 };
 
+export type PluginPrincipalDto = {
+    /**
+     * The plugin's actor id: the value its author columns hold.
+     */
+    id: string;
+    /**
+     * The manifest name when the plugin last loaded.
+     */
+    name: string;
+    /**
+     * The manifest id.
+     */
+    plugin_id: string;
+    /**
+     * Uninstalled since. Its past work still names it.
+     */
+    removed: boolean;
+};
+
 /**
  * What changing a default would do, computed WITHOUT applying it.
  *
@@ -5122,6 +5141,18 @@ export type PreflightKindConflictDto = {
      */
     relative_path: string;
 };
+
+/**
+ * The author behind an id from `created_by`, `updated_by` or
+ * `content_modified_by`: a person, or a plugin acting under its own
+ * permissions. Tagged by `kind`, so a client branches on it before reading
+ * the rest.
+ */
+export type PrincipalDto = (PublicUserDto & {
+    kind: 'user';
+}) | (PluginPrincipalDto & {
+    kind: 'plugin';
+});
 
 /**
  * Shared progress shape used by both `migration` and `rotation`
@@ -15758,6 +15789,40 @@ export type RemoveTrackResponses = {
 };
 
 export type RemoveTrackResponse = RemoveTrackResponses[keyof RemoveTrackResponses];
+
+export type GetPrincipalData = {
+    body?: never;
+    path: {
+        /**
+         * An author id: `created_by`, `updated_by` or `content_modified_by`
+         */
+        id: string;
+    };
+    query?: never;
+    url: '/api/principals/{id}';
+};
+
+export type GetPrincipalErrors = {
+    /**
+     * No such principal OR caller has no visibility (anti-enumeration: indistinguishable)
+     */
+    404: ApiErrorBody;
+    /**
+     * Per-caller rate limit exceeded
+     */
+    429: ApiErrorBody;
+};
+
+export type GetPrincipalError = GetPrincipalErrors[keyof GetPrincipalErrors];
+
+export type GetPrincipalResponses = {
+    /**
+     * A user the caller can see, or a plugin
+     */
+    200: PrincipalDto;
+};
+
+export type GetPrincipalResponse = GetPrincipalResponses[keyof GetPrincipalResponses];
 
 export type ClearRecentItemsData = {
     body?: never;

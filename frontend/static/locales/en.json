@@ -1,4 +1,8 @@
 {
+  "principal": {
+    "plugin": "Plugin",
+    "plugin_removed": "Plugin (removed)"
+  },
   "collab": {
     "conflict": {
       "title": "This file was changed by someone else",

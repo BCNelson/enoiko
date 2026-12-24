@@ -713,10 +713,10 @@ pub struct ActionContext {
 }
 
 impl ActionContext {
-    /// The id this plugin is recorded under where a user id is expected
-    /// (`role_grants.granted_by`, an audit line's `by`): stable per plugin
-    /// id, never a user's, and never a row in `auth.users`. See
-    /// [`plugin_actor_id`].
+    /// The id this plugin is recorded under wherever an actor is
+    /// (`role_grants.granted_by`, an audit line's `by`, the author columns):
+    /// stable per plugin id, never a user's. Its row is in `auth.principals`,
+    /// never in `auth.users` (`principal_ports.rs`). See [`plugin_actor_id`].
     pub fn actor_id(&self) -> uuid::Uuid {
         plugin_actor_id(&self.plugin_id)
     }

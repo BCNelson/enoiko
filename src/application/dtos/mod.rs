@@ -22,6 +22,7 @@ pub mod people_dto;
 pub mod photos_dto;
 pub mod playlist_dto;
 pub mod plugin_dto;
+pub mod principal_dto;
 pub mod recent_changes_dto;
 pub mod recent_dto;
 pub mod scope_dto;

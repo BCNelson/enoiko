@@ -42,6 +42,7 @@
 //! gets the same call; a re-executed call (recovered at startup) finds the
 //! work done, or does the rest.
 
+use crate::application::ports::principal_ports::PrincipalRegistry;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -96,6 +97,9 @@ const MAX_REPORTED: usize = 100;
 /// What the actions run on.
 pub struct PluginActionDeps {
     pub grants: Arc<dyn PluginGrantPort>,
+    /// Where the plugin is an author (`auth.principals`): what it creates or
+    /// moves records its actor id, which must have a row there first.
+    pub principals: Arc<dyn PrincipalRegistry>,
     pub shares: Arc<SharePgRepository>,
     pub authz: Arc<PgAclEngine>,
     pub grant_writes: Arc<GrantWriteService>,
@@ -1123,6 +1127,13 @@ impl PluginActionService {
     }
 
     async fn items_move(&self, ctx: &ActionContext, a: MoveArgs) -> Result<Value, ActionFailure> {
+        // The moved rows' `updated_by` (and a created folder's `created_by`)
+        // will name the plugin: its principal row must exist first.
+        self.deps
+            .principals
+            .ensure_plugin(&ctx.plugin_id)
+            .await
+            .map_err(failure)?;
         let (items, more) = match (&a.items, a.contents_of) {
             (Some(items), _) => (items.clone(), false),
             (None, Some(c)) => {
@@ -1143,12 +1154,17 @@ impl PluginActionService {
 
         // Like a bulk revoke: a refused item (a name taken, the quota, a
         // drive policy) is reported and the rest go on.
+        // An item already at the destination is `unchanged`, not `moved`: a
+        // recovered call re-runs what it had done, and counting that as a
+        // move told the plugin it had moved things twice.
         let mut moved = 0usize;
+        let mut unchanged = 0usize;
         let mut failed = Vec::new();
         let mut failed_total = 0usize;
         for item in items {
             match self.move_one(ctx, item, dest, &dest_s).await {
-                Ok(()) => moved += 1,
+                Ok(true) => moved += 1,
+                Ok(false) => unchanged += 1,
                 Err(e) if is_outage(&e) => return Err(e),
                 Err(e) => {
                     failed_total += 1;
@@ -1169,6 +1185,7 @@ impl PluginActionService {
         }
         Ok(json!({
             "moved": moved,
+            "unchanged": unchanged,
             "failed": failed,
             "failed_total": failed_total,
             "more": more,
@@ -1182,7 +1199,8 @@ impl PluginActionService {
         item: ItemRef,
         dest: Uuid,
         dest_s: &str,
-    ) -> Result<(), ActionFailure> {
+    ) -> Result<bool, ActionFailure> {
+        // `true` when this call moved it, `false` when it was already there.
         let id = item.id.to_string();
         match item.ty {
             ItemType::File => {
@@ -1191,13 +1209,13 @@ impl PluginActionService {
                 // Already there: a re-run of a call that got this far.
                 let current = self.deps.file_reads.get_file(&id).await.map_err(failure)?;
                 if current.folder_id() == Some(dest_s) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 self.deps
                     .files
                     .move_file_as_actor(&id, ctx.actor_id(), dest_s.to_string())
                     .await
-                    .map(|_| ())
+                    .map(|_| true)
                     .map_err(failure)
             }
             ItemType::Folder => {
@@ -1205,7 +1223,7 @@ impl PluginActionService {
                     .await?;
                 let current = self.deps.folders.get_folder(&id).await.map_err(failure)?;
                 if current.parent_id.as_deref() == Some(dest_s) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if self.is_within(dest, item.id).await? {
                     return Err(ActionFailure::new(
@@ -1217,7 +1235,7 @@ impl PluginActionService {
                     .folders
                     .move_folder_as_actor(&id, ctx.actor_id(), dest_s.to_string())
                     .await
-                    .map(|_| ())
+                    .map(|_| true)
                     .map_err(failure)
             }
         }

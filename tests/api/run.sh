@@ -541,6 +541,7 @@ HURL_FILES=( \
   "$API_DIR/auth_magic_link_login.hurl" \
   "$API_DIR/auth_upgrade_to_internal.hurl" \
   "$API_DIR/app_passwords.hurl" \
+  "$API_DIR/principals.hurl" \
   # OWNERSHIP of the five mutating endpoints: the owner may enable,
   # disable, re-scope, re-date, rotate and delete; a stranger gets 404
   # on every one. Runs AFTER app_passwords.hurl so a shape failure

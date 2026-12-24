@@ -28,6 +28,7 @@ pub mod notification_sink_ports;
 pub mod opaque_ports;
 pub mod outbound;
 pub mod plugin_ports;
+pub mod principal_ports;
 pub mod recent_ports;
 pub mod resource_access_hook;
 pub mod scope_ports;

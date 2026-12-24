@@ -1091,6 +1091,14 @@ pub fn create_api_routes(app_state: &Arc<AppState>) -> GatedRouter<Arc<AppState>
         .with_state(app_state.clone());
     router = router.nest("/users", users_router.policy(SHARING));
 
+    // Author lookup `/api/principals/{id}` — a user (same rule as
+    // `/api/users/{id}`, same limiter) or a plugin. What the UI resolves
+    // `created_by` / `updated_by` through.
+    let principals_router =
+        crate::interfaces::api::handlers::principals_handler::principal_routes()
+            .with_state(app_state.clone());
+    router = router.nest("/principals", principals_router.policy(SHARING));
+
     // Message bus — ticket issuance (`POST /api/rt/ticket`). Stays in
     // the protected router (auth + DPoP), so the caller proves session
     // + DPoP-key possession before a ticket is minted. See

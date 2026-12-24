@@ -55,13 +55,26 @@
 	const isExternal = $derived(resolved?.isExternal ?? false);
 	const isOnline = $derived(resolved?.isOnline ?? false);
 	const image = $derived(resolved?.image ?? null);
+	const isPlugin = $derived(resolved?.kind === 'plugin');
+	// A plugin has no email; the sublabel says what it is instead.
+	const sublabel = $derived(
+		isPlugin
+			? resolved?.removed
+				? t('principal.plugin_removed', 'Plugin (removed)')
+				: t('principal.plugin', 'Plugin')
+			: email
+	);
 	const colorIndex = $derived(avatarColorIndex(userId));
 	const initials = $derived(userInitials(label));
 </script>
 
 <span class="uv">
 	<span class="uv__avatar">
-		{#if image}
+		{#if isPlugin}
+			<span class="uv__initials uv__initials--plugin" data-testid="uv-plugin">
+				<Icon name="puzzle-piece" />
+			</span>
+		{:else if image}
 			<img class="uv__photo" src={image} alt="" />
 		{:else}
 			<span class="uv__initials uv__initials--c{colorIndex}">{initials}</span>
@@ -90,7 +103,7 @@
 	</span>
 	<span class="uv__text">
 		<span class="uv__name">{label}</span>
-		{#if email}<span class="uv__email">{email}</span>{/if}
+		{#if sublabel}<span class="uv__email">{sublabel}</span>{/if}
 	</span>
 </span>
 
@@ -131,6 +144,11 @@
 
 	.uv__photo {
 		object-fit: cover;
+	}
+
+	.uv__initials--plugin {
+		background: var(--color-bg-muted);
+		color: var(--color-text-secondary);
 	}
 
 	.uv__initials--c0 {

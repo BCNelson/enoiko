@@ -880,11 +880,21 @@ about what is repeated, skipped or resumed.
      revocation in between must win (`plugin.action_denied`,
      `not_granted_at_execution`). Where a service records a caller it gets
      the plugin's actor id: a v8 UUID from BLAKE3 of `plugin:<id>`, stable,
-     never a user's. It goes where no foreign key checks it (`granted_by`,
-     audit `by`); the provenance columns that reference `auth.users`
-     (`created_by`, `updated_by`) record NULL instead (`NO_USER`), which is
-     the truth: no user did it. `plugin.action_executed` (with `plugin_id`
-     and `actor_id`) is the line that ties the services' lines back.
+     never a user's. It goes into `granted_by` and audit `by`, and into the
+     author columns (`created_by`, `updated_by`, `content_modified_by`),
+     which reference `auth.principals` rather than `auth.users`
+     (`migrations/20261224120000_principals.sql`). A principal is a user
+     (a row kept by triggers on `auth.users`) or a plugin (registered by
+     the manager as it loads, and by the action service before its first
+     write; retired, never deleted, on uninstall, so history keeps the
+     name). A plugin is never put in `auth.users`: every query that lists,
+     counts, searches or authenticates users would then have to remember
+     to exclude it. The UI resolves authors through
+     `GET /api/principals/{id}`, which applies the user-profile rule to a
+     user and shows a plugin to internal callers only. A first cut recorded
+     NULL for a plugin, which showed its work as by nobody.
+     `plugin.action_executed` (with `plugin_id` and `actor_id`) is the line
+     that ties the services' lines back.
    - **One write path.** A plugin's grant write goes through
      `GrantWriteService`, the same core as `POST /api/grants` (drive
      policies, then the drive service's guards for drive grants, then
@@ -920,12 +930,14 @@ about what is repeated, skipped or resumed.
      could remove an Owner. The shared revoke asks first; pinned in
      `tests/api/drives_membership.hurl` (Step 25b). This also exists on
      `main`.
-   - **Also found, not fixed here:** `PUT /api/grants/role` writes without
-     the drive policies (`forbid_sharing`, `forbid_external_sharing`), so a
-     role change on a file in a drive that forbids sharing is accepted.
-     Routing it through `GrantWriteService::set_role` closes it, but it
-     changes what an existing endpoint accepts, so it belongs in its own
-     change with its own Hurl pin.
+   - **Another closed here:** `PUT /api/grants/role` wrote without the
+     drive policies (`forbid_sharing`, `forbid_public_links`,
+     `forbid_external_sharing`), so in a drive that forbids sharing a
+     "role change" to someone with no grant minted the grant `POST` refuses.
+     It now goes through `GrantWriteService::set_role` like every other
+     writer; pinned in `tests/api/drive_policies.hurl` (Step 10b). A role
+     change on a grant made before the policy was switched on is refused
+     too: changing a role is granting it, and revoking still works.
    - **A disabled link is reversible.** Its token grants MOVE to
      `storage.disabled_link_grants` (same id, role and expiry), and the
      link is stamped `disabled_at`, in one transaction. The access check is
@@ -947,9 +959,6 @@ about what is repeated, skipped or resumed.
      `owner_id`), and a way to list drives and folders: a plugin learns a
      personal drive's id from `grants.list` (`types = ["drive"]`), and moves
      its contents without listing them.
-   - What a plugin created or moved records NULL as `created_by` /
-     `updated_by`, so the UI shows no author; only the audit log names the
-     plugin.
    - `user.profile:read` and the `deprovision` test fixture.
    - A disabled link is absent from its owner's "shared by me" list, which
      reads the grants. That is fine for a departed user, but an admin view

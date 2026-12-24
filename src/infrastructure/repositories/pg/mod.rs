@@ -23,6 +23,7 @@ mod notification_pg_repository;
 mod opaque_pg_repository;
 pub mod pg_error;
 pub mod playlist_pg_repository;
+pub mod principal_pg_repository;
 mod recent_changes_pg_repository;
 mod recent_items_pg_repository;
 mod session_pg_repository;

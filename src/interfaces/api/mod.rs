@@ -242,6 +242,7 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
         // Users handler — public profile lookup (auth-required, but
         // returns the callee's public view, not `/me`'s self-view).
         handlers::users_handler::get_user_profile,
+        handlers::principals_handler::get_principal,
         // Batch handlers (free functions)
         handlers::batch_handler::move_files_batch,
         handlers::batch_handler::copy_files_batch,
@@ -544,6 +545,8 @@ use crate::interfaces::middleware::server_status::{HeaderPayload, ProgressHeader
             PaginationRequestDto,
             // User / Auth schemas
             PublicUserDto,
+            crate::application::dtos::principal_dto::PrincipalDto,
+            crate::application::dtos::principal_dto::PluginPrincipalDto,
             LoginDto,
             RegisterDto,
             SetupAdminDto,

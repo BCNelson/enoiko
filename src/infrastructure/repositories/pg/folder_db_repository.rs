@@ -941,7 +941,7 @@ impl FolderRepository for FolderDbRepository {
         .bind(&name)
         .bind(&parent_id)
         .bind(drive_id)
-        .bind(crate::domain::entities::user::recorded_by(caller_id))
+        .bind(caller_id)
         .fetch_one(self.pool())
         .await
         .map_err(|e| {
@@ -1033,7 +1033,7 @@ impl FolderRepository for FolderDbRepository {
                             .bind(&candidate)
                             .bind(parent_uuid)
                             .bind(drive_id)
-                            .bind(crate::domain::entities::user::recorded_by(caller_id))
+                            .bind(caller_id)
                             .fetch_one(conn)
                             .await?;
                             Ok((row, candidate))
@@ -1504,7 +1504,7 @@ impl FolderRepository for FolderDbRepository {
             )
             .bind(new_parent_id)
             .bind(id)
-            .bind(crate::domain::entities::user::recorded_by(caller_id))
+            .bind(caller_id)
             .fetch_optional(self.pool())
         })
         .await

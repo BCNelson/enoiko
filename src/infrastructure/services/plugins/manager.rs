@@ -56,6 +56,7 @@ use crate::application::ports::plugin_ports::{
     QueueRollup, QueueStatus, RetentionSettings, UpgradeMode, event_export_name,
 };
 use crate::application::ports::plugin_ports::{LimitInfo, SettingInfo};
+use crate::application::ports::principal_ports::PrincipalRegistry;
 use crate::common::config::PluginConfig;
 use tokio::sync::broadcast;
 
@@ -256,6 +257,10 @@ pub struct ExtismPluginManager {
     /// Where permission decisions are kept. In memory until DI wires
     /// Postgres ([`Self::set_decision_store`]).
     decision_store: Arc<dyn DecisionStore>,
+    /// Where plugins are registered as authors (`auth.principals`), so what
+    /// they create or move names them. `None` until DI wires it, and in unit
+    /// tests, where nothing is written.
+    principals: Option<Arc<dyn PrincipalRegistry>>,
 }
 
 impl ExtismPluginManager {
@@ -313,6 +318,7 @@ impl ExtismPluginManager {
                     calls: None,
                     monitor: None,
                     decision_store: Arc::new(MemoryDecisionStore::default()),
+                    principals: None,
                 };
             }
         };
@@ -378,6 +384,7 @@ impl ExtismPluginManager {
             calls: None,
             monitor: None,
             decision_store: Arc::new(MemoryDecisionStore::default()),
+            principals: None,
         }
     }
 
@@ -410,6 +417,37 @@ impl ExtismPluginManager {
         self.decision_store = store;
     }
 
+    /// Register plugins as authors in `registry` from now on. DI calls this
+    /// before [`Self::load_grants`], which registers every loaded plugin.
+    pub fn set_principal_registry(&mut self, registry: Arc<dyn PrincipalRegistry>) {
+        self.principals = Some(registry);
+    }
+
+    /// Record `id` (under its current name) as an author. A failure is
+    /// logged, not returned: the plugin still runs, and its action service
+    /// registers it again before its first write (`PluginActionService`).
+    async fn register_principal(&self, id: &str) {
+        let Some(registry) = &self.principals else {
+            return;
+        };
+        let name = self
+            .read_plugins()
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.name.clone());
+        let Some(name) = name else {
+            return;
+        };
+        if let Err(e) = registry.register_plugin(id, &name).await {
+            tracing::warn!(
+                target: "oxicloud::plugins",
+                plugin_id = %id,
+                error = %e,
+                "registering a plugin as an author failed; its first write retries"
+            );
+        }
+    }
+
     /// Load every plugin's decisions and upgrade mode from the store.
     pub async fn load_grants(&self) -> Result<(), String> {
         let mut all = self.decision_store.load_all().await?;
@@ -431,6 +469,7 @@ impl ExtismPluginManager {
         let ids: Vec<String> = self.read_plugins().iter().map(|p| p.id.clone()).collect();
         for id in ids {
             self.publish_limits(&id);
+            self.register_principal(&id).await;
         }
         Ok(())
     }
@@ -898,21 +937,26 @@ impl ExtismPluginManager {
         let staged = self.stage(manifest_toml, &manifest.plugin.entrypoint, wasm)?;
 
         // Hold the write lock across the collision check and the rename so two
-        // concurrent installs of the same id cannot race.
-        let mut plugins = self.write_plugins();
-        if plugins.iter().any(|p| p.id == id) || target.exists() {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(PluginMgmtError::IdExists);
-        }
-        if let Err(e) = std::fs::rename(&staged, &target) {
-            let _ = std::fs::remove_dir_all(&staged);
-            return Err(PluginMgmtError::Io(e.to_string()));
-        }
-        let loaded = LoadedPlugin::new(manifest, target, runtime, true);
-        let info = loaded.info(self.default_mode(), &self.config);
-        plugins.push(loaded);
-        drop(plugins);
+        // concurrent installs of the same id cannot race. A block, not
+        // `drop`: the guard is not `Send`, and the await below must not see
+        // it in scope.
+        let info = {
+            let mut plugins = self.write_plugins();
+            if plugins.iter().any(|p| p.id == id) || target.exists() {
+                let _ = std::fs::remove_dir_all(&staged);
+                return Err(PluginMgmtError::IdExists);
+            }
+            if let Err(e) = std::fs::rename(&staged, &target) {
+                let _ = std::fs::remove_dir_all(&staged);
+                return Err(PluginMgmtError::Io(e.to_string()));
+            }
+            let loaded = LoadedPlugin::new(manifest, target, runtime, true);
+            let info = loaded.info(self.default_mode(), &self.config);
+            plugins.push(loaded);
+            info
+        };
         self.publish_limits(&id);
+        self.register_principal(&id).await;
         Ok(info)
     }
 
@@ -1128,6 +1172,8 @@ impl PluginManagementPort for ExtismPluginManager {
                 "👮🏻‍♂️ plugin upgrade held for approval"
             );
         }
+        // A new version may carry a new name.
+        self.register_principal(&id).await;
         self.info_of(&id)
     }
 
@@ -1210,6 +1256,17 @@ impl PluginManagementPort for ExtismPluginManager {
                 .ok_or(PluginMgmtError::NotFound)?;
             plugins.remove(pos)
         };
+        // Its row stays, so what it created or moved still names it.
+        if let Some(registry) = &self.principals
+            && let Err(e) = registry.retire_plugin(id).await
+        {
+            tracing::warn!(
+                target: "oxicloud::plugins",
+                plugin_id = %id,
+                error = %e,
+                "marking a removed plugin's author record failed; it still reads as installed"
+            );
+        }
         // A later install of the same id starts undecided, whoever wrote it.
         if let Err(e) = self.decision_store.forget(id).await {
             tracing::warn!(
@@ -1364,6 +1421,7 @@ impl PluginManagementPort for ExtismPluginManager {
             caller_id = %caller_id,
             "👮🏻‍♂️ plugin upgrade approved"
         );
+        self.register_principal(id).await;
         self.info_of(id)
     }
 

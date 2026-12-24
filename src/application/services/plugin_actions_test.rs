@@ -3,11 +3,8 @@
 //! Every test makes its own users, drives, folders and links and asserts
 //! only on them (AGENTS.md § DB integration tests share one database).
 //!
-//! File moves are not exercised here: a file row needs a blob behind it.
-//! `items.move` on a file runs the same gated core as a user's cross-drive
-//! move (`move_file_gated`), which tests/api/cross_drive_move.hurl covers;
-//! what is plugin-specific (owner protection, the already-there skip) is
-//! shared with the folder path tested below.
+//! File rows are seeded by SQL over a placeholder blob (`Fixture::file`): a
+//! move touches only the row, never the content, so no bytes are needed.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +19,7 @@ use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::ports::message_bus_ports::{MessageBus, NoopReplicator};
 use crate::application::ports::plugin_ports::{ActionContext, PluginAction, PluginGrantPort};
+use crate::application::ports::principal_ports::{Principal, PrincipalRegistry};
 use crate::application::ports::share_ports::ShareStoragePort;
 use crate::application::services::drive_management_service::DriveManagementService;
 use crate::application::services::external_mount_router::MountRouter;
@@ -35,6 +33,7 @@ use crate::domain::services::authorization::{Resource, Role, Subject};
 use crate::infrastructure::repositories::pg::file_blob_read_repository::FileBlobReadRepository;
 use crate::infrastructure::repositories::pg::file_blob_write_repository::FileBlobWriteRepository;
 use crate::infrastructure::repositories::pg::folder_db_repository::FolderDbRepository;
+use crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository;
 use crate::infrastructure::repositories::pg::{
     DrivePgRepository, SharePgRepository, SubjectGroupPgRepository, UserPgRepository,
 };
@@ -55,6 +54,7 @@ impl PluginGrantPort for Grants {
 
 struct Fixture {
     pool: Arc<PgPool>,
+    principals: Arc<PrincipalPgRepository>,
     authz: Arc<PgAclEngine>,
     shares: Arc<SharePgRepository>,
     drives: Arc<DrivePgRepository>,
@@ -64,6 +64,7 @@ struct Fixture {
     /// What this test made, deleted by `cleanup`.
     users: Vec<Uuid>,
     drive_ids: Vec<Uuid>,
+    blobs: Vec<String>,
 }
 
 async fn fixture() -> Fixture {
@@ -108,7 +109,13 @@ async fn fixture_at(url: &str) -> Fixture {
     );
     let files = Arc::new(
         FileManagementService::with_trash(
-            Arc::new(FileBlobWriteRepository::new_stub()),
+            // The real repository: a move is one UPDATE on the row. Only
+            // the blob handler is a stub, since a move never reads content.
+            Arc::new(FileBlobWriteRepository::new(
+                pool.clone(),
+                Arc::new(BlobHandler::new_stub()),
+                moka::sync::Cache::builder().max_capacity(16).build(),
+            )),
             None,
             Some(file_reads.clone()),
             None,
@@ -118,8 +125,15 @@ async fn fixture_at(url: &str) -> Fixture {
         .with_drive_repo(drives.clone()),
     );
     let grants = Arc::new(Grants(AtomicBool::new(true)));
+    // Registered as the manager would on load, so authorship reads its name.
+    let principals = Arc::new(PrincipalPgRepository::new(pool.clone()));
+    principals
+        .register_plugin(&ctx().plugin_id, PLUGIN_NAME)
+        .await
+        .unwrap();
     let svc = PluginActionService::new(PluginActionDeps {
         grants: grants.clone(),
+        principals: principals.clone(),
         shares: shares.clone(),
         authz: authz.clone(),
         grant_writes: Arc::new(GrantWriteService::new(
@@ -138,6 +152,7 @@ async fn fixture_at(url: &str) -> Fixture {
     let actions = svc.actions();
     Fixture {
         pool,
+        principals,
         authz,
         shares,
         drives,
@@ -146,8 +161,11 @@ async fn fixture_at(url: &str) -> Fixture {
         actions,
         users: Vec::new(),
         drive_ids: Vec::new(),
+        blobs: Vec::new(),
     }
 }
+
+const PLUGIN_NAME: &str = "Test deprovisioner";
 
 fn ctx() -> ActionContext {
     ActionContext {
@@ -197,10 +215,63 @@ impl Fixture {
     async fn folder(&self, parent: Uuid, name: &str) -> Uuid {
         let f = self
             .folders
-            .create_folder_as_actor(&parent.to_string(), name, Uuid::new_v4())
+            .create_folder_as_actor(&parent.to_string(), name, ctx().actor_id())
             .await
             .unwrap();
         Uuid::parse_str(&f.id).unwrap()
+    }
+
+    /// A file in `folder` of `drive`, uploaded by `owner`, over a placeholder
+    /// blob of its own (deleted by `cleanup`).
+    async fn file(&mut self, drive: Uuid, folder: Uuid, owner: Uuid) -> Uuid {
+        let hash = format!(
+            "{:032x}{:032x}",
+            Uuid::new_v4().as_u128(),
+            Uuid::new_v4().as_u128()
+        );
+        sqlx::query(
+            "INSERT INTO storage.blobs (hash, size, ref_count, content_type) \
+             VALUES ($1, 3, 1, 'text/plain')",
+        )
+        .bind(&hash)
+        .execute(self.pool.as_ref())
+        .await
+        .unwrap();
+        self.blobs.push(hash.clone());
+        sqlx::query_scalar(
+            "INSERT INTO storage.files \
+               (name, folder_id, drive_id, blob_hash, size, mime_type, is_trashed, \
+                created_by, updated_by) \
+             VALUES ($1, $2, $3, $4, 3, 'text/plain', false, $5, $5) RETURNING id",
+        )
+        .bind(format!("f-{}.txt", Uuid::new_v4().simple()))
+        .bind(folder)
+        .bind(drive)
+        .bind(&hash)
+        .bind(owner)
+        .fetch_one(self.pool.as_ref())
+        .await
+        .unwrap()
+    }
+
+    /// `(folder_id, drive_id, created_by, updated_by)` of a file.
+    async fn file_row(&self, file: Uuid) -> (Uuid, Uuid, Option<Uuid>, Option<Uuid>) {
+        sqlx::query_as(
+            "SELECT folder_id, drive_id, created_by, updated_by FROM storage.files WHERE id = $1",
+        )
+        .bind(file)
+        .fetch_one(self.pool.as_ref())
+        .await
+        .unwrap()
+    }
+
+    /// `(created_by, updated_by)` of a folder.
+    async fn authors_of(&self, folder: Uuid) -> (Option<Uuid>, Option<Uuid>) {
+        sqlx::query_as("SELECT created_by, updated_by FROM storage.folders WHERE id = $1")
+            .bind(folder)
+            .fetch_one(self.pool.as_ref())
+            .await
+            .unwrap()
     }
 
     async fn parent_of(&self, folder: Uuid) -> Option<String> {
@@ -283,6 +354,16 @@ impl Fixture {
     }
 
     async fn cleanup(&self) {
+        sqlx::query("DELETE FROM storage.files WHERE blob_hash = ANY($1)")
+            .bind(&self.blobs)
+            .execute(self.pool.as_ref())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM storage.blobs WHERE hash = ANY($1)")
+            .bind(&self.blobs)
+            .execute(self.pool.as_ref())
+            .await
+            .ok();
         for sql in [
             "DELETE FROM storage.role_grants WHERE resource_type = 'drive' AND resource_id = ANY($1)",
             "DELETE FROM storage.drives WHERE id = ANY($1)",
@@ -731,6 +812,19 @@ async fn items_move_hands_a_drives_contents_over() {
         Some(to_root.to_string())
     );
 
+    // The plugin is the author of what it did, not "unknown": the moved
+    // folders' `updated_by` and the new folder's `created_by` name its
+    // principal, which reads back as the plugin. These were NULL while the
+    // author columns referenced auth.users, which a plugin is not in.
+    let actor = ctx().actor_id();
+    let dest_id = Uuid::parse_str(&dest).unwrap();
+    assert_eq!(f.authors_of(a).await.1, Some(actor), "moved by the plugin");
+    assert_eq!(f.authors_of(dest_id).await, (Some(actor), Some(actor)));
+    match f.principals.get(actor).await.unwrap() {
+        Some(Principal::Plugin(p)) => assert_eq!(p.name, PLUGIN_NAME),
+        other => panic!("the author is the plugin: {other:?}"),
+    }
+
     let again = f.call("items.move", args).await.unwrap();
     assert_eq!(again["moved"], 0, "{again}");
     assert_eq!(again["to"], json!(dest), "the same folder is reused");
@@ -808,5 +902,50 @@ async fn a_revoke_filter_pages_past_the_grants_it_kept() {
         first["kept"][0]["grant"]["id"], second["kept"][0]["grant"]["id"],
         "each page kept a different grant"
     );
+    f.cleanup().await;
+}
+
+// A file moves between drives under the plugin's permission: its folder and
+// its drive change together, and its `updated_by` names the plugin while
+// `created_by` still names who uploaded it. File moves had no coverage
+// here because the fixture used a stub write repository that connects to
+// nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn items_move_moves_a_file_across_drives_as_the_plugin() {
+    let mut f = fixture().await;
+    let leaving = f.user(true, false).await;
+    let heir = f.user(true, false).await;
+    let (from, from_root) = f.drive(leaving).await;
+    let (to, to_root) = f.drive(heir).await;
+    let file = f.file(from, from_root, leaving).await;
+
+    let r = f
+        .call(
+            "items.move",
+            json!({ "items": [{ "type": "file", "id": file }], "to": to_root }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r["moved"], 1, "{r}");
+    let (folder, drive, created_by, updated_by) = f.file_row(file).await;
+    assert_eq!(
+        (folder, drive),
+        (to_root, to),
+        "folder and drive move together"
+    );
+    assert_eq!(created_by, Some(leaving), "the uploader stays the uploader");
+    assert_eq!(updated_by, Some(ctx().actor_id()), "the plugin moved it");
+
+    // Already there: a recovered call does nothing a second time.
+    let again = f
+        .call(
+            "items.move",
+            json!({ "items": [{ "type": "file", "id": file }], "to": to_root }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["moved"], 0, "{again}");
+    assert_eq!(again["unchanged"], 1, "{again}");
+    let _ = from;
     f.cleanup().await;
 }

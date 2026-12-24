@@ -124,3 +124,42 @@ describe('seedUser priming', () => {
 		expect(result?.name).toBe('user-u-inflight'); // from the HTTP response, not the stale seed
 	});
 });
+
+// Author ids are principals: a plugin's moves and folders record its actor
+// id, which `/api/users/{id}` cannot answer (a plugin is no user), so the
+// author cell showed a bare UUID. The resolver asks `/api/principals/{id}`
+// and maps a plugin to its name, never to a person's fields.
+describe('resolveUser on a plugin author', () => {
+	it('resolves a plugin principal by name, flagged as a plugin', async () => {
+		f.mockResolvedValue({
+			ok: true,
+			status: 200,
+			json: async () => ({
+				kind: 'plugin',
+				id: 'p-actor',
+				plugin_id: 'deprovision',
+				name: 'Deprovisioner',
+				removed: true
+			})
+		});
+		const p = await users.resolveUser('p-actor');
+		expect(f).toHaveBeenCalledWith('/api/principals/p-actor', expect.anything());
+		expect(p).toMatchObject({
+			name: 'Deprovisioner',
+			kind: 'plugin',
+			removed: true,
+			email: '',
+			isExternal: false
+		});
+	});
+
+	it('still reads a person exactly as before', async () => {
+		f.mockResolvedValue({
+			ok: true,
+			status: 200,
+			json: async () => ({ kind: 'user', ...(await okUser('u-kind').json()) })
+		});
+		const u = await users.resolveUser('u-kind');
+		expect(u).toMatchObject({ name: 'user-u-kind', kind: 'user', removed: false });
+	});
+});

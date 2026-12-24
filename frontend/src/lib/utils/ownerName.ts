@@ -41,18 +41,25 @@ export async function resolveOwnerName(ownerId: string): Promise<string> {
 	const promise = (async () => {
 		let name = shortId(ownerId);
 		try {
-			const res = await apiFetch(`/api/users/${encodeURIComponent(ownerId)}`, {
+			// A principal: a person, or a plugin (an author id can be either).
+			const res = await apiFetch(`/api/principals/${encodeURIComponent(ownerId)}`, {
 				credentials: 'same-origin'
 			});
 			if (res.ok) {
 				const u = (await res.json()) as {
+					kind?: 'user' | 'plugin';
+					name?: string;
 					username?: string;
 					given_name?: string;
 					family_name?: string;
 					email?: string;
 				};
-				const full = [u.given_name, u.family_name].filter(Boolean).join(' ').trim();
-				name = u.username || full || u.email || name;
+				if (u.kind === 'plugin') {
+					name = u.name || name;
+				} else {
+					const full = [u.given_name, u.family_name].filter(Boolean).join(' ').trim();
+					name = u.username || full || u.email || name;
+				}
 			}
 		} catch {
 			// keep the UUID fallback

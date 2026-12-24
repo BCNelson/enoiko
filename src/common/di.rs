@@ -1252,6 +1252,11 @@ impl AppServiceFactory {
                         maintenance_pool.clone(),
                     ),
                 ));
+                manager.set_principal_registry(Arc::new(
+                    crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository::new(
+                        maintenance_pool.clone(),
+                    ),
+                ));
                 let manager = Arc::new(manager);
                 // Grants first, then deliveries: until they load nothing is
                 // granted, so a plugin with a required permission would sit
@@ -1330,6 +1335,11 @@ impl AppServiceFactory {
                     let svc = PluginActionService::new(PluginActionDeps {
                         grants: Arc::new(
                             crate::infrastructure::services::plugins::decisions::PgDecisionStore::new(
+                                grants_pool.clone(),
+                            ),
+                        ),
+                        principals: Arc::new(
+                            crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository::new(
                                 grants_pool,
                             ),
                         ),
@@ -5360,6 +5370,25 @@ impl AppState {
             self.drive_repo.clone(),
             self.drive_management_service.clone(),
             self.bus.clone(),
+        )
+    }
+
+    /// Who an author id is (`principal_service.rs`). `None` without a
+    /// database or auth, where there are no authors to name.
+    pub fn principals(
+        &self,
+    ) -> Option<crate::application::services::principal_service::PrincipalService> {
+        let pool = self.db_pool.clone()?;
+        let auth = self.auth_service.as_ref()?;
+        Some(
+            crate::application::services::principal_service::PrincipalService::new(
+                Arc::new(
+                    crate::infrastructure::repositories::pg::principal_pg_repository::PrincipalPgRepository::new(
+                        pool,
+                    ),
+                ),
+                auth.auth_application_service.clone(),
+            ),
         )
     }
 

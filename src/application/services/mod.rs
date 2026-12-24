@@ -43,6 +43,7 @@ pub mod plugin_actions;
 #[cfg(all(test, feature = "plugins", feature = "integration_tests"))]
 #[allow(dead_code)]
 mod plugin_actions_test;
+pub mod principal_service;
 pub mod recent_service;
 pub mod recipient_notification_service;
 pub mod registration_policy;

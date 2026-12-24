@@ -1521,7 +1521,7 @@ impl FileWritePort for FileBlobWriteRepository {
         )
         .bind(&target_folder_id)
         .bind(file_id)
-        .bind(crate::domain::entities::user::recorded_by(caller_id))
+        .bind(caller_id)
         .fetch_optional(self.pool.as_ref())
         .await
         .map_err(|e| {

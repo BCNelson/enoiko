@@ -1,5 +1,11 @@
 /**
- * Per-user profile resolution via `GET /api/users/{id}`, cached per id.
+ * Per-author resolution via `GET /api/principals/{id}`, cached per id.
+ *
+ * An id from `created_by` / `updated_by` / `content_modified_by` is a
+ * principal: a person, or a plugin acting under its own permissions. The
+ * endpoint answers for both, with exactly the `/api/users/{id}` rule for a
+ * person, so this one resolver serves every author cell and every share
+ * chip. A plugin resolves with `kind: 'plugin'` and its manifest name.
  *
  * Used to render external (and any non-directory) users in share/recipient UIs
  * with their real name, email, avatar and an internal/external flag — the
@@ -23,6 +29,10 @@ export interface ResolvedUser {
 	 * source didn't compute presence (a bare `resolveUser(id)` from
 	 * pre-3-layer callers, an older backend build) — dot stays dark. */
 	isOnline: boolean;
+	/** `plugin` for a plugin's actor id: an author, never a person. */
+	kind: 'user' | 'plugin';
+	/** A plugin uninstalled since; its past work still names it. */
+	removed: boolean;
 }
 
 /** Subset of the backend `PublicUserDto` we consume here. */
@@ -35,6 +45,36 @@ interface PublicUserShape {
 	is_online?: boolean;
 }
 
+/** Backend `PrincipalDto`: tagged by `kind`. */
+type PrincipalShape =
+	| ({ kind: 'user' } & PublicUserShape)
+	| { kind: 'plugin'; id: string; plugin_id: string; name: string; removed: boolean };
+
+function fromPrincipal(p: PrincipalShape): ResolvedUser {
+	if (p.kind === 'plugin') {
+		return {
+			id: p.id,
+			name: p.name,
+			email: '',
+			image: null,
+			isExternal: false,
+			isOnline: false,
+			kind: 'plugin',
+			removed: p.removed
+		};
+	}
+	return {
+		id: p.id,
+		name: p.username?.trim() || p.email || p.id,
+		email: p.email ?? '',
+		image: p.image ?? null,
+		isExternal: p.is_external,
+		isOnline: p.is_online ?? false,
+		kind: 'user',
+		removed: false
+	};
+}
+
 // id → in-flight/resolved lookup (the Promise is cached so concurrent callers
 // for the same id share one request, and a `null` result isn't re-fetched).
 const cache = new Map<string, Promise<ResolvedUser | null>>();
@@ -45,19 +85,11 @@ export function resolveUser(id: string): Promise<ResolvedUser | null> {
 
 	const pending = (async (): Promise<ResolvedUser | null> => {
 		try {
-			const res = await apiFetch(`/api/users/${encodeURIComponent(id)}`, {
+			const res = await apiFetch(`/api/principals/${encodeURIComponent(id)}`, {
 				credentials: 'same-origin'
 			});
 			if (!res.ok) return null;
-			const u = (await res.json()) as PublicUserShape;
-			return {
-				id: u.id,
-				name: u.username?.trim() || u.email || u.id,
-				email: u.email ?? '',
-				image: u.image ?? null,
-				isExternal: u.is_external,
-				isOnline: u.is_online ?? false
-			};
+			return fromPrincipal((await res.json()) as PrincipalShape);
 		} catch {
 			return null;
 		}
@@ -90,13 +122,6 @@ export function seedUser(u: {
 	is_online?: boolean;
 }): void {
 	if (cache.has(u.id)) return;
-	const resolved: ResolvedUser = {
-		id: u.id,
-		name: u.username?.trim() || u.email || u.id,
-		email: u.email,
-		image: u.image ?? null,
-		isExternal: u.is_external,
-		isOnline: u.is_online ?? false
-	};
+	const resolved = fromPrincipal({ kind: 'user', ...u });
 	cache.set(u.id, Promise.resolve(resolved));
 }
