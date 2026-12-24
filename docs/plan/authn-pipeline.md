@@ -27,6 +27,51 @@ has shipped is worse than no status at all.
 | OIDC backchannel logout applies immediately | **done** | `0228c1433` |
 | Scope narrowing, obligations, delegation cap (part B) | **not started** | needs `scope-gates.md` PR 2 (`Scope` + enforcement) — and nothing from PR 1 |
 
+## An unbuilt half is a live gap, not a backlog item
+
+The one **not started** row above is not neutral. Part B is scope *narrowing*,
+and until it exists the narrowing does not happen anywhere — so a credential
+issued with a restricted scope is enforced at the doors that read the claim and
+nowhere else. A reader looking at this table sees "part B pending" and infers
+work not yet valuable; what it actually describes is a restriction the product
+advertises and does not keep.
+
+[`scope-gates.md`](scope-gates.md) states the same thing in its opening, as the
+*trigger* for its own second half:
+
+> The credential-scope half (§ Credential scopes) has its own trigger: the
+> device flow already collects and displays scopes it does not enforce.
+
+That sentence is a correct description of a security gap, written down before
+the work began, and it stayed accurate through both of that plan's PRs shipping.
+It carried no issue number, so nothing tracked it and nothing tested it. An
+external reviewer reported it to us in December 2026 — from reading the same
+code the sentence describes.
+
+**So: a plan sentence of the form "X already does A but not B" is a finding.**
+File it, or fix it in the PR that writes it down. Writing it in a plan feels
+like recording it; it is closer to the opposite, because the plan reads as
+design intent to everyone except the person who wrote that line.
+
+Two corollaries, both earned the same way:
+
+* **Say what a pending phase leaves exposed, not only what it will add.** The
+  row above now has this section; a future row should carry the consequence in
+  the plan rather than in a reviewer's head.
+* **A phase boundary is where enforcement goes missing.** Part A collects the
+  scope, part B was to enforce the narrowing, and the gap lived precisely
+  between them — which is also why `scope-gates.md` can say every operation
+  declares an area, truthfully, while the restriction still fails to hold. Both
+  statements are true; neither is the whole.
+
+A finished design can fail differently, and the distinction matters when
+assigning a remedy. The base-path gate bug was not an unbuilt half — the gates
+were complete and every operation declared an area — it was a complete design
+with no test at the one deployment shape that breaks it (`MatchedPath` carrying
+a prefix the registry's templates lack). Unfinished work needs finishing;
+finished work needs a test at each shape it ships in. Reading the second as the
+first sends you to write code that already exists.
+
 Verified at the wire, not only in unit tests: the deactivated-account
 refusal on every door (`e3ead258c` `52b2179a9`, OPAQUE's in
 `opaque-hurl-helper` at `4355aec71`) and both revocation forms
