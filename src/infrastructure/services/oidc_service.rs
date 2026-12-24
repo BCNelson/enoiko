@@ -1018,7 +1018,7 @@ mod tests {
             issuer_url: format!(
                 "http://sentinel-user:sentinel-pass@{addr}?client_secret=sentinel-query"
             ),
-            client_secret: "client-secret-sentinel".to_string(),
+            client_secret: "test-secret-oidc-client".to_string(),
             ..OidcConfig::default()
         });
 
@@ -1047,13 +1047,13 @@ mod tests {
         );
         assert_credentials_absent(&err.message);
         assert!(
-            !err.message.contains("client-secret-sentinel"),
+            !err.message.contains("test-secret-oidc-client"),
             "{}",
             err.message
         );
         assert!(logs.contains("OIDC discovery connection failed"), "{logs}");
         assert_credentials_absent(&logs);
-        assert!(!logs.contains("client-secret-sentinel"), "{logs}");
+        assert!(!logs.contains("test-secret-oidc-client"), "{logs}");
         assert!(!logs.contains("TestOidcConnectionDto"), "{logs}");
     }
 

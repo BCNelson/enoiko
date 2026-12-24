@@ -47,11 +47,24 @@ paths = [
 # path pattern reaches those without excluding `src/`, which would blind the
 # scanner to the only tree that matters.
 #
-# Handle them individually instead, by `regexes` below or a `.gitleaksignore`
-# fingerprint, and never by widening `paths`. A fingerprint is
-# `path:rule-id:line`, so it survives edits elsewhere in the file but NOT a line
-# shift — which is the honest tradeoff: it fails toward re-reporting rather than
-# toward silence.
+# The `regexes` below reach them instead, by making test credentials
+# RECOGNISABLE rather than by excluding where they live.
 #
-# [allowlist.regexes] is intentionally absent. Adding one here would apply
-# repo-wide, including to src/, which is the mistake `paths` exists to avoid.
+# A value regex is repo-wide, src/ included — the thing the `paths` list above
+# exists to avoid. It is safe here only because of what it matches: `test-…`
+# is not a shape anyone issues a real credential in, so excluding it blinds the
+# scanner to nothing that could be live. That safety is a property of the
+# PREFIX, not of regexes in general, so keep these anchored and literal. A
+# pattern like `[A-Za-z0-9]{32}` would be the mistake.
+#
+# The convention this depends on: a credential fixture is spelled `test-<what>`
+# — `test-password-wrong`, `test-secret-oidc`. Anything format-constrained
+# (a hex key, base64, a fixed 32 bytes) cannot carry a prose prefix and is NOT
+# covered; those keep a `.gitleaksignore` fingerprint, which is
+# `path:rule-id:line` and so fails toward re-reporting on a line shift rather
+# than toward silence.
+# Fixtures following the convention, wherever they live — including the ~36
+# files with inline `#[cfg(test)]` modules, which no path pattern can reach.
+regexes = [
+  '''\btest-(password|secret|key|token|passphrase)-[A-Za-z0-9._-]*''',
+]

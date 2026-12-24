@@ -40,6 +40,22 @@ secret:
     - '**/*.test.*'
     - 'benches/**'
 
+  # The naming convention, and what ggshield can and cannot do with it.
+  #
+  # A credential fixture is spelled `test-<what>` — `test-password-wrong`,
+  # `test-secret-oidc`. `.gitleaks.toml` allowlists that shape as a REGEX, which
+  # reaches the inline `#[cfg(test)]` fixtures in `src/` that no glob can.
+  #
+  # ggshield has no equivalent: `ignored_matches` takes a value or its hash, and
+  # `ignored_detectors` takes a detector name. Neither accepts a pattern. So the
+  # convention does not make these entries unnecessary here — it makes them
+  # PREDICTABLE, because every fixture is recognisable on sight and a reviewer
+  # can tell at a glance that an `ignored_matches` entry is a fixture and not a
+  # live credential someone quietly silenced.
+  #
+  # Anything format-constrained — a hex key, base64, a fixed 32 bytes — cannot
+  # carry a prose prefix at all, so it is a fixture only by context.
+
   # NOT solvable by path, deliberately: this repo keeps most Rust tests as
   # inline `#[cfg(test)]` modules in the source file they test (~36 files),
   # so their fixtures — `let password = "test_password_123"` in

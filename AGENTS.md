@@ -600,6 +600,37 @@ Pick the home by lifespan and audience:
 Cross-link rather than duplicate. A fact in two places drifts, and the copy
 a reader finds first is as likely to be the stale one.
 
+# Credential fixtures are spelled `test-<what>`
+
+**A password, secret, key or token used in a test is named
+`test-password-…`, `test-secret-…`, `test-key-…` or `test-token-…`** —
+`test-password-wrong`, `test-secret-oidc-client`. Not `same_password`, not
+`s3cret-passphrase`, not `TestPassword1!`.
+
+The reason is tooling, not taste. Most Rust tests here live in inline
+`#[cfg(test)]` modules (~36 files), so their fixtures sit in `src/` beside
+production code, and **no path-based exclusion can separate them** without
+excluding `src/` — the one tree that matters. A recognisable prefix is the only
+filter that reaches them, and `.gitleaks.toml` allowlists exactly that shape.
+
+What the prefix does and does not buy, so nobody expects more:
+
+| tool | effect |
+|---|---|
+| **gitleaks** | allowlisted by regex — the fixture stops being reported anywhere, `src/` included |
+| **GitGuardian** | no pattern allowlist exists; `ignored_matches` still needs an entry, but a reviewer can tell on sight that it is a fixture rather than a live credential someone silenced |
+| **CodeQL** | **no effect.** `rust/hard-coded-cryptographic-value` is a dataflow query — it flags a literal for the SINK it reaches ("this hard-coded value is used as a password"), whatever its text. Dismiss those as "Used in tests" |
+
+Two limits worth knowing before reaching for it:
+
+- **Format-constrained values cannot carry it.** A hex key, base64, a fixed 32
+  bytes — `share_unlock_cookie.rs`'s 62-character hex secret is the worked
+  case. Those stay fixtures by context, and the scanners need a per-value entry.
+- **A value-shaped allowlist applies repo-wide, `src/` included.** It is safe
+  only because `test-…` is not a shape anyone issues a real credential in.
+  That safety belongs to the prefix, not to allowlist regexes in general —
+  never relax it toward something like `[A-Za-z0-9]{32}`.
+
 # What agents must NOT do
 - Edit `Cargo.lock` or `frontend/package-lock.json` by hand
 - Introduce a different JS framework (React, Vue, etc.) — the frontend is

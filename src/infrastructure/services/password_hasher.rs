@@ -125,7 +125,7 @@ mod tests {
     #[tokio::test]
     async fn test_hash_and_verify_password() {
         let hasher = test_hasher();
-        let password = "test_password_123";
+        let password = "test-password-hash";
 
         let hash = hasher
             .hash_password(password)
@@ -148,7 +148,7 @@ mod tests {
     #[tokio::test]
     async fn test_different_hashes_for_same_password() {
         let hasher = test_hasher();
-        let password = "same_password";
+        let password = "test-password-same";
 
         let hash1 = hasher.hash_password(password).await.expect("Should hash");
         let hash2 = hasher.hash_password(password).await.expect("Should hash");
