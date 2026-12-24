@@ -62,17 +62,11 @@ pub struct FileRetrievalService {
 /// Falls back to the previous behaviour for an `io::Error` carrying no
 /// `DomainError`, which is every genuine I/O fault.
 fn stream_read_error(e: std::io::Error) -> DomainError {
-    if let Some((kind, message)) = e
-        .get_ref()
-        .and_then(|r| r.downcast_ref::<DomainError>())
-        // `DomainError` is not `Clone`, so take the two parts that matter:
-        // the kind is what the HTTP layer switches on, the message is what
-        // the operator reads.
-        .map(|d| (d.kind, d.message.clone()))
-    {
-        return DomainError::new(kind, "File", message);
-    }
-    DomainError::internal_error("File", format!("Stream read error: {}", e))
+    // The unboxing lives on the port beside `BlobStream`, because the chunked
+    // read path in `blob_handler` needs the identical recovery (#918) and a
+    // second copy of a security-relevant conversion is a second place for it
+    // to drift.
+    crate::application::ports::blob_storage_ports::stream_error(e, "File")
 }
 
 impl FileRetrievalService {

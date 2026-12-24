@@ -72,6 +72,33 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Pinned boxed byte stream — the return type for blob reads.
 pub type BlobStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
+/// Recover the [`DomainError`] a backend boxed inside a [`BlobStream`] error.
+///
+/// A [`BlobStream`] yields `std::io::Error` because that is what a byte stream
+/// deals in, so a backend that wants to report a *domain* condition — an
+/// object encrypted under a key this server does not hold, say — boxes a
+/// `DomainError` as the io error's inner value. Reading the io error without
+/// unboxing collapses every such condition to `InternalError`, and the HTTP
+/// layer switches on `error_type`: a client told "an internal error occurred,
+/// please try again later" retries forever something that will never succeed
+/// until an operator supplies the key.
+///
+/// `resource` names the caller's subject (`"File"`, `"Dedup"`) and is used
+/// only for the fallback, which is every genuine I/O fault.
+pub fn stream_error(e: std::io::Error, resource: &'static str) -> DomainError {
+    // `DomainError` is not `Clone`, so take the two parts that matter: the
+    // kind is what the HTTP layer switches on, the message is what the
+    // operator reads.
+    if let Some((kind, message)) = e
+        .get_ref()
+        .and_then(|r| r.downcast_ref::<DomainError>())
+        .map(|d| (d.kind, d.message.clone()))
+    {
+        return DomainError::new(kind, resource, message);
+    }
+    DomainError::internal_error(resource, format!("Stream read error: {e}"))
+}
+
 /// Health-check result returned by [`BlobStorageBackend::health_check`].
 #[derive(Debug, Clone, Serialize)]
 pub struct StorageHealthStatus {

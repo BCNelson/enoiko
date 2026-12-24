@@ -89,7 +89,7 @@ use tokio_util::io::StreamReader;
 
 use crate::application::ports::blob_lifecycle::BlobLifecycleHook;
 use crate::application::ports::blob_reference_ports::{BlobReferenceRegistry, RefLevel};
-use crate::application::ports::blob_storage_ports::BlobStorageBackend;
+use crate::application::ports::blob_storage_ports::{BlobStorageBackend, BlobStream, stream_error};
 use crate::application::ports::dedup_ports::{
     BlobMetadataDto, DedupPort, DedupResultDto, DedupStatsDto,
 };
@@ -4873,22 +4873,25 @@ impl crate::infrastructure::scheduler::JobHandler for BlobHandler {
     }
 }
 
-// ─── Tests ───────────────────────────────────────────────────────────────────
-
 /// Pull the first item before the caller sends headers. A chunk stream is
 /// lazy, so an unreadable first chunk became `200` with an empty body (#918).
-async fn first_chunk_or_err(
-    mut s: crate::application::ports::blob_storage_ports::BlobStream,
-) -> Result<crate::application::ports::blob_storage_ports::BlobStream, DomainError> {
+///
+/// The failure goes through [`stream_error`] rather than being stringified:
+/// the backend boxes a `DomainError` inside the io error — `StorageKeyUnavailable`
+/// for an object encrypted under a key this server does not hold — and
+/// `format!`-ing it collapses every such condition to `InternalError`. The
+/// status is 500 either way, so only `error_type` betrays the difference, and
+/// that is what a client switches on: "please try again later" is the wrong
+/// instruction for a condition that never resolves on its own.
+async fn first_chunk_or_err(mut s: BlobStream) -> Result<BlobStream, DomainError> {
     match s.next().await {
-        Some(Err(e)) => Err(DomainError::internal_error(
-            "Dedup",
-            format!("Failed to read blob: {e}"),
-        )),
+        Some(Err(e)) => Err(stream_error(e, "Dedup")),
         Some(Ok(first)) => Ok(Box::pin(stream::once(async move { Ok(first) }).chain(s))),
         None => Ok(s),
     }
 }
+
+// ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
@@ -4916,6 +4919,92 @@ mod tests {
                 .is_err(),
             "range read"
         );
+    }
+
+    /// The eager first-chunk pull above is right, but its first form built the
+    /// refusal with `DomainError::internal_error` and `format!`-ed the cause,
+    /// so a `StorageKeyUnavailable` boxed by the encrypting backend reached the
+    /// client as `error_type: "InternalError"` — "please try again later" for a
+    /// condition that never resolves until an operator supplies the key. The
+    /// upgrade-safety `no-key` scenario caught it; the test above did not,
+    /// because `is_err()` holds either way. So the assertion here is on the
+    /// KIND, which is what the HTTP layer switches on.
+    #[tokio::test]
+    async fn a_first_chunk_failure_keeps_its_domain_kind() {
+        let boxed = std::io::Error::other(DomainError::storage_key_unavailable(
+            "Encryption",
+            "key is not configured",
+        ));
+        let s: BlobStream = Box::pin(stream::once(async move { Err(boxed) }));
+
+        // `BlobStream` is not `Debug`, so `expect_err` does not apply.
+        let Err(err) = first_chunk_or_err(s).await else {
+            panic!("a boxed StorageKeyUnavailable must refuse the read");
+        };
+        assert_eq!(err.kind, ErrorKind::StorageKeyUnavailable);
+        assert_eq!(err.kind.wire_name(), "StorageKeyUnavailable");
+        assert!(
+            err.message.contains("not configured"),
+            "the operator-facing message should survive too, got: {}",
+            err.message
+        );
+    }
+
+    /// The other half: a genuine I/O fault carries no `DomainError` and must
+    /// still become an internal error, keeping its text for the operator.
+    #[tokio::test]
+    async fn a_first_chunk_plain_io_error_is_still_internal() {
+        let io = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "disk went away");
+        let s: BlobStream = Box::pin(stream::once(async move { Err(io) }));
+
+        let Err(err) = first_chunk_or_err(s).await else {
+            panic!("a plain I/O fault must still refuse the read");
+        };
+        assert_eq!(err.kind, ErrorKind::InternalError);
+        assert!(err.message.contains("disk went away"), "{}", err.message);
+    }
+
+    /// The success path, and the way this fix could fail SILENTLY: the chunk
+    /// pulled to test for an error is re-prepended with `once(..).chain(s)`.
+    /// Get that wrong and every chunked read loses its first chunk — a
+    /// corrupted download with a 200, which no error-path test would notice.
+    #[tokio::test]
+    async fn a_pulled_first_chunk_is_put_back_in_order() {
+        let parts = vec![
+            Ok(Bytes::from_static(b"one")),
+            Ok(Bytes::from_static(b"two")),
+            Ok(Bytes::from_static(b"three")),
+        ];
+        let s: BlobStream = Box::pin(stream::iter(parts));
+
+        let Ok(out) = first_chunk_or_err(s).await else {
+            panic!("a readable stream must not refuse");
+        };
+        let collected: Vec<Bytes> = out
+            .map(|r| r.expect("no error in this stream"))
+            .collect()
+            .await;
+        assert_eq!(
+            collected.concat(),
+            b"onetwothree",
+            "the first chunk must come back, and first"
+        );
+    }
+
+    /// An empty stream is not an error: a zero-length blob has no first chunk
+    /// to pull, and must still return a stream rather than a refusal.
+    #[tokio::test]
+    async fn an_empty_stream_is_not_a_failure() {
+        let s: BlobStream = Box::pin(stream::empty());
+
+        let Ok(out) = first_chunk_or_err(s).await else {
+            panic!("an empty stream must not refuse");
+        };
+        let collected: Vec<Bytes> = out
+            .map(|r| r.expect("no error in this stream"))
+            .collect()
+            .await;
+        assert!(collected.is_empty(), "got {} chunk(s)", collected.len());
     }
 
     /// Golden test for the statement `garbage_collect` runs against production
