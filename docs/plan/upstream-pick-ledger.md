@@ -184,6 +184,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 
 | upstream | issue | author | area | +lines | decision | enoiko | what |
 |---|---|---|---|---|---|---|---|
+| [#1022](https://github.com/AtalayaLabs/oxicloud/pull/1022) | — | Pldnwlf | security | +6284 | `pending` | [Enoiko#137](https://github.com/Enoiko/enoiko/pull/137) | fix: hardening pass (authz, OIDC, WOPI, uploads, parsing) — see 7 |
 | [#1013](https://github.com/AtalayaLabs/oxicloud/pull/1013) | [#910](https://github.com/AtalayaLabs/oxicloud/issues/910) | Pldnwlf | authz | +231 | `triage` | — | fix(folders): refuse cyclic moves, require Delete for cross-drive moves (#910) |
 | [#1002](https://github.com/AtalayaLabs/oxicloud/pull/1002) | — | Pldnwlf | authz | +156 | `triage` | — | fix(groups): include Internal group in caller_group_ids |
 | [#948](https://github.com/AtalayaLabs/oxicloud/pull/948) | — | p-w | authz | +11 | `superseded` | `36c8c6a3` | Enforce read authorization on collaboration awareness frames |
@@ -296,6 +297,27 @@ is the authority.
    the form universal, after which the module passes paths and needs no new
    options. Credit for finding it stays with @DearMoon50 — the diagnosis is
    theirs and it is correct.
+
+7. **`#1022` has no issue because it was reported privately**, by mail to
+   @EdouardVanbelle under `SECURITY.md`. The `issue` column is `—` for that
+   reason rather than because nobody filed one, and the upstream PR body says so
+   explicitly. Do not "fix" the dash by inventing a public issue — the absence is
+   the correct record of how it arrived.
+
+   It is also by far the largest pick on this table at **+6284/-1583**, against
+   `#791`'s +14006 which was declined for size alone. The difference is that this
+   one is security work, so size is a review problem rather than a reason to
+   decline: it bundles authorization, OIDC and session binding, WOPI quotas,
+   NextCloud and DAV upload limits, and parser bounds, each of which would be a
+   reviewable change on its own. Whoever reviews it should expect to ask for it
+   split, and `AGENTS.md` § "Every regression gets its own coverage" applies per
+   fix inside it, not once for the whole.
+
+   Four behaviour changes land with it and belong in release notes, not in a
+   reviewer's surprise: devices paired by device code must pair again; accounts
+   with an unverified email are no longer auto-linked to SSO; the frontend and
+   the OIDC callback must share a host; and every proxy in the chain must appear
+   in `OXICLOUD_TRUST_PROXY_CIDR`. It also carries two migrations.
 
 The stale branch `fix/recent-or-favorite-removal-on-grant-loss` carries an
 earlier attempt at #937 and is superseded by `fd7dcae0`. Delete it rather than
