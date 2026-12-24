@@ -1,0 +1,77 @@
+# CodeQL configuration — test-tree exclusions, and what they cannot reach.
+#
+# Wired in by `.github/workflows/codeql.yml` via `config-file:` on each
+# `codeql-action/init`. Without that input this file is inert: nothing reads it
+# by location.
+#
+# Read `.gitguardian.yaml` beside this one. It solves the same problem for
+# secret scanning and its reasoning applies here unchanged — in particular the
+# part about inline `#[cfg(test)]` modules, which is the half no path-based
+# tool can fix.
+
+name: Enoiko
+
+paths-ignore:
+  # The 173 Hurl scenarios, the 46 Playwright specs and the shared fixtures in
+  # tests/common/ that seed known passwords on purpose. Every one of them
+  # authenticates, so every one of them holds a plausible credential.
+  - 'tests/**'
+  # Perf harnesses that authenticate. `bench_round19_micro.rs` carries a
+  # literal deliberately shaped like a NextCloud app password — the shape a
+  # generic high-entropy rule exists to find.
+  - 'benches/**'
+  # ~80 `bench_*` examples, linked but not run by the test suite.
+  - 'examples/**'
+  # Vitest suites beside the modules they cover, which log in with the same
+  # fixture accounts as the Hurl scenarios.
+  - '**/*.test.*'
+
+# ── What this file does NOT fix ─────────────────────────────────────────────
+#
+# **`paths-ignore` applies to Rust only when the database is built WITHOUT a
+# build.** GitHub's documentation is explicit: the option applies "when you run
+# the CodeQL actions on an interpreted language (Python, Ruby, and
+# JavaScript/TypeScript) or when you analyze a compiled language without
+# building the code (currently supported for C/C++, C#, Java and Rust)". For a
+# built analysis it says instead: "if you want to limit code scanning to
+# specific directories in your project, you must specify appropriate build
+# steps in the workflow."
+#
+# The Rust job currently runs `codeql-action/autobuild`, i.e. a BUILT analysis.
+# So the globs above are carried here deliberately but are not load-bearing
+# today; they take effect if that job ever moves to build-mode `none`, and they
+# document the intent either way. Treat them as a statement of which trees are
+# fixtures, not as a guarantee that CodeQL skipped them.
+#
+# **Inline `#[cfg(test)]` modules cannot be excluded at all.** This repo keeps
+# most Rust tests as `#[cfg(test)] mod tests` inside the file under test (~36
+# files), so their fixtures sit in `src/` beside production code — e.g.
+# `let password = "same_password"` in
+# `infrastructure/services/password_hasher.rs`, which is alert 72,
+# `rust/hard-coded-cryptographic-value`, filed at critical severity.
+#
+# No glob reaches that without excluding `src/`, which would blind the scan to
+# the only tree that matters. CodeQL exposes no cargo-target option — there is
+# no documented `cargo_all_targets` or equivalent — and `build-mode: manual`,
+# which would let a `cargo build --lib` exclude test targets, is not documented
+# as supported for Rust.
+#
+# So the steady-state workflow for that class is **dismissing the alert as
+# "Used in tests"** in the Security tab. It will recur on any test that assigns
+# a literal to something named `password`, `key` or `secret`. That is a real
+# cost of the inline-test convention, not an argument against it.
+#
+# ── What was deliberately NOT done ──────────────────────────────────────────
+#
+# Excluding the rule outright:
+#
+#   query-filters:
+#     - exclude:
+#         id: rust/hard-coded-cryptographic-value
+#
+# That silences the production half of the very file that triggered it.
+# `password_hasher.rs` is exactly where a hard-coded key would matter, and the
+# rule's imprecision here is a Rust extractor limitation — it cannot see
+# `cfg(test)` — not a reason to stop asking the question. If this rule ever
+# becomes unmanageable, narrow it by `problem.severity` or dismiss per alert;
+# do not drop the id.

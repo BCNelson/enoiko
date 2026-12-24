@@ -1,0 +1,57 @@
+# gitleaks configuration — secret-scanning exclusions for the test trees.
+#
+# The sibling of `.gitguardian.yaml`: same trees, same reasoning, different
+# tool. Read that file for the full argument; this one states only what differs
+# in gitleaks' own terms.
+#
+# `useDefault = true` keeps every built-in rule. Without it this file REPLACES
+# the default rule set rather than extending it, and the scan passes because it
+# is looking for nothing.
+[extend]
+useDefault = true
+
+[allowlist]
+description = """
+Test and bench trees. Every Hurl scenario authenticates, tests/common/ seeds
+known passwords on purpose, and benches/ carries a literal deliberately shaped
+like a NextCloud app password — the shape a generic high-entropy rule exists to
+find.
+
+The trade, stated plainly: an excluded path is excluded for REAL secrets too.
+If a live credential ever lands in a fixture, nothing here reports it. That is
+the accepted cost for a tree whose whole job is to hold plausible-looking
+credentials, and it is the reason these patterns point at test trees and are
+never widened to src/.
+"""
+paths = [
+  # The 173 Hurl scenarios (tests/api, tests/oidc, tests/webdav-drive-root),
+  # the 46 Playwright specs, and the shared fixtures in tests/common/.
+  '''^tests/''',
+  # Perf harnesses that authenticate.
+  '''^benches/''',
+  # ~80 bench_* examples, linked but not run.
+  '''^examples/''',
+  # Vitest suites beside the modules they cover.
+  '''\.test\.[a-z]+$''',
+  # Committed sample config: placeholders by construction, and the file whose
+  # job is to show operators what a secret-bearing variable looks like.
+  '''^example\.env$''',
+]
+
+# ── What this file does NOT fix ─────────────────────────────────────────────
+#
+# Inline `#[cfg(test)]` modules. This repo keeps most Rust tests inside the file
+# under test (~36 files), so their fixtures sit in `src/` beside production
+# code — `let password = "same_password"` in
+# `infrastructure/services/password_hasher.rs` being the worked example. No
+# path pattern reaches those without excluding `src/`, which would blind the
+# scanner to the only tree that matters.
+#
+# Handle them individually instead, by `regexes` below or a `.gitleaksignore`
+# fingerprint, and never by widening `paths`. A fingerprint is
+# `path:rule-id:line`, so it survives edits elsewhere in the file but NOT a line
+# shift — which is the honest tradeoff: it fails toward re-reporting rather than
+# toward silence.
+#
+# [allowlist.regexes] is intentionally absent. Adding one here would apply
+# repo-wide, including to src/, which is the mistake `paths` exists to avoid.
