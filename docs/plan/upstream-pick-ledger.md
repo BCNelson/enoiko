@@ -204,7 +204,7 @@ not an omission here, and `—` says so rather than leaving the cell ambiguous.
 | [#992](https://github.com/AtalayaLabs/oxicloud/pull/992) | — | mvanhorn | ux | +188 | `triage` | — | fix(frontend): stop GroupVignette showing "0 members" and calling admin-only endpoint for non-admins |
 | [#986](https://github.com/AtalayaLabs/oxicloud/pull/986) | — | swissiety | ux | +150 | `triage` | — | ux(auth): prefill login identifier |
 | [#985](https://github.com/AtalayaLabs/oxicloud/pull/985) | — | swissiety | ux | +277 | `triage` | — | ux(auth): mail the verification link directly at registration, if verified_email is required |
-| [#1017](https://github.com/AtalayaLabs/oxicloud/pull/1017) | [#420](https://github.com/AtalayaLabs/oxicloud/issues/420) | DearMoon50 | other | +25 | `triage` | — | nix: read the module secrets when the service starts, not at evaluation |
+| [#1017](https://github.com/AtalayaLabs/oxicloud/pull/1017) | [#420](https://github.com/AtalayaLabs/oxicloud/issues/420) | DearMoon50 | other | +25 | `declined` | as a pick — see 6 | nix: read the module secrets when the service starts, not at evaluation |
 | [#1014](https://github.com/AtalayaLabs/oxicloud/pull/1014) | [#921](https://github.com/AtalayaLabs/oxicloud/issues/921) | Pldnwlf | other | +102 | `triage` | — | perf(listing): one attached-preview lookup per thumbnail, sort indexes (#921) |
 | [#1010](https://github.com/AtalayaLabs/oxicloud/pull/1010) | — | Manoj Kumar | other | — | `merged` | `06f57244` | fix(nextcloud): assemble chunked uploads in numeric chunk order |
 | [#1003](https://github.com/AtalayaLabs/oxicloud/pull/1003) | — | Pldnwlf | other | — | `merged` | `300a4353` | fix(docker): healthcheck via 127.0.0.1 |
@@ -275,6 +275,26 @@ is the authority.
    resumed. Do not reimplement it from the upstream diff as a specification
    without talking to vitstradal first — that spends their design twice and
    credits it once.
+
+6. **`#1017` is `declined` as a pick, and the bug is real.** The NixOS module
+   reads four secrets with `builtins.readFile` at EVALUATION, which copies their
+   contents into `/nix/store` — world-readable by design, because reproducible
+   builds depend on it. The operator's `0600` on the secret file stays intact
+   while a copy of its contents sits beside it readable by anyone.
+
+   Declined because the patch fixes four of eleven credentials by adding a
+   systemd pre-start that appends them to `.env`, and this server already has
+   the mechanism: every credential accepts `<NAME>_FILE` holding a path, read at
+   boot. Six more credentials — SMTP password, storage encryption key, S3 access
+   and secret keys, Azure account key and SAS token — have no module option at
+   all, and there is no `extraConfig` escape hatch, so storage encryption cannot
+   be configured through the module in any form.
+
+   Taking the patch would leave those six out and add a second mechanism beside
+   the one that should have been used. `docs/plan/config-variables.md` makes
+   the form universal, after which the module passes paths and needs no new
+   options. Credit for finding it stays with @DearMoon50 — the diagnosis is
+   theirs and it is correct.
 
 The stale branch `fix/recent-or-favorite-removal-on-grant-loss` carries an
 earlier attempt at #937 and is superseded by `fd7dcae0`. Delete it rather than
