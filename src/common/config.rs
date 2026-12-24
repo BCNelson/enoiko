@@ -4592,9 +4592,77 @@ pub fn env_or_file_is_set(name: &str) -> bool {
 }
 
 /// Serialises tests that mutate process env (edition 2024: `set_var` is
-/// `unsafe` because concurrent readers race).
+/// `unsafe` because concurrent readers race), and tests that read ALL of it
+/// (`AppConfig::from_env`).
+///
+/// ONE lock for the whole crate, never one per module: a module's own lock
+/// serialises its tests against each other and against nothing else. Two
+/// modules did that, and `AppConfig::from_env` in one read the storage
+/// variables the other was half-way through setting, so it panicked on an
+/// "invalid storage configuration" about one run in a few. Pinned by
+/// `one_lock_serialises_every_env_test` below.
 #[cfg(test)]
 pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take [`ENV_TEST_LOCK`] for a test that changes or reads the whole
+/// environment. The guard puts the environment back as it found it when it
+/// drops, before the lock is released, even if the test panicked.
+///
+/// The lock alone was not enough: the storage-parser tests set variables and
+/// leave them (they wipe before, not after), so the NEXT test to take the
+/// lock read an invalid encryption key left behind and panicked in
+/// `parse_storage_entries`, about one run in a hundred. Restoring on release
+/// makes every test's starting environment the one the process began with.
+/// Always take the lock through this, never the static directly
+/// (pinned by `one_lock_serialises_every_env_test`).
+#[cfg(test)]
+pub(crate) fn lock_env() -> EnvTestGuard {
+    let lock = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    EnvTestGuard {
+        _restore: EnvRestore::capture(),
+        _lock: lock,
+    }
+}
+
+/// The lock plus the restore. Fields drop in order: the environment is put
+/// back while the lock is still held.
+#[cfg(test)]
+pub(crate) struct EnvTestGuard {
+    _restore: EnvRestore,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+/// A snapshot of the environment, put back on drop. Only under the lock.
+#[cfg(test)]
+pub(crate) struct EnvRestore(Vec<(std::ffi::OsString, std::ffi::OsString)>);
+
+#[cfg(test)]
+impl EnvRestore {
+    pub(crate) fn capture() -> Self {
+        Self(env::vars_os().collect())
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        let saved: std::collections::HashMap<_, _> = self.0.drain(..).collect();
+        // SAFETY: taken under `ENV_TEST_LOCK`, which every test that touches
+        // the environment holds.
+        unsafe {
+            for (k, _) in env::vars_os() {
+                if !saved.contains_key(&k) {
+                    env::remove_var(&k);
+                }
+            }
+            for (k, v) in &saved {
+                if env::var_os(k).as_ref() != Some(v) {
+                    env::set_var(k, v);
+                }
+            }
+        }
+    }
+}
 
 /// [`env_or_file`] over an injectable lookup, so tests need no `set_var`.
 fn env_or_file_with(
@@ -7233,9 +7301,6 @@ mod tests {
     // any post-test cleanup — safer against a panic mid-test.
     mod storage_entry_parser {
         use super::*;
-        use std::sync::Mutex;
-
-        static ENV_GUARD: Mutex<()> = Mutex::new(());
 
         /// Every env var the parser reads. Wiped before each test so
         /// leftover state from another test (or from the developer's
@@ -7278,10 +7343,8 @@ mod tests {
 
         fn wipe_env() {
             for k in ALL_PARSER_VARS {
-                // SAFETY: the ENV_GUARD mutex serialises all env
-                // mutation inside this module; the outer test harness
-                // makes no other calls to `set_var`/`remove_var` from
-                // concurrent threads for these keys.
+                // SAFETY: `lock_env` serialises every env test in the
+                // crate and restores the environment when it is released.
                 unsafe { env::remove_var(k) };
             }
         }
@@ -7297,7 +7360,7 @@ mod tests {
 
         #[test]
         fn empty_no_legacy_returns_empty_vec() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             assert_eq!(parse_storage_entries().unwrap(), vec![]);
         }
@@ -7306,7 +7369,7 @@ mod tests {
 
         #[test]
         fn legacy_local_synthesizes_default_entry() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_BACKEND", "local");
             set("OXICLOUD_STORAGE_PATH", "/data");
@@ -7321,7 +7384,7 @@ mod tests {
 
         #[test]
         fn legacy_s3_synthesizes_default_entry() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_BACKEND", "s3");
             set("OXICLOUD_S3_BUCKET", "my-bucket");
@@ -7337,7 +7400,7 @@ mod tests {
 
         #[test]
         fn legacy_encryption_key_carries_into_synthesized_default() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             // Only encryption var set — counts as legacy present, so
             // synthesis fires. Backend defaults to Local.
@@ -7354,7 +7417,7 @@ mod tests {
 
         #[test]
         fn legacy_s3_without_bucket_fails() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_BACKEND", "s3");
             let err = parse_storage_entries().unwrap_err();
@@ -7365,7 +7428,7 @@ mod tests {
 
         #[test]
         fn two_entries_local_and_s3() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "local_main,s3_prod");
             set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
@@ -7385,7 +7448,7 @@ mod tests {
 
         #[test]
         fn entries_order_preserved_from_env() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "bar,foo");
             set("OXICLOUD_STORAGE_bar_BACKEND", "s3");
@@ -7398,7 +7461,7 @@ mod tests {
 
         #[test]
         fn per_entry_encryption_key_parsed_and_kept() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "local_main");
             set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
@@ -7416,7 +7479,7 @@ mod tests {
         // env_or_file instead of a bare env::var.
         #[test]
         fn per_entry_s3_secret_read_from_file() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             let f = std::env::temp_dir().join(format!("oxicloud_556_s3_{}", std::process::id()));
             std::fs::write(&f, "from-file-secret\n").unwrap();
@@ -7437,7 +7500,7 @@ mod tests {
 
         #[test]
         fn entries_plus_legacy_vars_fails_and_lists_conflicts() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "local_main");
             set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
@@ -7453,7 +7516,7 @@ mod tests {
 
         #[test]
         fn uppercase_name_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "S3prod");
             let err = parse_storage_entries().unwrap_err();
@@ -7462,7 +7525,7 @@ mod tests {
 
         #[test]
         fn empty_name_between_commas_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "foo,,bar");
             let err = parse_storage_entries().unwrap_err();
@@ -7471,7 +7534,7 @@ mod tests {
 
         #[test]
         fn over_length_name_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             let too_long = "a".repeat(33);
             set("OXICLOUD_STORAGE_ENTRIES", &too_long);
@@ -7481,7 +7544,7 @@ mod tests {
 
         #[test]
         fn duplicate_names_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "foo,foo");
             let err = parse_storage_entries().unwrap_err();
@@ -7493,7 +7556,7 @@ mod tests {
 
         #[test]
         fn missing_backend_for_declared_entry_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "foo");
             let err = parse_storage_entries().unwrap_err();
@@ -7505,7 +7568,7 @@ mod tests {
 
         #[test]
         fn s3_entry_missing_bucket_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "s3_prod");
             set("OXICLOUD_STORAGE_s3_prod_BACKEND", "s3");
@@ -7518,7 +7581,7 @@ mod tests {
 
         #[test]
         fn unknown_backend_type_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "foo");
             set("OXICLOUD_STORAGE_foo_BACKEND", "gcs");
@@ -7531,7 +7594,7 @@ mod tests {
 
         #[test]
         fn invalid_base64_encryption_key_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "local_main");
             set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
@@ -7549,7 +7612,7 @@ mod tests {
 
         #[test]
         fn wrong_length_encryption_key_rejected() {
-            let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+            let _g = crate::common::config::lock_env();
             wipe_env();
             set("OXICLOUD_STORAGE_ENTRIES", "local_main");
             set("OXICLOUD_STORAGE_local_main_BACKEND", "local");
@@ -7959,8 +8022,8 @@ mod db_connection_string_env_fallback_tests {
     //!
     //! `#[cfg(not(feature = "integration_tests"))]`: these tests mutate the
     //! process-global `DATABASE_URL` env (set / unset) and the
-    //! module-local `ENV_GUARD` only serialises mutation within this
-    //! module — not against other readers. Under
+    //! crate-wide `ENV_TEST_LOCK` only serialises TESTS — not the
+    //! integration tests' own readers of `DATABASE_URL`. Under
     //! `--features integration_tests` every integration test calls
     //! `integration_test_support::test_db_url()` which reads
     //! `DATABASE_URL` concurrently; a `wipe()` here races those
@@ -7973,16 +8036,13 @@ mod db_connection_string_env_fallback_tests {
     //! other test in that build reads `DATABASE_URL`.
     use super::AppConfig;
     use std::env;
-    use std::sync::Mutex;
-
-    static ENV_GUARD: Mutex<()> = Mutex::new(());
 
     const PRIMARY_KEY: &str = "OXICLOUD_DB_CONNECTION_STRING";
     const FALLBACK_KEY: &str = "DATABASE_URL";
 
     fn wipe() {
-        // SAFETY: ENV_GUARD serialises env mutation within this test
-        // module; the harness is single-threaded against these keys.
+        // SAFETY: `lock_env` serialises every env test in the crate and
+        // restores the environment when it is released.
         unsafe {
             env::remove_var(PRIMARY_KEY);
             env::remove_var(FALLBACK_KEY);
@@ -7995,7 +8055,7 @@ mod db_connection_string_env_fallback_tests {
 
     #[test]
     fn primary_only_wins() {
-        let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         wipe();
         set(PRIMARY_KEY, "postgres://primary/db");
         let cfg = AppConfig::from_env();
@@ -8005,7 +8065,7 @@ mod db_connection_string_env_fallback_tests {
 
     #[test]
     fn fallback_only_is_honoured() {
-        let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         wipe();
         set(FALLBACK_KEY, "postgres://fallback/db");
         let cfg = AppConfig::from_env();
@@ -8015,7 +8075,7 @@ mod db_connection_string_env_fallback_tests {
 
     #[test]
     fn primary_wins_over_fallback_even_when_values_differ() {
-        let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         wipe();
         set(PRIMARY_KEY, "postgres://primary/db");
         set(FALLBACK_KEY, "postgres://fallback/db");
@@ -8028,7 +8088,7 @@ mod db_connection_string_env_fallback_tests {
     fn primary_wins_over_fallback_when_values_match() {
         // Common mirror-for-sqlx-build case: operators set both to the
         // same string. Primary still wins (deterministic branch).
-        let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         wipe();
         set(PRIMARY_KEY, "postgres://same/db");
         set(FALLBACK_KEY, "postgres://same/db");
@@ -8039,7 +8099,7 @@ mod db_connection_string_env_fallback_tests {
 
     #[test]
     fn neither_set_keeps_default() {
-        let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         wipe();
         // AppConfig::default() seeds a localhost connection string; the
         // loader must not clobber it when both envs are absent. The
@@ -8204,16 +8264,111 @@ mod env_file_tests {
 }
 
 #[cfg(test)]
+mod env_lock_tests {
+    //! The environment is one per process, so the lock over it must be one
+    //! per process too. See [`super::ENV_TEST_LOCK`] for the flake this pins.
+    use std::path::Path;
+
+    /// Mutates the environment outside any test: once, at startup, before a
+    /// thread exists (`config_file::apply`).
+    const STARTUP_ONLY: &[&str] = &["common/config_file.rs"];
+
+    fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("readable src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    // What a test sets, changes or removes is put back when its guard
+    // drops: the next test starts from the environment the process had.
+    #[test]
+    fn the_env_guard_puts_the_environment_back() {
+        let added = "ENOIKO_TEST_ENV_GUARD_ADDED";
+        let changed = "ENOIKO_TEST_ENV_GUARD_CHANGED";
+        let _g = crate::common::config::lock_env();
+        // SAFETY: under the lock, as for every write below.
+        unsafe { std::env::set_var(changed, "before") };
+        let restore = crate::common::config::EnvRestore::capture();
+        unsafe {
+            std::env::set_var(added, "x");
+            std::env::set_var(changed, "after");
+        }
+        drop(restore);
+        assert_eq!(
+            std::env::var_os(added),
+            None,
+            "an added variable is removed"
+        );
+        assert_eq!(
+            std::env::var(changed).as_deref(),
+            Ok("before"),
+            "a changed variable is restored"
+        );
+    }
+
+    #[test]
+    fn one_lock_serialises_every_env_test() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        // Built from parts so this file's own source does not match.
+        let mutators = [concat!("set_", "var("), concat!("remove_", "var(")];
+        let mut wrong = Vec::new();
+        for file in files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&file).expect("readable source");
+            if STARTUP_ONLY.contains(&rel.as_str()) || !mutators.iter().any(|m| text.contains(m)) {
+                continue;
+            }
+            if !text.contains(concat!("lock_", "env()")) {
+                wrong.push(format!("{rel}: changes the environment without lock_env()"));
+            }
+            // Taking the lock directly skips the restore on release, which is
+            // half the fix (see `lock_env`). Only `lock_env` itself may.
+            let direct = concat!("ENV_TEST_LOCK", ".lock()");
+            let allowed = usize::from(rel == "common/config.rs");
+            if text.matches(direct).count() > allowed {
+                wrong.push(format!(
+                    "{rel}: takes ENV_TEST_LOCK directly; use lock_env()"
+                ));
+            }
+            for (n, line) in text.lines().enumerate() {
+                let line = line.trim_start();
+                let is_static = line.starts_with("static ")
+                    || line.starts_with("pub static ")
+                    || line.starts_with("pub(crate) static ");
+                if is_static && line.contains("Mutex<()>") && !line.contains("ENV_TEST_LOCK") {
+                    wrong.push(format!(
+                        "{rel}:{}: a private lock next to env changes; use lock_env()",
+                        n + 1
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+}
+
+#[cfg(test)]
 mod env_file_wiring_tests {
     //! #556: the secret readers actually route through `env_or_file`.
     use super::*;
 
     #[test]
     fn oidc_client_secret_from_file_and_is_set() {
-        let _g = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         let f = std::env::temp_dir().join(format!("oxicloud_556_oidc_{}", std::process::id()));
         std::fs::write(&f, "oidc-from-file\n").unwrap();
-        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        // SAFETY: `lock_env` serialises every env test and restores the env.
         unsafe {
             env::remove_var("OXICLOUD_OIDC_CLIENT_SECRET");
             env::set_var("OXICLOUD_OIDC_CLIENT_SECRET_FILE", &f);
@@ -8230,10 +8385,10 @@ mod env_file_wiring_tests {
     // Docker secret for the most sensitive value was silently ignored.
     #[test]
     fn storage_encryption_key_from_file() {
-        let _g = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _g = crate::common::config::lock_env();
         let f = std::env::temp_dir().join(format!("oxicloud_556_enc_{}", std::process::id()));
         std::fs::write(&f, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n").unwrap();
-        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        // SAFETY: `lock_env` serialises every env test and restores the env.
         unsafe {
             env::remove_var("OXICLOUD_STORAGE_BACKEND");
             env::remove_var("OXICLOUD_STORAGE_ENCRYPTION_KEY");

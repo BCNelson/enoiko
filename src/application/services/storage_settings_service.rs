@@ -882,10 +882,8 @@ mod tests {
     // treated as pinned, so the DB copy from the admin panel replaced it.
     #[test]
     fn s3_key_file_counts_as_env_override() {
-        let _g = crate::common::config::ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        let _g = crate::common::config::lock_env();
+        // SAFETY: `lock_env` serialises every env test and restores the env.
         unsafe {
             std::env::remove_var("OXICLOUD_S3_SECRET_KEY");
             std::env::set_var("OXICLOUD_S3_SECRET_KEY_FILE", "/run/secrets/s3");

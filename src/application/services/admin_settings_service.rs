@@ -621,10 +621,8 @@ mod tests {
     // OIDC broke for Docker-secrets deployments.
     #[tokio::test(flavor = "current_thread")]
     async fn client_secret_file_counts_as_env_override() {
-        let _g = crate::common::config::ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        // SAFETY: ENV_TEST_LOCK serialises every test touching these keys.
+        let _g = crate::common::config::lock_env();
+        // SAFETY: `lock_env` serialises every env test and restores the env.
         unsafe {
             std::env::remove_var("OXICLOUD_OIDC_CLIENT_SECRET");
             std::env::set_var("OXICLOUD_OIDC_CLIENT_SECRET_FILE", "/run/secrets/x");
