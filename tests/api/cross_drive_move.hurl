@@ -445,6 +445,52 @@ jsonpath "$.folder_id" == "{{shared_root_id}}"
 
 
 # ─────────────────────────────────────────────────────────────
+# Step 7d — A DRIVE ROOT cannot be moved, by anyone.
+#
+# A drive IS its root folder, so moving it elsewhere would strip the drive of
+# its content for every member — refused for the Owner too, which is what
+# makes it a different rule from the permission checks above.
+#
+# Pinned because nothing asserted it. The guard moved from
+# `move_folder_with_perms` into `FolderService::check_move` when #1015
+# extracted the pre-move refusals, and a rebase of that commit over the
+# commit that ADDED the guard could have dropped it with no test failing —
+# it was caught by diffing the two branches, not by the suite.
+#
+# Placement matters as much as existence: in `check_move` the refusal happens
+# before `OverwriteService::replacing` sets a destination aside, so a
+# `MOVE` with `Overwrite: T` onto an existing target refuses without
+# destroying it (#1015). Back in the mover it would have been refused AFTER.
+#
+# `owner_token`, not the admin: the point is that ownership does not help.
+# 405 is `ErrorKind::UnsupportedOperation` (src/interfaces/errors.rs), and
+# `error_type` is the contract — assert on it rather than the message.
+# ─────────────────────────────────────────────────────────────
+PUT {{base_url}}/api/folders/{{personal_root_id}}/move
+Authorization: Bearer {{owner_token}}
+Content-Type: application/json
+{
+  "parent_id": "{{shared_root_id}}"
+}
+
+HTTP 405
+[Asserts]
+jsonpath "$.error_type" == "UnsupportedOperation"
+
+# And the drive root is still where it was — a refusal that moved the folder
+# anyway would satisfy the status assertion on its own.
+GET {{base_url}}/api/drives
+Authorization: Bearer {{owner_token}}
+
+HTTP 200
+[Asserts]
+# `$[0]`, not a filter: a single-match JSONPath filter collapses to a scalar
+# here, so `includes` would be the wrong comparison. Step 1 already asserts
+# `$[0].kind == "personal"`, so index 0 is this drive.
+jsonpath "$[0].root_folder_id" == "{{personal_root_id}}"
+
+
+# ─────────────────────────────────────────────────────────────
 # Step 8 — Cleanup. Move both files back to the personal drive's
 #          root + delete the subtree folder + delete the shared
 #          drive (must be empty), then the test user.
