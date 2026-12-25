@@ -1209,13 +1209,14 @@ jobs:
     # a `skipped` conclusion, which satisfies branch protection. Only a
     # workflow that never RUNS leaves a check pending forever — which is why
     # this is a job-level `if:` and not a `paths:` filter on `on:`.
-    # PR-ONLY, deliberately — do NOT add `merge_group` here.
+    # Runs on merge_group too — see the condition below.
     #
-    # This job compares against the BASE branch, and a merge group has
-    # no PR base: `github.base_ref` is empty on `merge_group`. Forcing it
-    # to run there made it fail for want of a base, not for a real defect
-    # — `just check-migrations` and the OpenAPI diff are both green
-    # locally on the same tree.
+    # This paragraph used to open "PR-ONLY, deliberately — do NOT add
+    # `merge_group` here", directly above a condition that has included
+    # `merge_group` since upgrade-test and backup-test began consuming this
+    # job's artefact in the queue. The prohibition is openapi-breaking-check's
+    # and was copied here; a reader who believed it would have removed the arm
+    # those two jobs depend on.
     # The `merge_group` arm exists for upgrade-test and backup-test, which
     # consume this job's artefact. A job whose dependency was SKIPPED does not
     # run, so gating those two on the queue without gating this one leaves them
@@ -1282,7 +1283,7 @@ jobs:
   api-test:
     name: API, WebDAV & OIDC tests
     needs: build
-    if: github.event_name == 'pull_request'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     timeout-minutes: 30
     # Pinned to 22.04 (Jammy) because Orange-OpenSource's prebuilt hurl
     # `.deb` targets Jammy's `libxml2 (>= 2.9)` ABI. GitHub rotated
@@ -1403,14 +1404,16 @@ jobs:
     # keeps saving from PRs — with `save-if: main` it would never save.)
     name: Bundled-assets binary — embed + SPA-serve integration
     needs: changes
-    # PR-ONLY, deliberately — do NOT add `merge_group` here.
+    # Runs on pull_request AND merge_group.
     #
-    # This job compares against the BASE branch, and a merge group has
-    # no PR base: `github.base_ref` is empty on `merge_group`. Forcing it
-    # to run there made it fail for want of a base, not for a real defect
-    # — `just check-migrations` and the OpenAPI diff are both green
-    # locally on the same tree.
-    if: github.event_name == 'pull_request' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true')
+    # It used to carry openapi-breaking-check's "PR-ONLY, deliberately"
+    # rationale — that a merge group has no `github.base_ref` to diff
+    # against. True of THAT job, false of this one: nothing here reads a
+    # base ref. The paragraph was copied, not reasoned, and it kept this
+    # suite out of the only run that gates a merge.
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+      && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true')
     timeout-minutes: 30
     runs-on: ubuntu-latest
     steps:
@@ -1600,7 +1603,7 @@ jobs:
   litmus:
     name: WebDAV RFC 4918 — litmus (59/59)
     needs: build
-    if: github.event_name == 'pull_request'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     # Pinned to 22.04 alongside build / api-test / front-test. Three
     # alignment reasons:
     # 1. The `litmus` apt package may not be present on 26.04 (newly-
@@ -1648,7 +1651,7 @@ jobs:
     # rather than in parallel keeps CI runner load predictable.
     name: CalDAV + CardDAV — python-caldav
     needs: litmus
-    if: github.event_name == 'pull_request'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     # Pinned to 22.04 alongside build / api-test / litmus / front-test
     # — the five binary-consuming jobs are now one coherent Jammy
     # cohort. The pre-built `enoiko` binary targets glibc 2.35; the
@@ -1702,14 +1705,16 @@ jobs:
     # shares nothing with it but the binary.
     name: Sync convergence — nextcloudcmd
     needs: [changes, build]
-    # PR-ONLY, deliberately — do NOT add `merge_group` here.
+    # Runs on pull_request AND merge_group.
     #
-    # This job compares against the BASE branch, and a merge group has
-    # no PR base: `github.base_ref` is empty on `merge_group`. Forcing it
-    # to run there made it fail for want of a base, not for a real defect
-    # — `just check-migrations` and the OpenAPI diff are both green
-    # locally on the same tree.
-    if: github.event_name == 'pull_request' && needs.changes.outputs.nextcloudcmd == 'true'
+    # It used to carry openapi-breaking-check's "PR-ONLY, deliberately"
+    # rationale — that a merge group has no `github.base_ref` to diff
+    # against. True of THAT job, false of this one: nothing here reads a
+    # base ref. The paragraph was copied, not reasoned, and it kept this
+    # suite out of the only run that gates a merge.
+    if: >-
+      (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+      && needs.changes.outputs.nextcloudcmd == 'true'
     # Jammy, like every other job consuming the pre-built binary (glibc).
     runs-on: ubuntu-22.04
     timeout-minutes: 30
@@ -1752,7 +1757,7 @@ jobs:
     # wall-clock. The price is that a PR whose API tests fail still pays
     # for an e2e run.
     needs: build
-    if: github.event_name == 'pull_request'
+    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
     timeout-minutes: 60
     # Pinned to 22.04 (Jammy) for two reasons:
     # 1. Playwright 1.60.0 (pinned by tests/e2e/package.json) does not ship
