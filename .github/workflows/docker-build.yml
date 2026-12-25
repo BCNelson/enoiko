@@ -29,9 +29,21 @@ on:
   # `verify-docker-image.sh` still work.
   pull_request:
 
-#concurrency:
-#  group: rust-build-${{ github.ref }}
-#  cancel-in-progress: false
+# Cancel a build a newer push has superseded.
+#
+# This replaces a commented-out block that grouped on `rust-build-${{ github.ref }}`
+# with `cancel-in-progress: false` — a SERIALISATION group, which queues runs
+# instead of cancelling them. That trades throughput for cache contention; this
+# trades the other way, which is what a 27-minute job on an iterating PR needs.
+# Three pushes meant three of these in flight, two of them answering a question
+# nobody was asking any more.
+#
+# `true` is safe unconditionally here because this workflow is
+# `pull_request`-only: there is no `merge_group` run to protect, and cancelling
+# one of those reads to the queue as a failure rather than a cancellation.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # Which paths make the IMAGE different. A documentation-only PR used to

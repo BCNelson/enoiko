@@ -26,12 +26,24 @@ on:
   # No `branches:` filter: `merge_group` does not take one.
   merge_group:
 
+  # POST-MERGE verification on the integration branches only.
+  #
+  # `feat/**` and `fix/**` used to be listed here, from when `pull_request`
+  # was filtered to `[main, dev]` and a feature branch had no other way to be
+  # tested. Since that filter was removed (see below) every PR is covered by
+  # `pull_request`, so a push to `fix/foo` with an open PR fired BOTH events
+  # and ran the whole 26-job suite twice, concurrently, for one change.
+  #
+  # The merge gate is unaffected either way: the queue runs on `merge_group`,
+  # which is its own trigger above.
+  #
+  # What this gives up: a `feat/**` or `fix/**` branch pushed BEFORE its PR
+  # exists is no longer tested. That is the intended trade — it also stops
+  # every intermediate push during development burning a full run.
   push:
     branches:
         - main
         - dev
-        - "feat/**"
-        - "fix/**"
   # EVERY pull request, whatever it targets.
   #
   # This used to be `branches: [ "main", "dev" ]`, which silently exempted
@@ -45,6 +57,28 @@ on:
   # still skips the heavy suites, so what this adds is lint and unit tests on
   # the stacks we actually open, which is a handful per release.
   pull_request:
+
+# Cancel a run that a newer push has superseded — for PULL REQUESTS ONLY.
+#
+# Without this, pushing three times while iterating leaves three full 26-job
+# runs in flight at once, all but the last of them answering a question nobody
+# is asking any more. They compete for the same runner pool as every other
+# branch, so the cost is paid by whoever is waiting on the merge queue.
+#
+# `cancel-in-progress` is CONDITIONAL, and that is the load-bearing part:
+#
+#   * `merge_group` must never be cancelled. The queue reads a cancelled check
+#     as a failed one and drops the entry, which looks like a mysterious
+#     de-queue rather than a cancellation.
+#   * `push` to `main`/`dev` must never be cancelled either: that run is the
+#     post-merge verification, and each commit's result is wanted on its own
+#     rather than only the newest.
+#
+# The group keys on the PR number where there is one, so a force-push to the
+# same PR supersedes itself while two different PRs never cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
