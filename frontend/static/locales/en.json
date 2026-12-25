@@ -2153,7 +2153,7 @@
     "no_members": "No members yet.",
     "remove_member": "Remove",
     "delete_group": "Delete group",
-    "delete_confirm": "Delete the group \"{name}\"? Grants referencing this group will be revoked.",
+    "delete_confirm": "Delete the group \"{{name}}\"? Grants referencing this group will be revoked.",
     "empty_state": "No groups yet.",
     "load_more": "Load more",
     "back_to_list": "Back",

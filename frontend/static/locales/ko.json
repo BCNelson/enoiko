@@ -1916,7 +1916,7 @@
     "no_members": "아직 구성원이 없습니다.",
     "remove_member": "제거",
     "delete_group": "그룹 삭제",
-    "delete_confirm": "\"{name}\" 그룹을 삭제하시겠습니까? 이 그룹을 참조하는 모든 권한이 해제됩니다.",
+    "delete_confirm": "\"{{name}}\" 그룹을 삭제하시겠습니까? 이 그룹을 참조하는 모든 권한이 해제됩니다.",
     "empty_state": "아직 그룹이 없습니다.",
     "load_more": "더 보기",
     "back_to_list": "뒤로",

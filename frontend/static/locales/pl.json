@@ -1916,7 +1916,7 @@
     "no_members": "Brak członków.",
     "remove_member": "Usuń",
     "delete_group": "Usuń grupę",
-    "delete_confirm": "Usunąć grupę „{name}\"? Uprawnienia odwołujące się do tej grupy zostaną cofnięte.",
+    "delete_confirm": "Usunąć grupę „{{name}}\"? Uprawnienia odwołujące się do tej grupy zostaną cofnięte.",
     "empty_state": "Brak grup.",
     "load_more": "Załaduj więcej",
     "back_to_list": "Wstecz",

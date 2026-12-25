@@ -1916,7 +1916,7 @@
     "no_members": "尚無成員。",
     "remove_member": "移除",
     "delete_group": "刪除群組",
-    "delete_confirm": "刪除群組「{name}」？引用此群組的所有授權將被撤銷。",
+    "delete_confirm": "刪除群組「{{name}}」？引用此群組的所有授權將被撤銷。",
     "empty_state": "尚無群組。",
     "load_more": "載入更多",
     "back_to_list": "返回",

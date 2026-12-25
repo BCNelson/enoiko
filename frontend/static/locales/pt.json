@@ -1916,7 +1916,7 @@
     "no_members": "Ainda não há membros.",
     "remove_member": "Remover",
     "delete_group": "Excluir grupo",
-    "delete_confirm": "Excluir o grupo \"{name}\"? As concessões que referenciam este grupo serão revogadas.",
+    "delete_confirm": "Excluir o grupo \"{{name}}\"? As concessões que referenciam este grupo serão revogadas.",
     "empty_state": "Ainda não há grupos.",
     "load_more": "Carregar mais",
     "back_to_list": "Voltar",

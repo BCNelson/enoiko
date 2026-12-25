@@ -1923,7 +1923,7 @@
     "no_members": "Noch keine Mitglieder.",
     "remove_member": "Entfernen",
     "delete_group": "Gruppe löschen",
-    "delete_confirm": "Die Gruppe „{name}“ löschen? Auf diese Gruppe verweisende Berechtigungen werden widerrufen.",
+    "delete_confirm": "Die Gruppe „{{name}}“ löschen? Auf diese Gruppe verweisende Berechtigungen werden widerrufen.",
     "empty_state": "Noch keine Gruppen.",
     "load_more": "Mehr laden",
     "back_to_list": "Zurück",

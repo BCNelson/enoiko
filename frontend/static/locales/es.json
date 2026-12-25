@@ -1916,7 +1916,7 @@
     "no_members": "Aún no hay miembros.",
     "remove_member": "Eliminar",
     "delete_group": "Eliminar grupo",
-    "delete_confirm": "¿Eliminar el grupo «{name}»? Se revocarán las concesiones que hagan referencia a este grupo.",
+    "delete_confirm": "¿Eliminar el grupo «{{name}}»? Se revocarán las concesiones que hagan referencia a este grupo.",
     "empty_state": "Aún no hay grupos.",
     "load_more": "Cargar más",
     "back_to_list": "Volver",

@@ -1923,7 +1923,7 @@
     "no_members": "Aucun membre pour le moment.",
     "remove_member": "Retirer",
     "delete_group": "Supprimer le groupe",
-    "delete_confirm": "Supprimer le groupe « {name} » ? Les autorisations associées à ce groupe seront révoquées.",
+    "delete_confirm": "Supprimer le groupe « {{name}} » ? Les autorisations associées à ce groupe seront révoquées.",
     "empty_state": "Aucun groupe pour le moment.",
     "load_more": "Charger plus",
     "back_to_list": "Retour",

@@ -1916,7 +1916,7 @@
     "no_members": "Nessun membro al momento.",
     "remove_member": "Rimuovi",
     "delete_group": "Elimina gruppo",
-    "delete_confirm": "Eliminare il gruppo \"{name}\"? Le autorizzazioni che fanno riferimento a questo gruppo saranno revocate.",
+    "delete_confirm": "Eliminare il gruppo \"{{name}}\"? Le autorizzazioni che fanno riferimento a questo gruppo saranno revocate.",
     "empty_state": "Nessun gruppo al momento.",
     "load_more": "Carica altro",
     "back_to_list": "Indietro",

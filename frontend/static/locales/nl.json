@@ -1916,7 +1916,7 @@
     "no_members": "Nog geen leden.",
     "remove_member": "Verwijderen",
     "delete_group": "Groep verwijderen",
-    "delete_confirm": "De groep \"{name}\" verwijderen? Aan deze groep gekoppelde rechten worden ingetrokken.",
+    "delete_confirm": "De groep \"{{name}}\" verwijderen? Aan deze groep gekoppelde rechten worden ingetrokken.",
     "empty_state": "Nog geen groepen.",
     "load_more": "Meer laden",
     "back_to_list": "Terug",

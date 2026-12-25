@@ -1916,7 +1916,7 @@
     "no_members": "メンバーはまだいません。",
     "remove_member": "削除",
     "delete_group": "グループを削除",
-    "delete_confirm": "グループ「{name}」を削除しますか？このグループを参照しているすべての権限が取り消されます。",
+    "delete_confirm": "グループ「{{name}}」を削除しますか？このグループを参照しているすべての権限が取り消されます。",
     "empty_state": "グループはまだありません。",
     "load_more": "もっと読み込む",
     "back_to_list": "戻る",
