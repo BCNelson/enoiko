@@ -220,6 +220,21 @@ The server exposes multiple protocol interfaces simultaneously:
 
 Tests are primarily `#[cfg(test)]` modules within source files (~36 files have inline tests). Dedicated test files exist at `*_test.rs` alongside their source. Port traits get `mockall` mocks via `#[cfg_attr(test, mockall::automock)]` (`mockall` is a dev-dependency, so mocks exist only in test builds). The `test_utils` feature gates the Hurl helper bins used by `just api-test`. `tests/` holds the out-of-process suites (Hurl API, Playwright e2e, CalDAV, nextcloudcmd, WebDAV litmus, load) and shared scripts in `tests/common/`.
 
+### A forged `Host:` poisons hurl's cookie jar
+
+**In a Hurl file, a request carrying a custom `Host:` header makes every cookie
+stored BEFORE it stop being sent.** Only that request's own cookie arrives
+afterwards. `X-Forwarded-Host` does not do this — the `Host:` header itself is
+the trigger.
+
+So a file that spoofs `Host:` must do it AFTER everything that depends on a
+cookie set earlier. `tests/oidc/multi_origin.hurl` is the worked case and the
+only file in the suite that uses one: the OIDC flow cookie minted by its first
+authorize was gone by the code exchange at the end, and the server refused the
+code as `browser_mismatch` — a 403 that reads exactly like a browser-binding
+defect and is not one. The exchange and logout now run first; the three
+forged-Host cases run last, where each asserts only on its own response.
+
 ### DB integration tests share one database
 
 `#[cfg(feature = "integration_tests")]` modules all run against the single Postgres on

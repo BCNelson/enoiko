@@ -6,6 +6,30 @@
 # exchange (else the IdP refuses the code) and land back on 127.0.0.1.
 # An unlisted Host must fall back to the primary, never echo the Host.
 
+# ORDERING IS LOAD-BEARING: the exchange and the logout run BEFORE any request
+# that spoofs `Host:`.
+#
+# A request carrying a forged `Host:` header poisons hurl's cookie jar for
+# everything after it — the cookies stored before it stop being sent, and only
+# the forged-Host request's own cookie arrives. Reproduced against a throwaway
+# Python server with no Enoiko code in the loop: minting a cookie on
+# 127.0.0.1, then issuing ONE `Host: evil.example` request, then asking for the
+# cookie back on 127.0.0.1 returns the forged request's cookie and not the
+# original. Adding a plain `localhost` request instead does not do it, so the
+# forged header is the trigger, not the second origin.
+#
+# With the exchange last, the flow cookie minted by the first authorize was
+# absent by the time the code was redeemed, and the server refused the code as
+# `browser_mismatch` — a 403 that reads exactly like a browser-binding defect
+# and is not one. The server was correct throughout: it set the right cookie,
+# with the right Path, and sought the byte-identical name.
+#
+# So the three forged-Host cases go LAST, where poisoning the jar costs
+# nothing: each asserts only on its own response headers.
+
+
+# ── The LAN login, end to end ────────────────────────────────────────────
+
 # Authorize on the second origin → its own redirect_uri.
 GET http://127.0.0.1:8087/api/auth/oidc/authorize
 [Options]
@@ -28,6 +52,30 @@ HTTP 200
 lan_oidc_code: url regex "oidc_code=([a-f0-9]+)"
 [Asserts]
 url matches "^http://127\\.0\\.0\\.1:8087/login\\?oidc_code=[a-f0-9]+$"
+
+# Exchange the LAN login's one-time code for a real session (fresh cookies).
+# On the LAN origin: the code only works where the login's cookie is.
+POST http://127.0.0.1:8087/api/auth/oidc/exchange
+Content-Type: application/json
+{ "code": "{{lan_oidc_code}}" }
+HTTP 200
+[Captures]
+lan_csrf: cookie "oxicloud_csrf"
+
+# RP-initiated logout from the LAN origin: the IdP end-session URL must carry
+# THIS origin's post_logout_redirect_uri, not the primary's. Regression: logout
+# hard-coded base_url/login, so a non-primary origin was sent to the primary's
+# login and the IdP (which only allows registered URIs) could refuse it.
+POST http://127.0.0.1:8087/api/auth/logout
+X-CSRF-Token: {{lan_csrf}}
+Content-Type: application/json
+{}
+HTTP 200
+[Asserts]
+jsonpath "$.post_logout_url" contains "post_logout_redirect_uri=http%3A%2F%2F127.0.0.1%3A8087%2Flogin"
+jsonpath "$.post_logout_url" not contains "localhost%3A8087%2Flogin"
+
+# ── Origin selection: these assert on their own response only ─────────────
 
 # Primary origin unchanged (single-entry behaviour).
 GET {{base_url}}/api/auth/oidc/authorize
@@ -67,25 +115,3 @@ location: false
 HTTP 307
 [Asserts]
 header "Location" contains "redirect_uri=http%3A%2F%2F127.0.0.1%3A8087%2Fapi%2Fauth%2Foidc%2Fcallback"
-
-# Exchange the LAN login's one-time code for a real session (fresh cookies).
-# On the LAN origin: the code only works where the login's cookie is.
-POST http://127.0.0.1:8087/api/auth/oidc/exchange
-Content-Type: application/json
-{ "code": "{{lan_oidc_code}}" }
-HTTP 200
-[Captures]
-lan_csrf: cookie "oxicloud_csrf"
-
-# RP-initiated logout from the LAN origin: the IdP end-session URL must carry
-# THIS origin's post_logout_redirect_uri, not the primary's. Regression: logout
-# hard-coded base_url/login, so a non-primary origin was sent to the primary's
-# login and the IdP (which only allows registered URIs) could refuse it.
-POST http://127.0.0.1:8087/api/auth/logout
-X-CSRF-Token: {{lan_csrf}}
-Content-Type: application/json
-{}
-HTTP 200
-[Asserts]
-jsonpath "$.post_logout_url" contains "post_logout_redirect_uri=http%3A%2F%2F127.0.0.1%3A8087%2Flogin"
-jsonpath "$.post_logout_url" not contains "localhost%3A8087%2Flogin"
