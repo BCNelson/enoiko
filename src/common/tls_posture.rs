@@ -31,8 +31,31 @@
 ///
 /// Trust roots are unaffected: each client keeps loading the OS native store.
 pub fn install_crypto_provider() {
-    // `Err` only means a provider is already installed.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    // `Err` means a provider was already installed, which here means something
+    // ran before `main`'s first statement — a dependency's `ctor`, a static
+    // initialiser — and won the race. Our install then does nothing, every
+    // client keeps whatever that provider offers, and if it is `ring` the
+    // post-quantum key share silently goes missing again. The only symptom is
+    // the handshake failure this function exists to prevent, arriving as a
+    // connection error from whichever client noticed first.
+    //
+    // Upstream discards the result. We log it instead: a security posture
+    // control that fails must say so, per AGENTS.md § "Audit logging for
+    // denials and rejections". Not a panic — the server is still usable, and
+    // refusing to boot over a TLS *preference* would trade availability for a
+    // property most peers do not require.
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        tracing::warn!(
+            target: "audit",
+            event = "tls.crypto_provider_preinstalled",
+            reason = "provider_already_installed",
+            "👮🏻‍♂️ a rustls crypto provider was installed before main — \
+             outbound TLS may not offer post-quantum key exchange",
+        );
+    }
 }
 
 #[cfg(test)]

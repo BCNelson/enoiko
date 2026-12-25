@@ -19,7 +19,8 @@ page exists.
 | Ristretto255 OPRF + TripleDH | OPAQUE login (`opaque_service.rs`) | **vulnerable** (ECDLP) |
 | P-256 ECDSA (`ES256`) | DPoP proof-of-possession (`dpop_verifier.rs`) | **vulnerable** (ECDLP) |
 | `RS256` | verifying tokens from an external OIDC provider | vulnerable — the IdP's choice, not ours |
-| TLS | **terminated by the operator's reverse proxy** | the operator's choice — see below |
+| TLS (inbound) | **terminated by the operator's reverse proxy** | the operator's choice — see below |
+| TLS (outbound) | our HTTPS and SMTP clients (`tls_posture.rs`) | **hybrid** — `X25519MLKEM768` offered |
 
 Two facts worth stating because they are easy to assume wrongly:
 
@@ -162,16 +163,37 @@ the Rust implementation is [facebook/opaque-ke](https://github.com/facebook/opaq
 
 ## What to do instead
 
-### 1. TLS — the highest leverage, and not in this repository
+### 1. TLS — inbound is the operator's, outbound is ours
 
-Every harvest-now risk here routes through the operator's reverse proxy.
-Hybrid key exchange (`X25519MLKEM768`, per FIPS 203 ML-KEM) is deployed in
-Chrome, Cloudflare, OpenSSL 3.5, nginx and Caddy today, and costs a line of
+**Inbound — the highest leverage, and not in this repository.** Every
+harvest-now risk against a user's session routes through the operator's reverse
+proxy. Hybrid key exchange (`X25519MLKEM768`, per FIPS 203 ML-KEM) is deployed
+in Chrome, Cloudflare, OpenSSL 3.5, nginx and Caddy today, and costs a line of
 configuration. It protects the OPAQUE transcript, every token in flight and
 every byte of file content on the wire — none of which Enoiko can do from
-inside the process.
+inside the process. This belongs in the operator-facing deployment guidance,
+not in code.
 
-This belongs in the operator-facing deployment guidance, not in code.
+**Outbound — ours, and done.** The connections Enoiko *makes* are a different
+matter, and this page used to miss the distinction. Every HTTPS and SMTP client
+in the process offers `X25519MLKEM768` first: `main` installs `aws-lc-rs` as the
+process-wide rustls provider before anything can build a client
+(`common::tls_posture::install_crypto_provider`), and the `prefer-post-quantum`
+feature puts the hybrid group ahead of the classical ones. Servers without it
+still negotiate X25519 or P-256, so nothing is lost against an older peer.
+
+That covers reqwest (OIDC discovery, WOPI, webhooks, Azure, GeoIP), lettre
+(SMTP) and ureq (plugin HTTP). The AWS SDK was never affected either way —
+`aws-smithy-http-client` requests `prefer-post-quantum` itself, so S3 has
+offered the hybrid group independently all along. `sqlx` keeps its own `ring`
+provider and is the one outbound path still classical-only; it carries
+credentials and query text rather than long-lived secrets, and it normally runs
+on a private network rather than the open internet.
+
+What this does *not* buy: a post-quantum **signature**. The peer's certificate
+chain is still ECDSA or RSA, so an adversary who breaks those can impersonate a
+server in the future — but not decrypt a handshake recorded today, which is the
+harvest-now risk this page is about.
 
 ### 2. End-to-end encryption — design it with a hybrid KEM, do not retrofit
 
@@ -215,5 +237,5 @@ record today and exploit later.
 - `src/infrastructure/services/opaque_service.rs` — the cipher suite
 - `src/infrastructure/services/dpop_verifier.rs` — ES256 enforcement
 - `src/infrastructure/services/encrypted_blob_backend.rs` — AES-256-GCM at rest
-- `src/common/tls_posture.rs` — outbound trust store (not cipher suites)
+- `src/common/tls_posture.rs` — outbound crypto provider + trust store
 - [Authentication model →](/architecture/auth-model)
