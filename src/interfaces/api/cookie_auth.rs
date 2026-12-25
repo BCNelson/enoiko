@@ -183,19 +183,25 @@ pub fn append_clear_cookies(headers: &mut HeaderMap) {
 /// borrowing from the header map. Callers that only compare or parse the
 /// value (CSRF check) avoid the per-request copy.
 pub fn extract_cookie_str<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
-    let cookie_header = headers.get(axum::http::header::COOKIE)?;
-    let cookie_str = cookie_header.to_str().ok()?;
-
-    for pair in cookie_str.split(';') {
-        let pair = pair.trim();
-        if let Some(val) = pair.strip_prefix(name) {
-            let val = val.strip_prefix('=')?;
-            if !val.is_empty() {
-                return Some(val);
-            }
-        }
-    }
-    None
+    // EVERY `Cookie` header, not just the first. RFC 6265 §5.4 tells a client to
+    // send one, but splitting across several is legal and HTTP/2 clients do it
+    // routinely — and `HeaderMap::get` returns only the first, so every cookie
+    // after it was invisible. A request carrying many cookies is exactly when a
+    // client starts splitting, so the failure appeared only once the jar was
+    // full: the OIDC flow cookie went missing at the code exchange while the
+    // same cookie had been read successfully at the callback moments earlier.
+    //
+    // The `=` check also has to let the loop CONTINUE. It used to be
+    // `strip_prefix('=')?`, whose `?` returned from the whole function: one
+    // cookie whose name merely starts with `name` — `oxicloud_csrf_old` against
+    // `oxicloud_csrf` — aborted the search and reported "no such cookie".
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(';'))
+        .filter_map(|pair| pair.trim().strip_prefix(name)?.strip_prefix('='))
+        .find(|val| !val.is_empty())
 }
 
 /// Extract a named cookie value from the `Cookie` request header.
@@ -412,6 +418,55 @@ mod tests {
     }
 
     /// Strict or a wrong path would withhold the cookie on the IdP's redirect
+    /// A client may split its cookies across several `Cookie` headers — legal
+    /// per RFC 6265 §5.4 and routine over HTTP/2. `HeaderMap::get` returns only
+    /// the FIRST, so everything after it was invisible, and the symptom only
+    /// appeared once a jar was full enough to be split: the OIDC flow cookie
+    /// read fine at the callback and was "missing" at the code exchange a few
+    /// milliseconds later, reported as `browser_mismatch`.
+    #[test]
+    fn a_cookie_in_a_later_header_is_still_found() {
+        let mut h = HeaderMap::new();
+        h.append(axum::http::header::COOKIE, "a=1; b=2".parse().unwrap());
+        h.append(
+            axum::http::header::COOKIE,
+            "oxicloud_oidc_0123456789abcdef=nonce-value"
+                .parse()
+                .unwrap(),
+        );
+
+        assert_eq!(
+            extract_cookie_str(&h, "oxicloud_oidc_0123456789abcdef"),
+            Some("nonce-value"),
+            "a cookie in the second Cookie header must still be found"
+        );
+        // The first header still works, and so does a name in neither.
+        assert_eq!(extract_cookie_str(&h, "a"), Some("1"));
+        assert_eq!(extract_cookie_str(&h, "absent"), None);
+    }
+
+    /// The `=` check used to be `strip_prefix('=')?`, whose `?` returned from the
+    /// whole function rather than continuing the loop. One cookie whose name
+    /// merely STARTS with the one being looked for therefore aborted the search
+    /// and reported "no such cookie" — order-dependent, so it hid until the
+    /// longer name happened to come first.
+    #[test]
+    fn a_name_that_is_a_prefix_of_another_does_not_abort_the_search() {
+        let mut h = HeaderMap::new();
+        h.append(
+            axum::http::header::COOKIE,
+            "oxicloud_csrf_old=stale; oxicloud_csrf=wanted"
+                .parse()
+                .unwrap(),
+        );
+
+        assert_eq!(
+            extract_cookie_str(&h, "oxicloud_csrf"),
+            Some("wanted"),
+            "a longer same-prefix cookie earlier in the header must be skipped, not fatal"
+        );
+    }
+
     /// back, and `Secure` on a plain-http origin would drop it at once: each
     /// of them breaks every SSO login there.
     #[test]
