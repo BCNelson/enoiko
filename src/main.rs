@@ -227,6 +227,13 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything can build a TLS client, including the subcommands and
+    // the PDF child below. First on purpose: it makes "no TLS client exists
+    // before the provider is installed" true by construction rather than by
+    // review. The PDF child exits a few lines down without touching TLS, so
+    // the install it pays for is a struct build with no I/O.
+    common::tls_posture::install_crypto_provider();
+
     // The PDF extractor child: before anything reads `.env` or the config.
     use oxicloud::infrastructure::services::search_index::pdf_child;
     if std::env::args_os().nth(1).as_deref() == Some(pdf_child::CHILD_ARG.as_ref()) {
