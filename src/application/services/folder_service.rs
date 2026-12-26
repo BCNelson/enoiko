@@ -19,8 +19,8 @@ use crate::application::ports::external_mount_ports::MountEntry;
 use crate::application::ports::file_lifecycle::FileLifecycleHook;
 use crate::application::ports::folder_ports::FolderUseCase;
 use crate::application::services::external_mount_router::{MountRouter, ResolvedId};
-use crate::application::services::file_management_service::MoveAuth;
 use crate::application::services::file_lifecycle_service::FileLifecycleService;
+use crate::application::services::file_management_service::MoveAuth;
 use crate::application::services::mount_dto::{
     audit_mount_write, mount_entry_folder_dto, mount_folder_dto, mount_parent_id,
 };

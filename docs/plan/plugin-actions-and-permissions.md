@@ -883,7 +883,7 @@ about what is repeated, skipped or resumed.
      never a user's. It goes into `granted_by` and audit `by`, and into the
      author columns (`created_by`, `updated_by`, `content_modified_by`),
      which reference `auth.principals` rather than `auth.users`
-     (`migrations/20261224120000_principals.sql`). A principal is a user
+     (`migrations/20261225160000_principals.sql`). A principal is a user
      (a row kept by triggers on `auth.users`) or a plugin (registered by
      the manager as it loads, and by the action service before its first
      write; retired, never deleted, on uninstall, so history keeps the
@@ -896,12 +896,14 @@ about what is repeated, skipped or resumed.
      `plugin.action_executed` (with `plugin_id` and `actor_id`) is the line
      that ties the services' lines back.
    - **One write path.** A plugin's grant write goes through
-     `GrantWriteService`, the same core as `POST /api/grants` (drive
-     policies, then the drive service's guards for drive grants, then
-     live-session eviction on revoke). Its moves and folder creates go
-     through the gated cores the user paths now call after their own
-     permission check (`move_file_gated`, `move_folder_gated`,
-     `create_folder_gated`): cross-drive policy, quota, bus, audit.
+     `GrantWriteService`, which runs the same policy check as every
+     `/api/grants` door (`DriveManagementService::refuse_grant_by_policy`),
+     then the drive service's guards for drive grants, then live-session
+     eviction on revoke. Its moves and folder creates take the same path
+     as a user's (`check_move_as`, `move_file_checked`,
+     `move_folder_checked`, `create_folder_native`) with
+     `MoveAuth::Granted`, which skips only the caller's own grant checks:
+     drive root, cross-drive policy, quota, bus and audit all still apply.
    - **Invariants, whatever was granted:** the instance Owner is never a
      target, as a subject or a `granted_by`; what it owns (directly or
      through its drive) is never granted out, listed or moved
@@ -923,21 +925,14 @@ about what is repeated, skipped or resumed.
    - **Re-execution is safe.** `items.move` with `folder_name` reuses the
      folder if it is already there, and skips an item already in place, so
      a call recovered at startup does the rest instead of a second copy.
-   - **A pre-existing hole, closed here.** `DELETE /api/grants/{id}` on a
-     drive grant deleted the row first and only then asked the drive
-     service, whose refusal (no `Manage`, the last owner, a personal drive)
-     came too late. A drive Viewer can list member grant ids, so a Viewer
-     could remove an Owner. The shared revoke asks first; pinned in
-     `tests/api/drives_membership.hurl` (Step 25b). This also exists on
-     `main`.
-   - **Another closed here:** `PUT /api/grants/role` wrote without the
-     drive policies (`forbid_sharing`, `forbid_public_links`,
-     `forbid_external_sharing`), so in a drive that forbids sharing a
-     "role change" to someone with no grant minted the grant `POST` refuses.
-     It now goes through `GrantWriteService::set_role` like every other
-     writer; pinned in `tests/api/drive_policies.hurl` (Step 10b). A role
-     change on a grant made before the policy was switched on is refused
-     too: changing a role is granting it, and revoking still works.
+   - **Two grant holes this work found were closed upstream first.**
+     `DELETE /api/grants/{id}` on a drive grant deleted the row before the
+     drive service could refuse it, and `PUT /api/grants/role` skipped the
+     drive policies. AtalayaLabs/OxiCloud fixed both
+     (`refuse_grant_by_policy`, `remove_member` authorising before it
+     deletes) before this branch landed, so it uses those fixes rather than
+     its own. The pins stay: `tests/api/drives_membership.hurl` and
+     `tests/api/drive_policies.hurl`.
    - **A disabled link is reversible.** Its token grants MOVE to
      `storage.disabled_link_grants` (same id, role and expiry), and the
      link is stamped `disabled_at`, in one transaction. The access check is

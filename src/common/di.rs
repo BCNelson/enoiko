@@ -5367,7 +5367,6 @@ impl AppState {
     ) -> crate::application::services::grant_write_service::GrantWriteService {
         crate::application::services::grant_write_service::GrantWriteService::new(
             self.authorization.clone(),
-            self.drive_repo.clone(),
             self.drive_management_service.clone(),
             self.bus.clone(),
         )

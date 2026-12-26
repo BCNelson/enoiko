@@ -95,6 +95,7 @@ async fn fixture_at(url: &str) -> Fixture {
         authz.clone(),
         groups.clone(),
         users.clone(),
+        shares.clone(),
     ));
     let bus: Arc<dyn MessageBus> = InProcessMessageBus::with_replicator(Arc::new(NoopReplicator));
     let router = Arc::new(MountRouter::new(Arc::new(MountRegistry::empty())));
@@ -136,12 +137,7 @@ async fn fixture_at(url: &str) -> Fixture {
         principals: principals.clone(),
         shares: shares.clone(),
         authz: authz.clone(),
-        grant_writes: Arc::new(GrantWriteService::new(
-            authz.clone(),
-            drives.clone(),
-            drive_svc,
-            bus,
-        )),
+        grant_writes: Arc::new(GrantWriteService::new(authz.clone(), drive_svc, bus)),
         drive_repo: drives.clone(),
         users,
         groups,
@@ -398,7 +394,7 @@ impl Fixture {
 //
 // It caught the reverse-cascade trigger deleting the link when its token
 // grant moved (and the stash with it, by FK): `disabled` read (0, 0), the
-// link gone for good. Migration 20261222170000 guards the trigger.
+// link gone for good. Migration 20261225150000 guards the trigger.
 #[tokio::test(flavor = "multi_thread")]
 async fn links_disable_and_enable_round_trip_without_losing_the_grant() {
     let mut f = fixture().await;

@@ -38,7 +38,7 @@ impl SharePgRepository {
 
     /// Pause every live public link `creator` made: stamp it disabled and
     /// move its token grants to `storage.disabled_link_grants`, in one
-    /// transaction (migration 20261222170000 says why the grants move rather
+    /// transaction (migration 20261225150000 says why the grants move rather
     /// than a filter being added). Returns how many links it paused; a link
     /// already disabled is left alone, so a retry changes nothing.
     pub async fn disable_links_of(&self, creator: Uuid) -> Result<u64, DomainError> {

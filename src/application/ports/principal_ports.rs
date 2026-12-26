@@ -5,7 +5,7 @@
 //! reference `auth.principals`, not `auth.users`, so a plugin's work names
 //! the plugin without the plugin ever being a user: no query that lists,
 //! counts, searches or authenticates users can see one. Schema and the
-//! reasons for it: `migrations/20261224120000_principals.sql`.
+//! reasons for it: `migrations/20261225160000_principals.sql`.
 //!
 //! A user's row is kept by triggers on `auth.users`; nothing here writes
 //! one. A plugin's row is registered when the plugin loads and is never

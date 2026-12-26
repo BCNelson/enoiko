@@ -1,7 +1,7 @@
 //! The durable plugin delivery queue (`plugin.deliveries`).
 //!
 //! One row per (event, subscribed plugin). See the migration
-//! `20261222120000_plugin_deliveries.sql` for the state machine and
+//! `20261225100000_plugin_deliveries.sql` for the state machine and
 //! docs/plan/plugin-actions-and-permissions.md § Execution model for why.
 //!
 //! Delivery is **at least once**. A runner that dies mid-run leaves a row in

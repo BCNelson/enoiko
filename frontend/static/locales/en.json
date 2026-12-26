@@ -1153,7 +1153,11 @@
       "share_granted": "Someone shared \"{{resource}}\" with you ({{role}}).",
       "new_device_login": "A new device signed into your account.",
       "job_completed": "Job \"{{name}}\" finished.",
-      "quota_threshold": "You are approaching your storage quota."
+      "quota_threshold": "You are approaching your storage quota.",
+      "plugin_alert_resolved": "Plugin {{plugin}} is back to normal.",
+      "plugin_delivery_stuck": "Plugin {{plugin}} has a stuck delivery that needs an admin.",
+      "plugin_fuel_capped": "Plugin {{plugin}} is short of fuel. Ideal: {{ideal}}/s; instance maximum: {{ceiling}}/s, which covers about {{coverage}} % of its load.",
+      "plugin_fuel": "Plugin {{plugin}} is short of fuel: its queue is waiting."
     }
   },
   "batch": {
@@ -2376,6 +2380,7 @@
     "toggle_theme": "Toggle theme"
   },
   "common": {
+    "actions": "Actions",
     "add": "Add",
     "cancel": "Cancel",
     "clear": "Clear",

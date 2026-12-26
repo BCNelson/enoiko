@@ -908,19 +908,10 @@ impl PluginActionService {
             .await?;
         self.refuse_pim_owner_change(ctx, ACTION_GRANTS_SET, resource, subject, Some(role))
             .await?;
-        // `recipient` refused external users, so the late external gate
-        // has nothing to catch; it still runs, with the true answer.
         let grant = self
             .deps
             .grant_writes
-            .set_role(
-                Self::writer(ctx),
-                subject,
-                false,
-                role,
-                resource,
-                a.expires_at,
-            )
+            .set_role(Self::writer(ctx), subject, role, resource, a.expires_at)
             .await
             .map_err(failure)?;
         Ok(json!({ "grant": grant_json(&grant) }))

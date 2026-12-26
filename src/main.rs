@@ -227,9 +227,19 @@ fn make_socket(addr: &SocketAddr, reuse_port: bool) -> std::io::Result<Socket> {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Before anything can build a TLS client, including the subcommands and
+    // the PDF child below. First on purpose: it makes "no TLS client exists
+    // before the provider is installed" true by construction rather than by
+    // review. The PDF child exits a few lines down without touching TLS, so
+    // the install it pays for is a struct build with no I/O. The plugin
+    // worker below relies on that: the install starts no thread, so the
+    // worker is still single-threaded when it sandboxes itself.
+    common::tls_posture::install_crypto_provider();
+
     // ── Plugin worker ────────────────────────────────────────────────
     //
-    // FIRST, before `.env`, config, tracing or any thread: the worker
+    // Before `.env`, config, tracing or any thread (only the crypto
+    // provider install above precedes it, which starts none): the worker
     // sandboxes itself (it must be single-threaded to do so) and must never
     // see the server's environment or configuration. The server starts it as
     // `/proc/self/exe plugin-worker` with an empty environment.
@@ -246,15 +256,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ));
         }
     }
-
-    // Before anything can build a TLS client, including the subcommands and
-    // the PDF child below. First on purpose: it makes "no TLS client exists
-    // before the provider is installed" true by construction rather than by
-    // review. The PDF child exits a few lines down without touching TLS, so
-    // the install it pays for is a struct build with no I/O. The plugin
-    // worker above is the one thing earlier: it has no network code (plugin
-    // HTTP goes through the server), so it never builds a TLS client.
-    common::tls_posture::install_crypto_provider();
 
     // The PDF extractor child: before anything reads `.env` or the config.
     use oxicloud::infrastructure::services::search_index::pdf_child;

@@ -1,24 +1,15 @@
 //! The one write path for role grants, for a caller who has ALREADY been
-//! authorized: a user holding `Share` (`/api/grants`), or a plugin holding
-//! a `grants.write:*` permission (`plugin_actions.rs`).
+//! authorized some way other than the HTTP grant handlers: today a plugin
+//! holding a `grants.write:*` permission (`plugin_actions.rs`).
 //!
 //! What it adds is everything a grant write must respect whoever asks:
-//! - the owning drive's policies (`forbid_sharing`, `forbid_public_links`,
-//!   `forbid_external_sharing`), for file and folder grants;
+//! - the owning drive's policies, through
+//!   [`DriveManagementService::refuse_grant_by_policy`], the same check
+//!   every `/api/grants` door runs, so a policy added there applies here;
 //! - for drive grants, the drive service: the personal-drive guard and the
 //!   last-owner guard, which apply under the admin bypass too;
 //! - on revoke, the live-session eviction (`AuthzChanged`), so a user who
 //!   just lost access drops out of a folder or a collab session at once.
-//!
-//! The gates are separate steps because `POST /api/grants` must refuse
-//! BEFORE it provisions an external user for an email invite, and resolves
-//! the subject only after; [`GrantWriteService::set_role`] runs them all, in
-//! order, for a caller that has its subject already.
-//!
-//! Not here: `PUT /api/grants/role` still writes without the drive policies
-//! (a role change on a file in a `forbid_sharing` drive is accepted). That
-//! is older than this module and is recorded in
-//! docs/plan/plugin-actions-and-permissions.md § Step 6.
 
 use std::sync::Arc;
 
@@ -27,13 +18,8 @@ use uuid::Uuid;
 use crate::application::ports::authorization_ports::AuthorizationEngine;
 use crate::application::ports::message_bus_ports::{MessageBus, MessageBusEvent, Topic};
 use crate::application::services::drive_management_service::DriveManagementService;
-use crate::domain::entities::drive::{
-    DrivePolicies, ExternalSharingGateContext, PublicLinkGateContext, SharingGateContext,
-};
 use crate::domain::errors::DomainError;
-use crate::domain::repositories::drive_repository::DriveRepository;
 use crate::domain::services::authorization::{Grant, Resource, Role, Subject};
-use crate::infrastructure::repositories::pg::DrivePgRepository;
 use crate::infrastructure::services::pg_acl_engine::PgAclEngine;
 
 /// Who is writing, as the services below record it.
@@ -49,7 +35,6 @@ pub struct GrantWriter {
 
 pub struct GrantWriteService {
     authz: Arc<PgAclEngine>,
-    drive_repo: Arc<DrivePgRepository>,
     drives: Arc<DriveManagementService>,
     bus: Arc<dyn MessageBus>,
 }
@@ -57,91 +42,16 @@ pub struct GrantWriteService {
 impl GrantWriteService {
     pub fn new(
         authz: Arc<PgAclEngine>,
-        drive_repo: Arc<DrivePgRepository>,
         drives: Arc<DriveManagementService>,
         bus: Arc<dyn MessageBus>,
     ) -> Self {
-        Self {
-            authz,
-            drive_repo,
-            drives,
-            bus,
-        }
+        Self { authz, drives, bus }
     }
 
-    /// The policies of the drive `resource` lives in. Calendars, address
-    /// books and playlists live outside any drive: no drive policy applies
-    /// to them, so they get the empty bag.
-    pub async fn policies_for(&self, resource: Resource) -> Result<DrivePolicies, DomainError> {
-        let r = match resource {
-            Resource::File(id) => self.drive_repo.get_policies_for_file(id).await,
-            Resource::Folder(id) => self.drive_repo.get_policies_for_folder(id).await,
-            Resource::Drive(id) => self
-                .drive_repo
-                .get_by_id(id)
-                .await
-                .map(|d| d.drive.typed_policies()),
-            Resource::Calendar(_) | Resource::AddressBook(_) | Resource::Playlist(_) => {
-                Ok(DrivePolicies::default())
-            }
-        };
-        r.map_err(|e| DomainError::internal_error("Drive", format!("drive policy lookup: {e:?}")))
-    }
-
-    /// The gates that need only the resource: `forbid_sharing` for a file
-    /// or folder (a drive grant is membership, not sharing), and
-    /// `forbid_public_links` for a token subject.
-    pub fn refuse_early(
-        policies: &DrivePolicies,
-        writer: GrantWriter,
-        resource: Resource,
-        subject_is_token: bool,
-    ) -> Result<(), DomainError> {
-        if !matches!(resource, Resource::Drive(_)) {
-            policies.refuse_sharing(SharingGateContext {
-                caller_id: writer.id,
-                resource_type: resource.type_str(),
-                resource_id: resource.id(),
-            })?;
-        }
-        if subject_is_token {
-            policies.refuse_public_links(PublicLinkGateContext {
-                caller_id: writer.id,
-                item_type: resource.type_str(),
-                item_id: resource.id(),
-            })?;
-        }
-        Ok(())
-    }
-
-    /// `forbid_external_sharing` once the subject is known. Drive grants are
-    /// checked by the drive service itself (`stage = "drive_member"`).
-    pub fn refuse_external(
-        policies: &DrivePolicies,
-        writer: GrantWriter,
-        resource: Resource,
-        subject: Subject,
-        subject_is_external: bool,
-    ) -> Result<(), DomainError> {
-        if matches!(resource, Resource::Drive(_)) || !matches!(subject, Subject::User(_)) {
-            return Ok(());
-        }
-        policies.refuse_external_sharing(
-            subject,
-            subject_is_external,
-            ExternalSharingGateContext {
-                caller_id: writer.id,
-                stage: "late_user",
-                drive_id: None,
-                resource_type: Some(resource.type_str()),
-                resource_id: Some(resource.id()),
-            },
-        )
-    }
-
-    /// The write itself, after the gates. Drive grants go through the drive
-    /// service, so its guards apply whichever endpoint asked.
-    pub async fn write(
+    /// The drive policies, then the write. A drive grant goes through the
+    /// drive service, which runs the same policy check itself before its
+    /// guards, so it is not run twice.
+    pub async fn set_role(
         &self,
         writer: GrantWriter,
         subject: Subject,
@@ -162,30 +72,11 @@ impl GrantWriteService {
                 )
                 .await;
         }
+        self.drives
+            .refuse_grant_by_policy(writer.id, resource, Some(subject), expires_at)
+            .await?;
         self.authz
             .set_role(writer.id, subject, role, resource, expires_at)
-            .await
-    }
-
-    /// Every gate, then the write: for a caller whose subject is resolved.
-    pub async fn set_role(
-        &self,
-        writer: GrantWriter,
-        subject: Subject,
-        subject_is_external: bool,
-        role: Role,
-        resource: Resource,
-        expires_at: Option<chrono::DateTime<chrono::Utc>>,
-    ) -> Result<Grant, DomainError> {
-        let policies = self.policies_for(resource).await?;
-        Self::refuse_early(
-            &policies,
-            writer,
-            resource,
-            matches!(subject, Subject::Token(_)),
-        )?;
-        Self::refuse_external(&policies, writer, resource, subject, subject_is_external)?;
-        self.write(writer, subject, role, resource, expires_at)
             .await
     }
 
